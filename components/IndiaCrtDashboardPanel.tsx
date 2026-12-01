@@ -426,7 +426,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
             🇮🇳 India CRT Strategy Scanner &amp; Multi-Timeframe Radar
           </h2>
           <p className="text-xs text-slate-400 font-mono mt-0.5">
-            Complete integration of Monthly M1/M2/M3 CRT sweeps, Daily CHoCH, FVG/IFVG/OB/BOB retests, 15M CISD, Gold/FX Futures &amp; 12-Algo Research.
+            Complete integration of Monthly M1/M2/M3 CRT sweeps, Daily CHoCH, FVG/IFVG/OB/BOB retests, 15M CISD, Gold/FX Futures &amp; 11-Algo Research.
           </p>
         </div>
 
@@ -477,7 +477,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                   <option value="ALL_INDICES">All Indian Indices + VIX (25)</option>
                   <option value="NSE_BLUECHIPS">NSE Equity Bluechips (30)</option>
                   <option value="BSE_SCRIPS">BSE Sensex Scrips (20)</option>
-                  <option value="GOLD_GLOBAL_FUTURES">Gold / Metals / FX / Crypto CISD (10)</option>
+                  <option value="GOLD_GLOBAL_FUTURES">Gold / Metals / FX Futures CISD (7)</option>
                   <option value="CUSTOM">Custom Symbols</option>
                 </select>
               </div>
@@ -823,8 +823,6 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
               { sym: 'CL=F', label: 'CRUDE (CL=F)' },
               { sym: 'YM=F', label: 'DOW (YM=F)' },
               { sym: '6E=F', label: 'EURO FX' },
-              { sym: 'BTC-USD', label: 'BTC/USD' },
-              { sym: 'ETH-USD', label: 'ETH/USD' },
             ].map((preset) => (
               <button
                 key={preset.sym}
@@ -1064,7 +1062,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                       researchMode === 'ALGO_RESEARCH' ? 'bg-emerald-500 text-black' : 'text-slate-400'
                     }`}
                   >
-                    12-Algo Research
+                    11-Algo Research
                   </button>
                 </div>
               </div>

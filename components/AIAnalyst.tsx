@@ -33,14 +33,23 @@ export const AIAnalyst: React.FC<AIAnalystProps> = ({ data, isOpen = false, onCl
     const [copiedId, setCopiedId] = useState<number | null>(null);
     const chatEndRef = useRef<HTMLDivElement>(null);
 
+    const hasRunModalRef = useRef(false);
+
+    useEffect(() => {
+        if (!isOpen) {
+            hasRunModalRef.current = false;
+        }
+    }, [isOpen]);
+
     useEffect(() => {
         if (mode === 'FULL' && data.length > 0 && !result && !analyzing) {
             performAnalysis();
-        } else if (mode === 'MODAL' && isOpen && data.length > 0) {
+        } else if (mode === 'MODAL' && isOpen && data.length > 0 && !hasRunModalRef.current) {
+            hasRunModalRef.current = true;
             performAnalysis();
             setChatHistory([]);
         }
-    }, [isOpen, data, mode]);
+    }, [isOpen, mode, data.length]);
 
     useEffect(() => {
         chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });

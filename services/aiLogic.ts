@@ -28,7 +28,21 @@ interface AnalysisCache {
 export class AILogic {
     private static scalpCache: AnalysisCache | null = null;
     private static marketCache: AnalysisCache | null = null;
-    private static CACHE_TTL = 30000; 
+    private static marketInFlight: Promise<AIAnalysisResult> | null = null;
+    private static scalpInFlight: Promise<AIAnalysisResult> | null = null;
+    private static geminiCooldownUntil = 0;
+    private static CACHE_TTL = 120000;
+
+    private static isGeminiCoolingDown(): boolean {
+        return Date.now() < this.geminiCooldownUntil;
+    }
+
+    private static recordRateLimit(retryAfterSeconds?: number) {
+        const sec = typeof retryAfterSeconds === 'number' && retryAfterSeconds > 0
+            ? Math.min(retryAfterSeconds, 900)
+            : 300;
+        this.geminiCooldownUntil = Date.now() + sec * 1000;
+    }
 
     public static getClaudeKey(): string {
         return ClaudeService.getClaudeApiKey();
@@ -55,6 +69,11 @@ export class AILogic {
             }
         }
 
+        if (this.isGeminiCoolingDown()) {
+            yield ClaudeService.generateAutonomousCRTSolution(question, nifty);
+            return;
+        }
+
         // Stream via server-side Gemini SSE endpoint
         try {
             const response = await fetch('/api/gemini/stream', {
@@ -70,6 +89,9 @@ Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep +
 
             if (!response.ok || !response.body) {
                 const errData = await response.json().catch(() => ({}));
+                if (response.status === 429) {
+                    this.recordRateLimit(errData?.retryAfterSeconds);
+                }
                 throw new Error(errData?.error || `Stream error (${response.status})`);
             }
 
@@ -117,6 +139,12 @@ Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep +
         if (this.marketCache && (Date.now() - this.marketCache.timestamp < this.CACHE_TTL)) {
             return { ...this.marketCache.result, source: 'CACHE' };
         }
+        if (this.isGeminiCoolingDown()) {
+            return this.getLocalAnalysis(data);
+        }
+        if (this.marketInFlight) {
+            return this.marketInFlight;
+        }
 
         const quotes = yahooFinanceService.getCachedQuotes();
         const nifty = quotes['nifty'];
@@ -124,37 +152,49 @@ Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep +
         const change = nifty?.change || 77.4;
         const isBullish = change >= 0;
 
-        try {
-            const resp = await fetch('/api/gemini/generate', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    contents: `INSTANT AUDIT: Nifty LTP ${ltp}, Vega Delta ${data.difference.toFixed(0)}, Trend ${data.trend}. Return JSON. Clear conviction required.`,
-                    responseMimeType: "application/json",
-                    responseSchema: {
-                        type: "OBJECT",
-                        properties: {
-                            prediction: { type: "STRING" },
-                            confidence: { type: "NUMBER" },
-                            summary: { type: "STRING" },
-                            reasoning: { type: "STRING" },
-                            suggestedAction: { type: "STRING" }
-                        },
-                        required: ["prediction", "confidence", "summary", "reasoning", "suggestedAction"]
+        this.marketInFlight = (async () => {
+            try {
+                const resp = await fetch('/api/gemini/generate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        contents: `INSTANT AUDIT: Nifty LTP ${ltp}, Vega Delta ${data.difference.toFixed(0)}, Trend ${data.trend}. Return JSON. Clear conviction required.`,
+                        responseMimeType: "application/json",
+                        responseSchema: {
+                            type: "OBJECT",
+                            properties: {
+                                prediction: { type: "STRING" },
+                                confidence: { type: "NUMBER" },
+                                summary: { type: "STRING" },
+                                reasoning: { type: "STRING" },
+                                suggestedAction: { type: "STRING" }
+                            },
+                            required: ["prediction", "confidence", "summary", "reasoning", "suggestedAction"]
+                        }
+                    })
+                });
+                if (!resp.ok) {
+                    const errData = await resp.json().catch(() => ({}));
+                    if (resp.status === 429) {
+                        this.recordRateLimit(errData?.retryAfterSeconds);
                     }
-                })
-            });
-            if (!resp.ok) {
-                throw new Error(`Server returned ${resp.status}`);
+                    throw new Error(errData?.error || `Server returned ${resp.status}`);
+                }
+                const json = await resp.json();
+                const result = JSON.parse(json.text || "{}");
+                const final = { ...result, source: 'GEMINI', prediction: (result.prediction || (isBullish ? 'BULLISH' : 'BEARISH')).toUpperCase() } as AIAnalysisResult;
+                this.marketCache = { timestamp: Date.now(), vega: data.difference, result: final };
+                return final;
+            } catch {
+                const local = this.getLocalAnalysis(data);
+                this.marketCache = { timestamp: Date.now(), vega: data.difference, result: local };
+                return local;
+            } finally {
+                this.marketInFlight = null;
             }
-            const json = await resp.json();
-            const result = JSON.parse(json.text || "{}");
-            const final = { ...result, source: 'GEMINI', prediction: (result.prediction || (isBullish ? 'BULLISH' : 'BEARISH')).toUpperCase() };
-            this.marketCache = { timestamp: Date.now(), vega: data.difference, result: final as AIAnalysisResult };
-            return final as AIAnalysisResult;
-        } catch (e) {
-            return this.getLocalAnalysis(data);
-        }
+        })();
+
+        return this.marketInFlight;
     }
 
     static async generateScalpAnalysis(data: MarketDataPoint, price: number): Promise<AIAnalysisResult> {
@@ -162,49 +202,71 @@ Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep +
         const nifty = quotes['nifty'];
         const currentPrice = price || nifty?.price || 25800.60;
 
-        if (this.scalpCache && Math.abs(this.scalpCache.vega - data.difference) < 20) {
+        if (
+            this.scalpCache &&
+            Date.now() - this.scalpCache.timestamp < this.CACHE_TTL &&
+            Math.abs(this.scalpCache.vega - data.difference) < 35
+        ) {
             return { ...this.scalpCache.result, source: 'CACHE' };
         }
-
-        try {
-            const resp = await fetch('/api/gemini/generate', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    contents: `5M SCALP AUDIT: Price ${currentPrice}, Vega ${data.difference.toFixed(0)}. Ayub Rana CRT Institutional Divergence analysis required. JSON ONLY.`,
-                    responseMimeType: "application/json",
-                    responseSchema: {
-                        type: "OBJECT",
-                        properties: {
-                            prediction: { type: "STRING" },
-                            confidence: { type: "NUMBER" },
-                            summary: { type: "STRING" },
-                            scalpSetup: {
-                                type: "OBJECT",
-                                properties: {
-                                    entry: { type: "STRING" },
-                                    sl: { type: "STRING" },
-                                    target: { type: "STRING" },
-                                    logic: { type: "STRING" }
-                                },
-                                required: ["entry", "sl", "target", "logic"]
-                            }
-                        },
-                        required: ["prediction", "confidence", "summary", "scalpSetup"]
-                    }
-                })
-            });
-            if (!resp.ok) {
-                throw new Error(`Server returned ${resp.status}`);
-            }
-            const json = await resp.json();
-            const result = JSON.parse(json.text || "{}");
-            const final = { ...result, source: 'GEMINI', reasoning: "Neural Scalp Logic Verified with Ayub Rana CRT rules." };
-            this.scalpCache = { timestamp: Date.now(), vega: data.difference, result: final as AIAnalysisResult };
-            return final as AIAnalysisResult;
-        } catch (e) {
+        if (this.isGeminiCoolingDown()) {
             return this.getLocalAnalysis(data);
         }
+        if (this.scalpInFlight) {
+            return this.scalpInFlight;
+        }
+
+        this.scalpInFlight = (async () => {
+            try {
+                const resp = await fetch('/api/gemini/generate', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        contents: `5M SCALP AUDIT: Price ${currentPrice}, Vega ${data.difference.toFixed(0)}. Ayub Rana CRT Institutional Divergence analysis required. JSON ONLY.`,
+                        responseMimeType: "application/json",
+                        responseSchema: {
+                            type: "OBJECT",
+                            properties: {
+                                prediction: { type: "STRING" },
+                                confidence: { type: "NUMBER" },
+                                summary: { type: "STRING" },
+                                scalpSetup: {
+                                    type: "OBJECT",
+                                    properties: {
+                                        entry: { type: "STRING" },
+                                        sl: { type: "STRING" },
+                                        target: { type: "STRING" },
+                                        logic: { type: "STRING" }
+                                    },
+                                    required: ["entry", "sl", "target", "logic"]
+                                }
+                            },
+                            required: ["prediction", "confidence", "summary", "scalpSetup"]
+                        }
+                    })
+                });
+                if (!resp.ok) {
+                    const errData = await resp.json().catch(() => ({}));
+                    if (resp.status === 429) {
+                        this.recordRateLimit(errData?.retryAfterSeconds);
+                    }
+                    throw new Error(errData?.error || `Server returned ${resp.status}`);
+                }
+                const json = await resp.json();
+                const result = JSON.parse(json.text || "{}");
+                const final = { ...result, source: 'GEMINI', reasoning: "Neural Scalp Logic Verified with Ayub Rana CRT rules." } as AIAnalysisResult;
+                this.scalpCache = { timestamp: Date.now(), vega: data.difference, result: final };
+                return final;
+            } catch {
+                const local = this.getLocalAnalysis(data);
+                this.scalpCache = { timestamp: Date.now(), vega: data.difference, result: local };
+                return local;
+            } finally {
+                this.scalpInFlight = null;
+            }
+        })();
+
+        return this.scalpInFlight;
     }
 
     static getLocalAnalysis(data: MarketDataPoint): AIAnalysisResult {

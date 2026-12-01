@@ -16,7 +16,7 @@ import { yahooFinanceService } from '../services/yahooFinanceService';
 export const BrokerConnect: React.FC = () => {
   const [selectedBrokerId, setSelectedBrokerId] = useState<BrokerId>(() => brokerRegistry.getActiveBrokerId());
   const [searchQuery, setSearchQuery] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'INDIAN_DISCOUNT' | 'INDIAN_FULLSERVICE' | 'GLOBAL_CRYPTO' | 'WEBHOOK_ALGO'>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'INDIAN_DISCOUNT' | 'INDIAN_FULLSERVICE' | 'GLOBAL_MARKETS' | 'WEBHOOK_ALGO'>('ALL');
   
   // Credentials state for current selected broker
   const [creds, setCreds] = useState<Record<string, string>>({});
@@ -258,7 +258,7 @@ export const BrokerConnect: React.FC = () => {
             Broker Gateway & Execution Terminal
           </h1>
           <p className="text-slate-500 dark:text-slate-400 text-xs md:text-sm font-medium mt-1">
-            Connect Zerodha, Angel One, Upstox, Dhan, Groww, Kotak, Fyers, Binance, MT4/5, or Webhooks for automated smart money execution.
+            Connect Zerodha, Angel One, Upstox, Dhan, Groww, Kotak, Fyers, IBKR, MT4/5, or Webhooks for automated smart money execution.
           </p>
         </div>
 
@@ -349,7 +349,7 @@ export const BrokerConnect: React.FC = () => {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search broker (e.g. Zerodha, Angel, Dhan, Binance)..."
+                  placeholder="Search broker (e.g. Zerodha, Angel, Dhan, Upstox)..."
                   className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl pl-10 pr-4 py-2.5 text-xs font-semibold text-slate-900 dark:text-white placeholder:text-slate-400 outline-none focus:border-indigo-500 transition-colors"
                 />
               </div>
@@ -357,10 +357,10 @@ export const BrokerConnect: React.FC = () => {
               {/* Category Pills */}
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {[
-                  { id: 'ALL', label: 'All (20+)' },
+                  { id: 'ALL', label: 'All (18+)' },
                   { id: 'INDIAN_DISCOUNT', label: 'Discount' },
                   { id: 'INDIAN_FULLSERVICE', label: 'Banking' },
-                  { id: 'GLOBAL_CRYPTO', label: 'Global/Crypto' },
+                  { id: 'GLOBAL_MARKETS', label: 'Global/FX' },
                   { id: 'WEBHOOK_ALGO', label: 'Webhook' },
                 ].map(cat => (
                   <button
@@ -397,7 +397,7 @@ export const BrokerConnect: React.FC = () => {
                   >
                     <div className="flex items-center gap-3.5 min-w-0">
                       <div className={`w-11 h-11 rounded-xl ${broker.logoBg} flex items-center justify-center font-black text-sm shrink-0 shadow-sm ${
-                        broker.id === 'BINANCE' || broker.id === 'ALPACA' ? 'text-black' : 'text-white'
+                        broker.id === 'ALPACA' ? 'text-black' : 'text-white'
                       }`}>
                         {broker.logoLetter}
                       </div>
@@ -443,7 +443,7 @@ export const BrokerConnect: React.FC = () => {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-slate-100 dark:border-slate-800">
                 <div className="flex items-center gap-4">
                   <div className={`w-14 h-14 rounded-2xl ${selectedBrokerMeta.logoBg} flex items-center justify-center text-xl font-black shadow-lg ${
-                    selectedBrokerMeta.id === 'BINANCE' || selectedBrokerMeta.id === 'ALPACA' ? 'text-black' : 'text-white'
+                    selectedBrokerMeta.id === 'ALPACA' ? 'text-black' : 'text-white'
                   }`}>
                     {selectedBrokerMeta.logoLetter}
                   </div>
@@ -594,25 +594,6 @@ export const BrokerConnect: React.FC = () => {
                         <RefreshCw size={11} className={isFetchingDhan ? 'animate-spin text-indigo-400' : ''} />
                         Fetch Live Dhan
                       </button>
-                      <a
-                        href={ClaudeService.CHATGPT_URL}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={() => {
-                          const payload = ClaudeService.generateChatGptContextPayload({
-                            activeStrategies: [],
-                            openOrders: [],
-                            totalPnl: 0,
-                            executionMode: 'LIVE',
-                            quotes: yahooFinanceService.getCachedQuotes(),
-                          });
-                          ClaudeService.copyContextToClipboard(payload);
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all"
-                      >
-                        <ExternalLink size={11} />
-                        Sync ChatGPT
-                      </a>
                       <a
                         href={ClaudeService.CLAUDE_AI_URL}
                         target="_blank"
@@ -1087,7 +1068,7 @@ export const BrokerConnect: React.FC = () => {
                   <div className="flex items-center justify-between mb-3">
                     <div className="flex items-center gap-3">
                       <div className={`w-10 h-10 rounded-xl ${broker.logoBg} flex items-center justify-center font-black text-xs ${
-                        broker.id === 'BINANCE' || broker.id === 'ALPACA' ? 'text-black' : 'text-white'
+                        broker.id === 'ALPACA' ? 'text-black' : 'text-white'
                       }`}>
                         {broker.logoLetter}
                       </div>

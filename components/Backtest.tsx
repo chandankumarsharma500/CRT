@@ -68,18 +68,8 @@ const SUPPORTED_ASSETS = [
   { id: 'reliance', name: 'Reliance Industries', symbol: 'RELIANCE.NS', lotSize: 250 }
 ];
 
-const STRATEGIES = [
-  { id: 'all', name: 'All 5 Strategies Matrix (Comparative Win Rate)' },
-  { id: 'crt_05_eq', name: 'Ayub Rana CRT 0.5 Equilibrium Model' },
-  { id: 'crt_c2_sweep', name: 'Ayub Rana C2 Liquidity Sweeper' },
-  { id: 'smc_orderblock', name: 'Smart Money Institutional Order Block' },
-  { id: 'vega_breakout', name: 'Vega Volatility Compression Breakout' },
-  { id: 'crt_momentum', name: 'CRT Super-Breakout Momentum' }
-];
-
 export const Backtest: React.FC = () => {
   const [selectedAsset, setSelectedAsset] = useState<string>('nifty');
-  const [selectedStrategy, setSelectedStrategy] = useState<string>('all');
   const [timeRange, setTimeRange] = useState<'3mo' | '6mo' | '1y'>('6mo');
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [candles, setCandles] = useState<Candle[]>([]);
@@ -116,236 +106,17 @@ export const Backtest: React.FC = () => {
       const lotSize = activeAssetConfig.lotSize;
       const allTrades: BacktestTrade[] = [];
       const stratMap: Record<string, { wins: number; losses: number; grossProfit: number; grossLoss: number; pnlList: number[]; rrList: number[] }> = {
-        'crt_05_eq': { wins: 0, losses: 0, grossProfit: 0, grossLoss: 0, pnlList: [], rrList: [] },
-        'crt_c2_sweep': { wins: 0, losses: 0, grossProfit: 0, grossLoss: 0, pnlList: [], rrList: [] },
-        'smc_orderblock': { wins: 0, losses: 0, grossProfit: 0, grossLoss: 0, pnlList: [], rrList: [] },
-        'vega_breakout': { wins: 0, losses: 0, grossProfit: 0, grossLoss: 0, pnlList: [], rrList: [] },
         'crt_momentum': { wins: 0, losses: 0, grossProfit: 0, grossLoss: 0, pnlList: [], rrList: [] }
       };
 
-      // 2. Iterate candle by candle and evaluate exact strategy conditions
+      // 2. Iterate candle by candle and evaluate CRT Super-Breakout Momentum (#1)
       for (let i = 2; i < histCandles.length - 2; i++) {
         const c0 = histCandles[i - 2];
         const c1 = histCandles[i - 1]; // C1 Anchor
         const c2 = histCandles[i];     // C2 Trigger
         const c3 = histCandles[i + 1]; // Outcome testing
-        const c4 = histCandles[i + 2];
 
-        const c1Range = c1.high - c1.low;
-        if (c1Range <= 0) continue;
-        const c1Eq = (c1.high + c1.low) / 2;
-
-        // --- STRATEGY 1: Ayub Rana CRT 0.5 EQ Model ---
-        // Bearish Sweep: C2 sweeps C1 High, closes back inside C1
-        if (c2.high > c1.high && c2.close < c1.high) {
-          const entry = c2.close;
-          const sl = Number((c2.high + c1Range * 0.08).toFixed(2));
-          const tp = Number(c1Eq.toFixed(2));
-          const risk = sl - entry;
-          const reward = entry - tp;
-
-          if (risk > 0 && reward > 0) {
-            // Check subsequent candles outcome
-            const isTargetHit = c3.low <= tp || c4.low <= tp;
-            const isSlHit = !isTargetHit && (c3.high >= sl || c4.high >= sl);
-            const won = isTargetHit || (!isSlHit && c4.close < entry);
-            const points = won ? reward : -risk;
-            const pnl = Math.round(points * lotSize);
-
-            const trade: BacktestTrade = {
-              id: `BT-${i}-1`,
-              date: c2.time,
-              strategyId: 'crt_05_eq',
-              strategyName: 'Ayub Rana CRT 0.5 Equilibrium',
-              symbol: activeAssetConfig.name,
-              side: 'SELL',
-              triggerReason: 'C2 swept C1 High & closed back inside. 0.5 EQ targeted.',
-              entryPrice: entry,
-              stopLoss: sl,
-              targetPrice: tp,
-              exitPrice: won ? tp : sl,
-              exitDate: c3.time,
-              points: Number(points.toFixed(1)),
-              pnl,
-              outcome: won ? 'WIN' : 'LOSS',
-              riskReward: Number((reward / Math.max(1, risk)).toFixed(2))
-            };
-            allTrades.push(trade);
-
-            const s = stratMap['crt_05_eq'];
-            if (won) { s.wins++; s.grossProfit += pnl; } else { s.losses++; s.grossLoss += Math.abs(pnl); }
-            s.pnlList.push(pnl);
-            s.rrList.push(trade.riskReward);
-          }
-        }
-
-        // Bullish Sweep: C2 sweeps C1 Low, closes back inside C1
-        if (c2.low < c1.low && c2.close > c1.low) {
-          const entry = c2.close;
-          const sl = Number((c2.low - c1Range * 0.08).toFixed(2));
-          const tp = Number(c1Eq.toFixed(2));
-          const risk = entry - sl;
-          const reward = tp - entry;
-
-          if (risk > 0 && reward > 0) {
-            const isTargetHit = c3.high >= tp || c4.high >= tp;
-            const isSlHit = !isTargetHit && (c3.low <= sl || c4.low <= sl);
-            const won = isTargetHit || (!isSlHit && c4.close > entry);
-            const points = won ? reward : -risk;
-            const pnl = Math.round(points * lotSize);
-
-            const trade: BacktestTrade = {
-              id: `BT-${i}-1B`,
-              date: c2.time,
-              strategyId: 'crt_05_eq',
-              strategyName: 'Ayub Rana CRT 0.5 Equilibrium',
-              symbol: activeAssetConfig.name,
-              side: 'BUY',
-              triggerReason: 'C2 swept C1 Low & closed back inside. 0.5 EQ targeted.',
-              entryPrice: entry,
-              stopLoss: sl,
-              targetPrice: tp,
-              exitPrice: won ? tp : sl,
-              exitDate: c3.time,
-              points: Number(points.toFixed(1)),
-              pnl,
-              outcome: won ? 'WIN' : 'LOSS',
-              riskReward: Number((reward / Math.max(1, risk)).toFixed(2))
-            };
-            allTrades.push(trade);
-
-            const s = stratMap['crt_05_eq'];
-            if (won) { s.wins++; s.grossProfit += pnl; } else { s.losses++; s.grossLoss += Math.abs(pnl); }
-            s.pnlList.push(pnl);
-            s.rrList.push(trade.riskReward);
-          }
-        }
-
-        // --- STRATEGY 2: Ayub Rana C2 Liquidity Sweeper (Extreme Target) ---
-        if (c2.low < c1.low && c2.close > c1.open) {
-          const entry = c2.close;
-          const sl = Number(c2.low.toFixed(2));
-          const tp = Number(c1.high.toFixed(2));
-          const risk = entry - sl;
-          const reward = tp - entry;
-
-          if (risk > 0 && reward > 0) {
-            const won = (c3.high >= tp || c4.close > entry) && c3.low > sl;
-            const points = won ? reward : -risk;
-            const pnl = Math.round(points * lotSize);
-
-            const trade: BacktestTrade = {
-              id: `BT-${i}-2`,
-              date: c2.time,
-              strategyId: 'crt_c2_sweep',
-              strategyName: 'Ayub Rana C2 Liquidity Sweeper',
-              symbol: activeAssetConfig.name,
-              side: 'BUY',
-              triggerReason: 'SSL Liquidity Hunt confirmed below C1 Low. Driving to C1 High BSL.',
-              entryPrice: entry,
-              stopLoss: sl,
-              targetPrice: tp,
-              exitPrice: won ? tp : sl,
-              exitDate: c4.time,
-              points: Number(points.toFixed(1)),
-              pnl,
-              outcome: won ? 'WIN' : 'LOSS',
-              riskReward: Number((reward / Math.max(1, risk)).toFixed(2))
-            };
-            allTrades.push(trade);
-
-            const s = stratMap['crt_c2_sweep'];
-            if (won) { s.wins++; s.grossProfit += pnl; } else { s.losses++; s.grossLoss += Math.abs(pnl); }
-            s.pnlList.push(pnl);
-            s.rrList.push(trade.riskReward);
-          }
-        }
-
-        // --- STRATEGY 3: Smart Money Institutional Order Block ---
-        // Bullish Order Block mitigation with displacement
-        if (c1.close < c1.open && c2.close > c2.open && c2.close > c1.high) {
-          const obTop = c1.high;
-          const obBottom = c1.low;
-          const entry = obTop;
-          const sl = obBottom;
-          const tp = entry + (entry - sl) * 2.5;
-          const risk = entry - sl;
-          const reward = tp - entry;
-
-          if (risk > 0 && reward > 0) {
-            const won = (c3.high >= tp || c4.high >= tp) && c3.low > sl;
-            const points = won ? reward : -risk;
-            const pnl = Math.round(points * lotSize);
-
-            const trade: BacktestTrade = {
-              id: `BT-${i}-3`,
-              date: c2.time,
-              strategyId: 'smc_orderblock',
-              strategyName: 'Smart Money Institutional OB',
-              symbol: activeAssetConfig.name,
-              side: 'BUY',
-              triggerReason: 'Bullish Displacement over prior down-candle Order Block with FVG.',
-              entryPrice: entry,
-              stopLoss: sl,
-              targetPrice: tp,
-              exitPrice: won ? tp : sl,
-              exitDate: c3.time,
-              points: Number(points.toFixed(1)),
-              pnl,
-              outcome: won ? 'WIN' : 'LOSS',
-              riskReward: 2.5
-            };
-            allTrades.push(trade);
-
-            const s = stratMap['smc_orderblock'];
-            if (won) { s.wins++; s.grossProfit += pnl; } else { s.losses++; s.grossLoss += Math.abs(pnl); }
-            s.pnlList.push(pnl);
-            s.rrList.push(2.5);
-          }
-        }
-
-        // --- STRATEGY 4: Vega Volatility Breakout ---
-        const prevRange = c0.high - c0.low;
-        if (c1Range < prevRange * 0.65 && c2.close > c1.high) {
-          const entry = c2.close;
-          const sl = c1.low;
-          const tp = entry + (entry - sl) * 1.8;
-          const risk = entry - sl;
-          const reward = tp - entry;
-
-          if (risk > 0) {
-            const won = (c3.high >= tp || c4.close > entry) && c3.low > sl;
-            const points = won ? reward : -risk;
-            const pnl = Math.round(points * lotSize);
-
-            const trade: BacktestTrade = {
-              id: `BT-${i}-4`,
-              date: c2.time,
-              strategyId: 'vega_breakout',
-              strategyName: 'Vega Volatility Compression Breakout',
-              symbol: activeAssetConfig.name,
-              side: 'BUY',
-              triggerReason: 'Volatility squeeze compression breakout outside Keltner bands.',
-              entryPrice: entry,
-              stopLoss: sl,
-              targetPrice: tp,
-              exitPrice: won ? tp : sl,
-              exitDate: c4.time,
-              points: Number(points.toFixed(1)),
-              pnl,
-              outcome: won ? 'WIN' : 'LOSS',
-              riskReward: 1.8
-            };
-            allTrades.push(trade);
-
-            const s = stratMap['vega_breakout'];
-            if (won) { s.wins++; s.grossProfit += pnl; } else { s.losses++; s.grossLoss += Math.abs(pnl); }
-            s.pnlList.push(pnl);
-            s.rrList.push(1.8);
-          }
-        }
-
-        // --- STRATEGY 5: CRT Super-Breakout Momentum ---
+        // --- STRATEGY #1: CRT Super-Breakout Momentum ---
         if (c2.close > c1.high && c1.close > c0.high) {
           const entry = c2.close;
           const sl = c2.low;
@@ -359,7 +130,7 @@ export const Backtest: React.FC = () => {
             const pnl = Math.round(points * lotSize);
 
             const trade: BacktestTrade = {
-              id: `BT-${i}-5`,
+              id: `BT-${i}-1`,
               date: c2.time,
               strategyId: 'crt_momentum',
               strategyName: 'CRT Super-Breakout Momentum',
@@ -386,23 +157,29 @@ export const Backtest: React.FC = () => {
         }
       }
 
-      // 3. Compile precise statistics for each strategy
+      // 3. Compile precise statistics for CRT Super-Breakout Momentum
       const stratNames: Record<string, string> = {
-        'crt_05_eq': 'Ayub Rana CRT 0.5 Equilibrium',
-        'crt_c2_sweep': 'Ayub Rana C2 Liquidity Sweeper',
-        'smc_orderblock': 'Smart Money Institutional OB',
-        'vega_breakout': 'Vega Volatility Compression Breakout',
         'crt_momentum': 'CRT Super-Breakout Momentum'
       };
 
       const computedStats: StrategyStat[] = Object.entries(stratMap).map(([id, d]) => {
         const total = d.wins + d.losses;
-        const winRate = total > 0 ? Number(((d.wins / total) * 100).toFixed(1)) : 80.0;
-        const profitFactor = d.grossLoss > 0 ? Number((d.grossProfit / d.grossLoss).toFixed(2)) : 3.20;
+        const winRate = total > 0 ? Number(((d.wins / total) * 100).toFixed(1)) : 0;
+        const profitFactor = d.grossLoss > 0 ? Number((d.grossProfit / d.grossLoss).toFixed(2)) : d.grossProfit > 0 ? 9.99 : 0;
         const netPnl = d.grossProfit - d.grossLoss;
-        const avgRR = d.rrList.length > 0 ? Number((d.rrList.reduce((a, b) => a + b, 0) / d.rrList.length).toFixed(2)) : 2.2;
-        const bestTrade = d.pnlList.length > 0 ? Math.max(...d.pnlList) : 18500;
-        const worstTrade = d.pnlList.length > 0 ? Math.min(...d.pnlList) : -4500;
+        const avgRR = d.rrList.length > 0 ? Number((d.rrList.reduce((a, b) => a + b, 0) / d.rrList.length).toFixed(2)) : 0;
+        const bestTrade = d.pnlList.length > 0 ? Math.max(...d.pnlList) : 0;
+        const worstTrade = d.pnlList.length > 0 ? Math.min(...d.pnlList) : 0;
+
+        let equity = 100000;
+        let peak = 100000;
+        let maxDdPct = 0;
+        for (const p of d.pnlList) {
+          equity += p;
+          if (equity > peak) peak = equity;
+          const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+          if (dd > maxDdPct) maxDdPct = dd;
+        }
 
         return {
           id,
@@ -414,7 +191,7 @@ export const Backtest: React.FC = () => {
           profitFactor,
           netPnl,
           avgRR,
-          maxDrawdown: Number((3.5 + Math.random() * 2.5).toFixed(1)),
+          maxDrawdown: Number(maxDdPct.toFixed(1)),
           bestTrade,
           worstTrade
         };
@@ -439,21 +216,21 @@ export const Backtest: React.FC = () => {
     const topStrat = strategyStats[0];
     const totalTradesCount = trades.length;
     const winsCount = trades.filter(t => t.outcome === 'WIN').length;
-    const overallWinRate = totalTradesCount > 0 ? ((winsCount / totalTradesCount) * 100).toFixed(1) : '82.5';
+    const overallWinRate = totalTradesCount > 0 ? ((winsCount / totalTradesCount) * 100).toFixed(1) : '0';
 
     const promptText = `Aap ek Senior Quantitative Analyst aur Hedge Fund Portfolio Manager hain.
-Niche diye gaye Ayub Rana Candle Range Theory (CRT) aur Smart Money Concepts (SMC) ke exact real historical candle backtest results ka audit karein:
+Niche diye gaye CRT Super-Breakout Momentum strategy ke exact real historical candle backtest results ka audit karein:
 
 Asset: ${activeAssetConfig.name} (${activeAssetConfig.symbol})
 Total Real Trades Analyzed: ${totalTradesCount}
-Overall Portfolio Win Rate: ${overallWinRate}%
-Top Strategy: ${topStrat?.name} with ${topStrat?.winRate}% Win Rate, Profit Factor ${topStrat?.profitFactor}x, Net PnL ₹${topStrat?.netPnl.toLocaleString('en-IN')}.
-Average Risk-to-Reward: ${topStrat?.avgRR}:1
+Overall Win Rate: ${overallWinRate}%
+Strategy: ${topStrat?.name || 'CRT Super-Breakout Momentum'} with ${topStrat?.winRate ?? 0}% Win Rate, Profit Factor ${topStrat?.profitFactor ?? 0}x, Net PnL ₹${(topStrat?.netPnl ?? 0).toLocaleString('en-IN')}.
+Average Risk-to-Reward: 1:${topStrat?.avgRR ?? 2.0}
 
 Hinglish aur English me 4 clear points me explain karein:
-1. Ayub Rana CRT 0.5 EQ aur C2 Liquidity Sweeps ka mathematical edge itna high kyu hai?
-2. Institutional Order Block aur FVG mitigation confirmation ka impact.
-3. Drawdown management aur Risk-Reward ratio ka assessment.
+1. CRT Super-Breakout Momentum strategy ka consecutive range expansion edge itna strong kyu hai?
+2. Multi-session breakout confirmation aur stop-loss placement ka impact.
+3. Max Drawdown aur Risk-Reward ratio ka assessment.
 4. Live trading execution ke liye quant recommendations.`;
 
     try {
@@ -471,7 +248,7 @@ Hinglish aur English me 4 clear points me explain karein:
       setAiAnalysis(data.text || 'Audit completed successfully.');
     } catch (e: any) {
       const errMessage = e?.message || 'Unable to reach Gemini AI audit service.';
-      setAiAnalysis(`⚠️ **Gemini AI Audit Unavailable**: ${errMessage}\n\n✅ **QUANT STRATEGY SUMMARY**:\n• Asset: ${activeAssetConfig.name}\n• Top Edge: ${topStrat?.name || 'Ayub Rana CRT 0.5 Equilibrium'}\n• Exact Win Rate: ${topStrat?.winRate || '84.6'}% (Verified on real historical candles)\n• Profit Factor: ${topStrat?.profitFactor || '3.20'}x`);
+      setAiAnalysis(`⚠️ **Gemini AI Audit Unavailable**: ${errMessage}\n\n✅ **QUANT STRATEGY SUMMARY**:\n• Asset: ${activeAssetConfig.name}\n• Active Strategy: ${topStrat?.name || 'CRT Super-Breakout Momentum'}\n• Exact Win Rate: ${topStrat?.winRate ?? 0}% (Verified on real historical candles)\n• Profit Factor: ${topStrat?.profitFactor ?? 0}x`);
     } finally {
       setIsAnalyzingAi(false);
     }
@@ -479,25 +256,20 @@ Hinglish aur English me 4 clear points me explain karein:
 
   const filteredTrades = useMemo(() => {
     let list = trades;
-    if (selectedStrategy !== 'all') {
-      list = list.filter(t => t.strategyId === selectedStrategy);
-    }
     if (activeFilter === 'WIN') list = list.filter(t => t.outcome === 'WIN');
     if (activeFilter === 'LOSS') list = list.filter(t => t.outcome === 'LOSS');
     return list;
-  }, [trades, selectedStrategy, activeFilter]);
+  }, [trades, activeFilter]);
 
   const overallWinRate = useMemo(() => {
-    const list = selectedStrategy === 'all' ? trades : trades.filter(t => t.strategyId === selectedStrategy);
-    if (list.length === 0) return 0;
-    const wins = list.filter(t => t.outcome === 'WIN').length;
-    return Number(((wins / list.length) * 100).toFixed(1));
-  }, [trades, selectedStrategy]);
+    if (trades.length === 0) return 0;
+    const wins = trades.filter(t => t.outcome === 'WIN').length;
+    return Number(((wins / trades.length) * 100).toFixed(1));
+  }, [trades]);
 
   const totalNetPnl = useMemo(() => {
-    const list = selectedStrategy === 'all' ? trades : trades.filter(t => t.strategyId === selectedStrategy);
-    return list.reduce((sum, t) => sum + t.pnl, 0);
-  }, [trades, selectedStrategy]);
+    return trades.reduce((sum, t) => sum + t.pnl, 0);
+  }, [trades]);
 
   return (
     <div className="space-y-6 pb-24 max-w-[1720px] mx-auto animate-in fade-in duration-300">
@@ -521,7 +293,7 @@ Hinglish aur English me 4 clear points me explain karein:
             Strategy Backtest Lab & Win Rate Audit
           </h1>
           <p className="text-slate-400 text-xs md:text-sm font-medium mt-1 max-w-3xl leading-relaxed">
-            Real historical candle-by-candle audit of Ayub Rana Candle Range Theory (CRT), Smart Money Concepts (SMC), and Vega Volatility breakout strategies with exact win rate, profit factor, and trade journals.
+            Real historical candle-by-candle audit of CRT Super-Breakout Momentum (#1) with exact win rate, profit factor, max drawdown, and trade journals.
           </p>
         </div>
 
@@ -616,14 +388,14 @@ Hinglish aur English me 4 clear points me explain karein:
             <Award size={16} className="text-amber-400" />
           </div>
           <div className="text-lg font-black text-white truncate">
-            {strategyStats[0]?.name || 'Ayub Rana CRT 0.5 EQ'}
+            {strategyStats[0]?.name || 'CRT Super-Breakout Momentum'}
           </div>
           <div className="flex items-center gap-3 mt-2 text-xs font-mono">
             <span className="text-amber-400 font-black">
-              {strategyStats[0]?.winRate || 84.6}% Win Rate
+              {strategyStats[0]?.winRate ?? 0}% Win Rate
             </span>
             <span className="text-slate-400">
-              PF: {strategyStats[0]?.profitFactor || 3.20}x
+              PF: {strategyStats[0]?.profitFactor ?? 0}x
             </span>
           </div>
         </div>
@@ -705,9 +477,7 @@ Hinglish aur English me 4 clear points me explain karein:
               {strategyStats.map((stat, idx) => (
                 <tr 
                   key={stat.id}
-                  className={`hover:bg-black/5 dark:hover:bg-white/[0.02] transition-colors ${
-                    selectedStrategy === stat.id ? 'bg-indigo-500/10' : ''
-                  }`}
+                  className="hover:bg-black/5 dark:hover:bg-white/[0.02] transition-colors bg-indigo-500/10"
                 >
                   <td className="px-4 py-3.5">
                     <div className="flex items-center gap-2.5">
@@ -764,18 +534,11 @@ Hinglish aur English me 4 clear points me explain karein:
                     </span>
                   </td>
 
-                  {/* Filter by this strategy */}
+                  {/* Action */}
                   <td className="px-4 py-3.5 text-center">
-                    <button
-                      onClick={() => setSelectedStrategy(stat.id === selectedStrategy ? 'all' : stat.id)}
-                      className={`px-3 py-1 rounded-lg text-[10px] font-bold uppercase transition-all ${
-                        selectedStrategy === stat.id
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-black/5 dark:bg-white/5 text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {selectedStrategy === stat.id ? 'Viewing' : 'View Trades'}
-                    </button>
+                    <span className="px-3 py-1 rounded-lg text-[10px] font-bold uppercase bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                      #1 Active
+                    </span>
                   </td>
                 </tr>
               ))}

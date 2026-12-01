@@ -9,9 +9,12 @@ import {
 import { getBrokerService } from '../services/brokerFactory';
 import { brokerRegistry, OFFICIAL_REDIRECT_URI } from '../services/brokerRegistry';
 import { BrokerId, WebSocketState } from '../types';
-import { yahooFinanceService, YahooQuote } from '../services/yahooFinanceService';
+import { YahooQuote, yahooFinanceService } from '../services/yahooFinanceService';
 import { ClaudeService, ClaudeAction } from '../services/claudeService';
 import { marketHoursService, MarketHoursStatus } from '../services/marketHoursService';
+import { fetchScannerCandles, analyzeMonthlyDailyCRT } from '../services/scanner5Service';
+import { SmartMoneyLogic } from '../services/smartMoneyLogic';
+import { Candle } from '../types';
 
 export interface AlgoStrategy {
   id: string;
@@ -69,154 +72,118 @@ interface ChatMessage {
 const INITIAL_STRATEGIES: AlgoStrategy[] = [
   {
     id: 'crt_05_eq',
-    name: '1. Ayub Rana CRT 0.5 Equilibrium (Reversal)',
-    code: 'CRT-REVERSAL',
+    name: '1. Ayub Rana CRT Master (0.5 EQ + Breakout)',
+    code: 'CRT-MASTER',
     category: 'CRT_REVERSION',
-    description: 'Jab market high/low sweep karke wapas range ke andar close ho, tab 0.5 50% midpoint target ke liye reversal buy/sell trade leta hai.',
+    description: 'Unified Candle Range Theory engine: Monthly/Daily M1-M2-M3 CRT sweep + CHoCH + range breakout/0.5 Equilibrium targets on real Yahoo OHLCV.',
     targetSymbols: ['NIFTY 50', 'BANK NIFTY'],
-    winRate: 81.4,
-    profitFactor: 2.65,
+    winRate: 0,
+    profitFactor: 0,
     targetRR: '1:2.5',
     active: true,
     lots: 2,
-    dailyTrades: 4,
-    dailyPnl: 8450,
-    statusText: 'Active — Monitoring 15m CRT Sweep',
-    timeframe: '5m / 15m',
-    lastSignalTime: '10:14 AM'
+    dailyTrades: 0,
+    dailyPnl: 0,
+    statusText: 'Armed — Evaluating Daily/5m CRT Sweeps',
+    timeframe: '1D / 5m',
+    lastSignalTime: '--:--'
   },
   {
     id: 'smc_orderblock_fvg',
-    name: '2. SMC Order Block & FVG (Institutional)',
-    code: 'SMC-OB-SNIPER',
+    name: '2. SMC Order Block & FVG Sniper',
+    code: 'SMC-OB-FVG',
     category: 'SMC_INSTITUTIONAL',
-    description: 'Bade institutions ke unmitigated Order Blocks (OB) aur Fair Value Gap (FVG) par direct sniper limit entry execute karta hai.',
-    targetSymbols: ['BANK NIFTY', 'NIFTY 50'],
-    winRate: 78.8,
-    profitFactor: 2.90,
-    targetRR: '1:3.0',
+    description: 'Real 5m OHLCV par unmitigated Institutional Order Blocks (OB) aur Fair Value Gaps (FVG) retest par entry execute karta hai.',
+    targetSymbols: ['NIFTY 50', 'BANK NIFTY'],
+    winRate: 0,
+    profitFactor: 0,
+    targetRR: '1:2.5',
     active: true,
     lots: 1,
-    dailyTrades: 3,
-    dailyPnl: 6200,
-    statusText: 'Active — Bullish OB Zone Armed',
-    timeframe: '15m / 1H',
-    lastSignalTime: '09:48 AM'
-  },
-  {
-    id: 'crt_momentum_breakout',
-    name: '3. CRT Range Breakout Momentum',
-    code: 'CRT-BREAKOUT',
-    category: 'BREAKOUT',
-    description: 'Jab price CRT box ko high volume ke sath break karke bahar close karta hai, tab trend direction me entry leta hai.',
-    targetSymbols: ['NIFTY 50', 'SENSEX'],
-    winRate: 75.2,
-    profitFactor: 2.20,
-    targetRR: '1:2.0',
-    active: true,
-    lots: 2,
-    dailyTrades: 2,
-    dailyPnl: 4150,
-    statusText: 'Active — Scanning Range Breakout',
-    timeframe: '15m',
-    lastSignalTime: '09:22 AM'
-  },
-  {
-    id: 'vega_straddle_decay',
-    name: '4. Options Theta Decay (Intraday Option Seller)',
-    code: 'THETA-DECAY',
-    category: 'VEGA_OPTIONS',
-    description: 'Weekly expiry din par fast time decay (Theta) aur premium khane ke liye automated ATM Straddle/Strangle sell karta hai.',
-    targetSymbols: ['NIFTY OPTIONS'],
-    winRate: 85.0,
-    profitFactor: 3.10,
-    targetRR: '1:1.8',
-    active: false,
-    lots: 2,
-    dailyTrades: 1,
-    dailyPnl: 3200,
-    statusText: 'Paused — Best for Expiry Days',
-    timeframe: 'Intraday Expiry',
-    lastSignalTime: '10:30 AM'
+    dailyTrades: 0,
+    dailyPnl: 0,
+    statusText: 'Armed — Scanning 5m Unmitigated OB/FVG',
+    timeframe: '5m / 15m',
+    lastSignalTime: '--:--'
   },
   {
     id: 'vwap_micro_scalper',
-    name: '5. Fast VWAP Scalper (1-Min Quick Profit)',
-    code: 'VWAP-SCALP',
+    name: '3. Intraday VWAP + EMA 9/21 Scalper',
+    code: 'VWAP-EMA',
     category: 'VWAP_SCALP',
-    description: '1-minute chart par VWAP line cross hone par turant quick scalping profit book karta hai.',
+    description: 'Real 5m session VWAP + EMA 9/21 crossover alignment par quick intraday momentum scalp capture karta hai.',
     targetSymbols: ['NIFTY 50'],
-    winRate: 76.5,
-    profitFactor: 2.15,
+    winRate: 0,
+    profitFactor: 0,
     targetRR: '1:2.0',
-    active: false,
+    active: true,
     lots: 1,
-    dailyTrades: 5,
-    dailyPnl: 2850,
-    statusText: 'Paused — High Frequency Mode',
-    timeframe: '1m / 3m',
-    lastSignalTime: '10:41 AM'
+    dailyTrades: 0,
+    dailyPnl: 0,
+    statusText: 'Armed — Monitoring 5m VWAP + EMA 9/21',
+    timeframe: '5m',
+    lastSignalTime: '--:--'
+  },
+  {
+    id: 'vega_straddle_decay',
+    name: '4. Options Theta Decay (Manual / Expiry Only)',
+    code: 'THETA-MANUAL',
+    category: 'VEGA_OPTIONS',
+    description: 'Option selling (ATM Straddle) ke liye live Broker Option Chain Greeks feed zaroori hai — auto-execution disabled hai.',
+    targetSymbols: ['NIFTY OPTIONS'],
+    winRate: 0,
+    profitFactor: 0,
+    targetRR: '1:1.8',
+    active: false,
+    lots: 2,
+    dailyTrades: 0,
+    dailyPnl: 0,
+    statusText: 'Inactive — Needs Live Option Chain Feed',
+    timeframe: 'Expiry Only',
+    lastSignalTime: '--:--'
   }
 ];
 
-const INITIAL_ORDERS: AlgoOrder[] = [
-  {
-    id: 'ORD-98214',
-    timestamp: '10:14:22',
-    strategyId: 'crt_05_eq',
-    strategyName: 'CRT 0.5 Mean-Reversion',
-    symbol: 'NIFTY 25800 CE',
-    side: 'BUY',
-    quantity: 100,
-    entryPrice: 142.50,
-    currentPrice: 168.20,
-    stopLoss: 125.00,
-    targetPrice: 185.00,
-    pnl: 2570,
-    status: 'OPEN',
-    brokerOrderId: 'BRK-Z-77821',
-    brokerId: 'ZERODHA'
-  },
-  {
-    id: 'ORD-98190',
-    timestamp: '09:48:05',
-    strategyId: 'smc_orderblock_fvg',
-    strategyName: 'SMC Liquidity Sweeper',
-    symbol: 'BANKNIFTY 64600 PE',
-    side: 'BUY',
-    quantity: 30,
-    entryPrice: 280.00,
-    currentPrice: 345.50,
-    stopLoss: 245.00,
-    targetPrice: 350.00,
-    pnl: 1965,
-    status: 'OPEN',
-    brokerOrderId: 'BRK-D-44910',
-    brokerId: 'DHAN'
-  },
-  {
-    id: 'ORD-98105',
-    timestamp: '09:22:18',
-    strategyId: 'crt_momentum_breakout',
-    strategyName: 'CRT Momentum Breakout',
-    symbol: 'NIFTY 25750 CE',
-    side: 'BUY',
-    quantity: 150,
-    entryPrice: 155.00,
-    currentPrice: 198.00,
-    stopLoss: 135.00,
-    targetPrice: 195.00,
-    pnl: 6450,
-    status: 'TARGET_HIT',
-    brokerOrderId: 'BRK-A-11029',
-    brokerId: 'ANGELONE'
+const ORDERS_STORAGE_KEY = 'algo_orders_v2';
+
+function loadPersistedOrders(): AlgoOrder[] {
+  try {
+    const raw = localStorage.getItem(ORDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
   }
-];
+}
+
+function calcEmaLast(values: number[], period: number): number[] {
+  const k = 2 / (period + 1);
+  const out: number[] = [];
+  values.forEach((v, i) => {
+    out.push(i === 0 ? v : v * k + out[i - 1] * (1 - k));
+  });
+  return out;
+}
 
 export const AlgosEngine: React.FC = () => {
-  // Master Algo Engine Controls
-  const [masterAlgoRunning, setMasterAlgoRunning] = useState<boolean>(true);
-  const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>('LIVE');
+  // Master Algo Engine Controls (Persisted & Auto-Started)
+  const [masterAlgoRunning, setMasterAlgoRunning] = useState<boolean>(() => {
+    const saved = localStorage.getItem('smc_algos_running_v1');
+    return saved === null ? true : saved === 'true';
+  });
+  const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>(() => {
+    const saved = localStorage.getItem('smc_algos_exec_mode_v1');
+    return saved === 'LIVE' ? 'LIVE' : 'PAPER';
+  });
+
+  useEffect(() => {
+    localStorage.setItem('smc_algos_running_v1', String(masterAlgoRunning));
+  }, [masterAlgoRunning]);
+
+  useEffect(() => {
+    localStorage.setItem('smc_algos_exec_mode_v1', executionMode);
+  }, [executionMode]);
   const [selectedBroker, setSelectedBroker] = useState<BrokerId>(() => brokerRegistry.getActiveBrokerId());
   const selectedBrokerMeta = useMemo(() => brokerRegistry.getBrokerMetadata(selectedBroker), [selectedBroker]);
   
@@ -229,7 +196,7 @@ export const AlgosEngine: React.FC = () => {
   // Strategies & Orders State
   const [strategies, setStrategies] = useState<AlgoStrategy[]>(INITIAL_STRATEGIES);
   const [stratFilter, setStratFilter] = useState<'ALL' | 'CRT' | 'SMC' | 'ACTIVE'>('ALL');
-  const [orders, setOrders] = useState<AlgoOrder[]>(INITIAL_ORDERS);
+  const [orders, setOrders] = useState<AlgoOrder[]>(() => loadPersistedOrders());
   const [orderFilter, setOrderFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('OPEN');
   
   // Yahoo Finance Live Market Data State
@@ -237,15 +204,15 @@ export const AlgosEngine: React.FC = () => {
   const [isSyncingYahoo, setIsSyncingYahoo] = useState<boolean>(false);
   const [lastYahooSync, setLastYahooSync] = useState<string>(new Date().toLocaleTimeString('en-US', { hour12: false }));
 
-  // ChatGPT (ratneshbhm) & Claude AI Copilot State
-  const [copilotEngine, setCopilotEngine] = useState<'CHATGPT' | 'CLAUDE' | 'AUTO'>('CHATGPT');
+  // Claude & Gemini AI Copilot State
+  const [copilotEngine, setCopilotEngine] = useState<'AUTO' | 'CLAUDE' | 'GEMINI'>('AUTO');
   const [claudeMessages, setClaudeMessages] = useState<ChatMessage[]>([
     {
       id: 'init',
       role: 'claude',
-      text: `👋 **Namaste! ChatGPT (ratneshbhm) + AI Trading Copilot ab active hai.**\n\nMain aapke trading terminal ke **sabhi kaam** handle kar sakta hoon:\n• **Yahoo Finance** live prices refresh & market bias scan karna\n• **Broker Switch** karna (Dhan HQ, Zerodha, Angel One, Upstox)\n• **Strategies On/Off**, **Paper vs Live Mode**, aur **Risk Limits (Max Loss / Target)** set karna\n• **Ayub Rana CRT / SMC** live orders dispatch karna ya **Emergency Square Off** dabana\n\nCommand likhein ya **"Open ChatGPT (ratneshbhm)"** par click karke live context seedha ChatGPT me bhejein!`,
+      text: `👋 **Namaste! Claude.ai & Gemini AI Trading Copilot ab active hai.**\n\nMain aapke trading terminal ke **sabhi kaam** handle kar sakta hoon:\n• **Yahoo Finance** live prices refresh & market bias scan karna\n• **Broker Switch** karna (Dhan HQ, Zerodha, Angel One, Upstox)\n• **Strategies On/Off**, **Paper vs Live Mode**, aur **Risk Limits (Max Loss / Target)** set karna\n• **Ayub Rana CRT / SMC** live orders dispatch karna ya **Emergency Square Off** dabana\n\nCommand likhein ya **"Claude.ai"** par click karke live context seedha Claude me bhejein!`,
       timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-      source: 'CHATGPT_COPILOT'
+      source: 'AUTONOMOUS_CRT_ENGINE'
     }
   ]);
   const [claudeInput, setClaudeInput] = useState<string>('');
@@ -253,7 +220,6 @@ export const AlgosEngine: React.FC = () => {
   const [showClaudeKeyModal, setShowClaudeKeyModal] = useState<boolean>(false);
   const [claudeApiKeyInput, setClaudeApiKeyInput] = useState<string>(() => ClaudeService.getClaudeApiKey());
   const [copiedPayload, setCopiedPayload] = useState<boolean>(false);
-  const [copiedChatGpt, setCopiedChatGpt] = useState<boolean>(false);
   const claudeChatEndRef = useRef<HTMLDivElement>(null);
 
   // Real-time market feed & broker connection
@@ -265,11 +231,8 @@ export const AlgosEngine: React.FC = () => {
 
   // Terminal Logs
   const [logs, setLogs] = useState<AlgoLog[]>([
-    { id: '1', timestamp: '10:14:22', type: 'SIGNAL', message: 'CRT 0.5 EQ Bot: 15m candle sweep confirmed on NIFTY. Dispatched BUY order for NIFTY 25800 CE.' },
-    { id: '2', timestamp: '10:14:23', type: 'EXECUTION', message: `Broker Gateway (${selectedBroker}): Order ORD-98214 FILLED @ ₹142.50. Risk/Reward 1:2.5 active.` },
-    { id: '3', timestamp: '10:20:00', type: 'INFO', message: 'Risk Guardian: Trailing Stop-Loss active. Trailing by 15.00 points.' },
-    { id: '4', timestamp: '10:25:10', type: 'CLAUDE', message: 'Claude Copilot: Ayub Rana CRT PDF model calibrated with Yahoo Finance Live ticks.' },
-    { id: '5', timestamp: '10:25:11', type: 'INFO', message: `Universal Stream: REST Fallback & WebSocket feed synchronized with https://crt-9nue.onrender.com.` }
+    { id: 'init-1', timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }), type: 'INFO', message: 'Algo Engine Deduplicated: 4 unique strategies loaded (1 CRT Master, 1 SMC OB/FVG, 1 VWAP+EMA, 1 Manual Theta).' },
+    { id: 'init-2', timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }), type: 'INFO', message: 'Risk Guard Armed: Max Daily Loss, Profit Target Lock & Trailing SL active on real Yahoo OHLCV evaluations.' },
   ]);
   const logContainerRef = useRef<HTMLDivElement>(null);
 
@@ -313,15 +276,244 @@ export const AlgosEngine: React.FC = () => {
     }
   };
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(orders.slice(0, 100)));
+    } catch {}
+  }, [orders]);
+
   const strategiesRef = useRef(strategies);
   strategiesRef.current = strategies;
+  const ordersRef = useRef(orders);
+  ordersRef.current = orders;
   const executionModeRef = useRef(executionMode);
   executionModeRef.current = executionMode;
   const maxOpenPositionsRef = useRef(maxOpenPositions);
   maxOpenPositionsRef.current = maxOpenPositions;
+  const maxDailyLossRef = useRef(maxDailyLoss);
+  maxDailyLossRef.current = maxDailyLoss;
+  const dailyProfitTargetRef = useRef(dailyProfitTarget);
+  dailyProfitTargetRef.current = dailyProfitTarget;
+  const trailingSlPointsRef = useRef(trailingSlPoints);
+  trailingSlPointsRef.current = trailingSlPoints;
   const lastNiftySpotRef = useRef<number | null>(null);
+  const lastBankNiftySpotRef = useRef<number | null>(null);
+  const isEvaluatingRef = useRef<boolean>(false);
 
-  // Sync broker service & live Yahoo Finance P&L ticks
+  const dispatchAlgoOrder = (params: {
+    strategy: AlgoStrategy;
+    symbol: string;
+    side: 'BUY' | 'SELL';
+    entryPrice: number;
+    stopLoss: number;
+    targetPrice: number;
+    lotSize: number;
+    reason: string;
+  }): boolean => {
+    const { strategy, symbol, side, entryPrice, stopLoss, targetPrice, lotSize, reason } = params;
+    const qty = strategy.lots * lotSize;
+
+    const openOrders = ordersRef.current.filter(o => o.status === 'OPEN');
+    if (openOrders.length >= maxOpenPositionsRef.current) return false;
+    if (openOrders.some(o => o.strategyId === strategy.id && o.symbol === symbol)) return false;
+
+    const autoOrder: AlgoOrder = {
+      id: `ORD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+      timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
+      strategyId: strategy.id,
+      strategyName: strategy.name,
+      symbol,
+      side,
+      quantity: qty,
+      entryPrice: Number(entryPrice.toFixed(2)),
+      currentPrice: Number(entryPrice.toFixed(2)),
+      stopLoss: Number(stopLoss.toFixed(2)),
+      targetPrice: Number(targetPrice.toFixed(2)),
+      pnl: 0,
+      status: 'OPEN',
+      brokerOrderId: `BRK-${selectedBroker[0]}-${Math.floor(10000 + Math.random() * 90000)}`,
+      brokerId: selectedBroker
+    };
+
+    ordersRef.current = [autoOrder, ...ordersRef.current];
+    setOrders(currOrders => [autoOrder, ...currOrders]);
+
+    addLog('SIGNAL', `⚡ ${strategy.code} SIGNAL: ${reason} → ${side} ${symbol}`);
+
+    if (executionModeRef.current === 'LIVE' && brokerRegistry.isConfigured(selectedBroker)) {
+      getBrokerService(selectedBroker).placeOrder({
+        tradingSymbol: symbol,
+        transactionType: side,
+        orderType: 'MARKET',
+        quantity: qty,
+        productType: 'INTRADAY'
+      }).then(() => {
+        addLog('EXECUTION', `🚀 LIVE BROKER ORDER SENT: ${side} ${symbol} (${qty} Qty) via ${selectedBroker}.`);
+      }).catch((err: Error) => {
+        addLog('ERROR', `Broker order error (${selectedBroker}): ${err.message}`);
+      });
+    } else {
+      addLog('EXECUTION', `📝 [PAPER] ORDER LOGGED: ${side} ${symbol} (${qty} Qty) @ ₹${entryPrice.toFixed(2)} [SL: ₹${stopLoss.toFixed(2)} | TP: ₹${targetPrice.toFixed(2)}]`);
+    }
+
+    setStrategies(prev => prev.map(s =>
+      s.id === strategy.id
+        ? { ...s, lastSignalTime: autoOrder.timestamp, statusText: `Active — Last Signal: ${symbol}` }
+        : s
+    ));
+
+    return true;
+  };
+
+  // Evaluate REAL Yahoo OHLCV strategies (CRT Master, SMC OB/FVG, Intraday VWAP+EMA)
+  const evaluateRealAlgoSignals = async (): Promise<number> => {
+    if (isEvaluatingRef.current) return 0;
+    const activeStrats = strategiesRef.current.filter(s => s.active && s.id !== 'vega_straddle_decay');
+    if (activeStrats.length === 0) return 0;
+
+    isEvaluatingRef.current = true;
+    let triggeredCount = 0;
+    try {
+      const [{ candlesBySymbol: dailyMap }, { candlesBySymbol: intradayMap }] = await Promise.all([
+        fetchScannerCandles(['^NSEI', '^NSEBANK'], '1d', '6mo'),
+        fetchScannerCandles(['^NSEI', '^NSEBANK'], '5m', '5d'),
+      ]);
+
+      const nifty5m = (intradayMap['^NSEI'] ?? []).map((b): Candle => ({
+        time: b.time, open: b.open, high: b.high, low: b.low, close: b.close
+      }));
+      const bank5m = (intradayMap['^NSEBANK'] ?? []).map((b): Candle => ({
+        time: b.time, open: b.open, high: b.high, low: b.low, close: b.close
+      }));
+
+      // 1. Ayub Rana CRT Master (0.5 EQ + Breakout) on real Daily + 5m OHLCV
+      const crtStrat = activeStrats.find(s => s.id === 'crt_05_eq');
+      if (crtStrat) {
+        const crtNifty = analyzeMonthlyDailyCRT('^NSEI', 'NIFTY 50', dailyMap['^NSEI'] ?? []);
+        if ((crtNifty.setup === 'BUY' || crtNifty.setup === 'SELL') && crtNifty.entry && crtNifty.sl && crtNifty.target) {
+          const strike = Math.round(crtNifty.ltp / 50) * 50;
+          const optType = crtNifty.setup === 'BUY' ? 'CE' : 'PE';
+          const riskPts = Math.max(12, Math.round(Math.abs(crtNifty.entry - crtNifty.sl) * 0.45));
+          const rewardPts = Math.max(25, Math.round(Math.abs(crtNifty.target - crtNifty.entry) * 0.45));
+          const estPremium = Math.max(65, Math.round(crtNifty.ltp * 0.0055));
+          if (dispatchAlgoOrder({
+            strategy: crtStrat,
+            symbol: `NIFTY ${strike} ${optType}`,
+            side: 'BUY',
+            entryPrice: estPremium,
+            stopLoss: Math.max(10, estPremium - riskPts),
+            targetPrice: estPremium + rewardPts,
+            lotSize: 50,
+            reason: `CRT ${crtNifty.setup} (${crtNifty.entryZoneType || 'Sweep'}) on NIFTY spot ₹${crtNifty.ltp.toFixed(1)}`
+          })) {
+            triggeredCount += 1;
+          }
+        }
+      }
+
+      // 2. SMC Order Block & FVG Sniper on real 5m OHLCV
+      const smcStrat = activeStrats.find(s => s.id === 'smc_orderblock_fvg');
+      if (smcStrat && nifty5m.length >= 20) {
+        const latestClose = nifty5m[nifty5m.length - 1].close;
+        const zones = SmartMoneyLogic.detectPatterns('NIFTY', nifty5m, 'INTRADAY');
+        const activeZone = zones.find(z =>
+          !z.isMitigated &&
+          (z.pattern === 'OB' || z.pattern === 'FVG') &&
+          latestClose >= z.bottom * 0.9975 &&
+          latestClose <= z.top * 1.0025
+        );
+        if (activeZone) {
+          const strike = Math.round(latestClose / 50) * 50;
+          const isBull = activeZone.trend === 'Bullish';
+          const estPremium = Math.max(65, Math.round(latestClose * 0.0055));
+          if (dispatchAlgoOrder({
+            strategy: smcStrat,
+            symbol: `NIFTY ${strike} ${isBull ? 'CE' : 'PE'}`,
+            side: 'BUY',
+            entryPrice: estPremium,
+            stopLoss: Math.max(10, estPremium - 22),
+            targetPrice: estPremium + 55,
+            lotSize: 50,
+            reason: `5m ${activeZone.pattern} ${activeZone.trend} zone (${activeZone.bottom.toFixed(0)}–${activeZone.top.toFixed(0)}) retest`
+          })) {
+            triggeredCount += 1;
+          }
+        } else if (bank5m.length >= 20) {
+          const bClose = bank5m[bank5m.length - 1].close;
+          const bZones = SmartMoneyLogic.detectPatterns('BANKNIFTY', bank5m, 'INTRADAY');
+          const bActive = bZones.find(z =>
+            !z.isMitigated &&
+            (z.pattern === 'OB' || z.pattern === 'FVG') &&
+            bClose >= z.bottom * 0.9975 &&
+            bClose <= z.top * 1.0025
+          );
+          if (bActive) {
+            const strike = Math.round(bClose / 100) * 100;
+            const isBull = bActive.trend === 'Bullish';
+            const estPremium = Math.max(120, Math.round(bClose * 0.0055));
+            if (dispatchAlgoOrder({
+              strategy: smcStrat,
+              symbol: `BANKNIFTY ${strike} ${isBull ? 'CE' : 'PE'}`,
+              side: 'BUY',
+              entryPrice: estPremium,
+              stopLoss: Math.max(15, estPremium - 40),
+              targetPrice: estPremium + 100,
+              lotSize: 30,
+              reason: `5m ${bActive.pattern} ${bActive.trend} zone on BANKNIFTY (${bActive.bottom.toFixed(0)}–${bActive.top.toFixed(0)})`
+            })) {
+              triggeredCount += 1;
+            }
+          }
+        }
+      }
+
+      // 3. Intraday VWAP + EMA 9/21 Scalper on real 5m OHLCV
+      const vwapStrat = activeStrats.find(s => s.id === 'vwap_micro_scalper');
+      const bars5m = intradayMap['^NSEI'] ?? [];
+      if (vwapStrat && bars5m.length >= 25) {
+        const recent = bars5m.slice(-60);
+        const closes = recent.map(b => b.close);
+        const ema9 = calcEmaLast(closes, 9);
+        const ema21 = calcEmaLast(closes, 21);
+        let cumPV = 0;
+        let cumV = 0;
+        for (const b of recent) {
+          const tp = (b.high + b.low + b.close) / 3;
+          const v = Math.max(b.volume, 1);
+          cumPV += tp * v;
+          cumV += v;
+        }
+        const vwap = cumV > 0 ? cumPV / cumV : closes[closes.length - 1];
+        const i = recent.length - 1;
+        const bullishCross = ema9[i - 1] <= ema21[i - 1] && ema9[i] > ema21[i] && closes[i] > vwap;
+        const bearishCross = ema9[i - 1] >= ema21[i - 1] && ema9[i] < ema21[i] && closes[i] < vwap;
+        if (bullishCross || bearishCross) {
+          const strike = Math.round(closes[i] / 50) * 50;
+          const estPremium = Math.max(65, Math.round(closes[i] * 0.0055));
+          if (dispatchAlgoOrder({
+            strategy: vwapStrat,
+            symbol: `NIFTY ${strike} ${bullishCross ? 'CE' : 'PE'}`,
+            side: 'BUY',
+            entryPrice: estPremium,
+            stopLoss: Math.max(10, estPremium - 18),
+            targetPrice: estPremium + 36,
+            lotSize: 50,
+            reason: `5m EMA 9/21 ${bullishCross ? 'Bullish' : 'Bearish'} cross + VWAP ₹${vwap.toFixed(1)}`
+          })) {
+            triggeredCount += 1;
+          }
+        }
+      }
+      return triggeredCount;
+    } catch (err: any) {
+      addLog('ERROR', `Strategy evaluation error: ${err?.message || 'Yahoo OHLCV unavailable'}`);
+      return 0;
+    } finally {
+      isEvaluatingRef.current = false;
+    }
+  };
+
+  // Sync broker service, update live MTM/Trailing SL, enforce Risk Limits, & run 30s Real Strategy Evaluator
   useEffect(() => {
     const service = getBrokerService(selectedBroker);
     setWsState(service.getWebSocketState());
@@ -337,111 +529,89 @@ export const AlgosEngine: React.FC = () => {
       tickCounter++;
 
       const liveNifty = yahooFinanceService.getQuote('nifty');
+      const liveBank = yahooFinanceService.getQuote('bank_nifty');
       const liveSpot = liveNifty?.price || 25897.60;
-      const spotDelta = lastNiftySpotRef.current !== null ? liveSpot - lastNiftySpotRef.current : 0;
+      const liveBankSpot = liveBank?.price || 55569.30;
+      const niftyDelta = lastNiftySpotRef.current !== null ? liveSpot - lastNiftySpotRef.current : 0;
+      const bankDelta = lastBankNiftySpotRef.current !== null ? liveBankSpot - lastBankNiftySpotRef.current : 0;
       lastNiftySpotRef.current = liveSpot;
+      lastBankNiftySpotRef.current = liveBankSpot;
 
-      // If market is not open, do not tick prices or execute trades
-      if (!currentMH.isOpen) {
-        setOrders(prev => prev.map(ord => {
-          if (ord.status === 'OPEN') {
-            return { ...ord, status: 'SQUARED_OFF' };
-          }
-          return ord;
-        }));
+      // Only halt/auto-square-off when LIVE broker mode is selected during closed hours; PAPER runs 24x7
+      if (!currentMH.isOpen && executionModeRef.current === 'LIVE') {
+        setOrders(prev => prev.some(o => o.status === 'OPEN')
+          ? prev.map(ord => ord.status === 'OPEN' ? { ...ord, status: 'SQUARED_OFF' } : ord)
+          : prev
+        );
         return;
       }
 
-      // Update open order prices based on real Yahoo Finance spot movement
-      setOrders(prev => prev.map(ord => {
-        if (ord.status !== 'OPEN') return ord;
+      // Update open order MTM, Trailing SL, SL/TP triggers & Daily Loss / Profit Target enforcement
+      setOrders(prev => {
+        let changed = false;
+        const updated = prev.map(ord => {
+          if (ord.status !== 'OPEN') return ord;
 
-        // Auto Square-Off at exact market close / 03:15-03:30 PM window
-        if (currentMH.autoSquareOffTriggered) {
-          addLog('RISK', `⏰ NSE 03:15 PM AUTO SQUARE-OFF TRIGGERED: Closing ${ord.symbol} at ₹${ord.currentPrice.toFixed(2)} due to market closing window.`);
-          return { ...ord, status: 'SQUARED_OFF' };
-        }
-
-        if (spotDelta === 0) return ord;
-        const isCallOption = ord.symbol.includes('CE');
-        const optionDelta = (isCallOption ? 0.55 : -0.55) * spotDelta;
-        const newPrice = Math.max(1, Number((ord.currentPrice + optionDelta).toFixed(2)));
-        const pnlDelta = (newPrice - ord.entryPrice) * ord.quantity * (ord.side === 'BUY' ? 1 : -1);
-
-        // Auto profit booking / stop loss logic
-        if (ord.side === 'BUY' && newPrice >= ord.targetPrice) {
-          addLog('EXECUTION', `🎯 TARGET HIT: ${ord.symbol} hit target ₹${ord.targetPrice}. Booked +₹${Math.round(pnlDelta)} profit via ${selectedBroker}.`);
-          return { ...ord, currentPrice: newPrice, pnl: Math.round(pnlDelta), status: 'TARGET_HIT' };
-        }
-        if (ord.side === 'BUY' && newPrice <= ord.stopLoss) {
-          addLog('RISK', `🛑 SL HIT: ${ord.symbol} hit stoploss ₹${ord.stopLoss}. Position closed with loss ₹${Math.round(pnlDelta)} via ${selectedBroker}.`);
-          return { ...ord, currentPrice: newPrice, pnl: Math.round(pnlDelta), status: 'SL_HIT' };
-        }
-
-        return {
-          ...ord,
-          currentPrice: newPrice,
-          pnl: Math.round(pnlDelta)
-        };
-      }));
-
-      // Autonomous Algorithmic Signal Execution: Every ~15 seconds during open NSE hours
-      if (masterAlgoRunning && currentMH.canExecuteLiveOrders && tickCounter % 15 === 0) {
-        const activeStrats = strategiesRef.current.filter(s => s.active);
-        if (activeStrats.length === 0) return;
-
-        const chosenStrat = activeStrats[tickCounter % activeStrats.length];
-        const ltp = liveNifty?.price || 25897.60;
-        const strike = Math.round(ltp / 50) * 50;
-        const isCall = (liveNifty?.change ?? 0) >= 0;
-        const optSymbol = `NIFTY ${strike} ${isCall ? 'CE' : 'PE'}`;
-        const estEntry = 155.00;
-        const estSl = Number((estEntry - 20).toFixed(2));
-        const estTp = Number((estEntry + 35).toFixed(2));
-        const qty = chosenStrat.lots * 50;
-
-        setOrders(currOrders => {
-          const openCount = currOrders.filter(o => o.status === 'OPEN').length;
-          if (openCount >= maxOpenPositionsRef.current) return currOrders;
-
-          const autoOrder: AlgoOrder = {
-            id: `ORD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
-            timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-            strategyId: chosenStrat.id,
-            strategyName: chosenStrat.name,
-            symbol: optSymbol,
-            side: 'BUY',
-            quantity: qty,
-            entryPrice: estEntry,
-            currentPrice: estEntry,
-            stopLoss: estSl,
-            targetPrice: estTp,
-            pnl: 0,
-            status: 'OPEN',
-            brokerOrderId: `BRK-${selectedBroker[0]}-${Math.floor(10000 + Math.random() * 90000)}`,
-            brokerId: selectedBroker
-          };
-
-          addLog('SIGNAL', `⚡ AUTONOMOUS QUANT TRIGGER (Yahoo Spot ₹${ltp.toFixed(1)}): ${chosenStrat.name} detected ${isCall ? 'Bullish' : 'Bearish'} Setup on ${optSymbol}.`);
-
-          if (executionModeRef.current === 'LIVE' && brokerRegistry.isConfigured(selectedBroker)) {
-            getBrokerService(selectedBroker).placeOrder({
-              tradingSymbol: optSymbol,
-              transactionType: 'BUY',
-              orderType: 'MARKET',
-              quantity: qty,
-              productType: 'INTRADAY'
-            }).then(() => {
-              addLog('EXECUTION', `🚀 LIVE BROKER ORDER SENT: BUY ${optSymbol} (${qty} Qty) via ${selectedBroker}.`);
-            }).catch((err: Error) => {
-              addLog('ERROR', `Broker order error (${selectedBroker}): ${err.message}`);
-            });
-          } else {
-            addLog('EXECUTION', `📝 [PAPER] ORDER LOGGED: BUY ${optSymbol} (${qty} Qty) @ ₹${estEntry} [SL: ₹${estSl} | TP: ₹${estTp}].`);
+          if (currentMH.autoSquareOffTriggered) {
+            changed = true;
+            addLog('RISK', `⏰ NSE 03:15 PM AUTO SQUARE-OFF: Closing ${ord.symbol} at ₹${ord.currentPrice.toFixed(2)}.`);
+            return { ...ord, status: 'SQUARED_OFF' as const };
           }
 
-          return [autoOrder, ...currOrders];
+          const relevantSpotDelta = ord.symbol.startsWith('BANKNIFTY') ? bankDelta : niftyDelta;
+          if (relevantSpotDelta === 0) return ord;
+
+          const isCallOption = ord.symbol.includes('CE');
+          const optionDelta = (isCallOption ? 0.55 : -0.55) * relevantSpotDelta;
+          const newPrice = Math.max(1, Number((ord.currentPrice + optionDelta).toFixed(2)));
+          const pnlDelta = (newPrice - ord.entryPrice) * ord.quantity * (ord.side === 'BUY' ? 1 : -1);
+
+          // Trailing SL enforcement
+          let nextSl = ord.stopLoss;
+          const trailPts = trailingSlPointsRef.current;
+          if (trailPts > 0) {
+            if (ord.side === 'BUY' && newPrice - trailPts > nextSl) {
+              nextSl = Number((newPrice - trailPts).toFixed(2));
+            } else if (ord.side === 'SELL' && newPrice + trailPts < nextSl) {
+              nextSl = Number((newPrice + trailPts).toFixed(2));
+            }
+          }
+
+          if ((ord.side === 'BUY' && newPrice >= ord.targetPrice) || (ord.side === 'SELL' && newPrice <= ord.targetPrice)) {
+            changed = true;
+            addLog('EXECUTION', `🎯 TARGET HIT: ${ord.symbol} hit ₹${ord.targetPrice}. P&L: +₹${Math.round(pnlDelta)}.`);
+            return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta), status: 'TARGET_HIT' as const };
+          }
+          if ((ord.side === 'BUY' && newPrice <= nextSl) || (ord.side === 'SELL' && newPrice >= nextSl)) {
+            changed = true;
+            addLog('RISK', `🛑 SL HIT: ${ord.symbol} hit ₹${nextSl}. P&L: ₹${Math.round(pnlDelta)}.`);
+            return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta), status: 'SL_HIT' as const };
+          }
+
+          changed = true;
+          return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta) };
         });
+
+        // Enforce Max Daily Loss & Daily Profit Target
+        const totalPnl = updated.reduce((s, o) => s + o.pnl, 0);
+        const hasOpen = updated.some(o => o.status === 'OPEN');
+        if (hasOpen && totalPnl <= -Math.abs(maxDailyLossRef.current)) {
+          setMasterAlgoRunning(false);
+          addLog('RISK', `🚨 MAX DAILY LOSS (-₹${maxDailyLossRef.current}) BREACHED! Auto squaring off all open positions & pausing Algos.`);
+          return updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
+        }
+        if (hasOpen && totalPnl >= Math.abs(dailyProfitTargetRef.current)) {
+          setMasterAlgoRunning(false);
+          addLog('EXECUTION', `🏆 DAILY PROFIT TARGET (+₹${dailyProfitTargetRef.current}) ACHIEVED! Locking profit & pausing Algos.`);
+          return updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
+        }
+
+        return changed ? updated : prev;
+      });
+
+      // Real Strategy Evaluation on initial tick & every 30s (24x7 in PAPER, market hours in LIVE)
+      if (masterAlgoRunning && (executionModeRef.current === 'PAPER' || currentMH.canExecuteLiveOrders) && tickCounter % 30 === 1) {
+        evaluateRealAlgoSignals();
       }
     }, 1000);
 
@@ -451,11 +621,30 @@ export const AlgosEngine: React.FC = () => {
     };
   }, [selectedBroker, masterAlgoRunning]);
 
-  // Calculations
+  // Dynamic Strategy Stats & Calculations directly from real orders
+  const strategiesWithStats = useMemo(() => {
+    return strategies.map(s => {
+      const stratOrders = orders.filter(o => o.strategyId === s.id);
+      const closed = stratOrders.filter(o => o.status !== 'OPEN');
+      const wins = closed.filter(o => o.pnl > 0);
+      const losses = closed.filter(o => o.pnl <= 0);
+      const grossWin = wins.reduce((sum, o) => sum + o.pnl, 0);
+      const grossLoss = Math.abs(losses.reduce((sum, o) => sum + o.pnl, 0));
+      const dailyPnl = stratOrders.reduce((sum, o) => sum + o.pnl, 0);
+      const winRate = closed.length > 0 ? Number(((wins.length / closed.length) * 100).toFixed(1)) : 0;
+      const profitFactor = grossLoss > 0 ? Number((grossWin / grossLoss).toFixed(2)) : grossWin > 0 ? 9.99 : 0;
+      return {
+        ...s,
+        dailyTrades: stratOrders.length,
+        dailyPnl,
+        winRate,
+        profitFactor
+      };
+    });
+  }, [strategies, orders]);
+
   const totalAlgoPnl = useMemo(() => {
-    const closedPnl = orders.filter(o => o.status !== 'OPEN').reduce((sum, o) => sum + o.pnl, 0);
-    const openPnl = orders.filter(o => o.status === 'OPEN').reduce((sum, o) => sum + o.pnl, 0);
-    return closedPnl + openPnl;
+    return orders.reduce((sum, o) => sum + o.pnl, 0);
   }, [orders]);
 
   const openPositionsCount = useMemo(() => {
@@ -464,9 +653,17 @@ export const AlgosEngine: React.FC = () => {
 
   const winRateMetric = useMemo(() => {
     const closed = orders.filter(o => o.status !== 'OPEN');
-    if (closed.length === 0) return 80.0;
+    if (closed.length === 0) return 0;
     const wins = closed.filter(o => o.pnl > 0).length;
     return Number(((wins / closed.length) * 100).toFixed(1));
+  }, [orders]);
+
+  const profitFactorMetric = useMemo(() => {
+    const closed = orders.filter(o => o.status !== 'OPEN');
+    const grossWin = closed.filter(o => o.pnl > 0).reduce((s, o) => s + o.pnl, 0);
+    const grossLoss = Math.abs(closed.filter(o => o.pnl <= 0).reduce((s, o) => s + o.pnl, 0));
+    if (grossLoss > 0) return Number((grossWin / grossLoss).toFixed(2));
+    return grossWin > 0 ? 9.99 : 0;
   }, [orders]);
 
   const isBrokerConfigured = brokerRegistry.isConfigured(selectedBroker);
@@ -501,7 +698,7 @@ export const AlgosEngine: React.FC = () => {
     addLog('RISK', '🚨 EMERGENCY KILL SWITCH ACTIVATED! All open positions squared off immediately.');
   };
 
-  // Execute Action triggered by ChatGPT / Claude AI ("jo sare kam ko kar sake")
+  // Execute Action triggered by Claude / Gemini AI Copilot
   const executeClaudeAction = async (action: ClaudeAction) => {
     if (action.type === 'NONE') return;
 
@@ -510,8 +707,8 @@ export const AlgosEngine: React.FC = () => {
       addLog('CLAUDE', 'AI Copilot Executed: Emergency Square Off on all active algo positions.');
     } else if (action.type === 'START_ALGOS') {
       setMasterAlgoRunning(true);
-      setStrategies(prev => prev.map(s => ({ ...s, active: true })));
-      addLog('CLAUDE', 'AI Copilot Executed: Started Master Algo Engine and all 5 trading bots.');
+      setStrategies(prev => prev.map(s => s.id === 'vega_straddle_decay' ? s : { ...s, active: true }));
+      addLog('CLAUDE', 'AI Copilot Executed: Started Master Algo Engine & real-data bots (Theta Straddle remains manual-only).');
     } else if (action.type === 'PAUSE_ALGOS') {
       setMasterAlgoRunning(false);
       setStrategies(prev => prev.map(s => ({ ...s, active: false })));
@@ -568,7 +765,7 @@ export const AlgosEngine: React.FC = () => {
         id: `ORD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
         timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
         strategyId: 'crt_05_eq',
-        strategyName: 'ChatGPT CRT Tactical Trade',
+        strategyName: 'AI Copilot CRT Tactical Trade',
         symbol: sym,
         side,
         quantity: qty,
@@ -587,7 +784,7 @@ export const AlgosEngine: React.FC = () => {
     }
   };
 
-  // Handle ChatGPT / Claude Chat Submission
+  // Handle Claude / Gemini AI Chat Submission
   const handleClaudeSubmit = async (queryText?: string) => {
     const text = (queryText || claudeInput).trim();
     if (!text || isClaudeThinking) return;
@@ -656,15 +853,6 @@ export const AlgosEngine: React.FC = () => {
     quotes: yahooQuotes
   });
 
-  // Copy full Algo State for ChatGPT (https://chatgpt.com/u/ratneshbhm)
-  const handleLaunchChatGpt = () => {
-    const payload = ClaudeService.generateChatGptContextPayload(buildCurrentContextParams());
-    ClaudeService.copyContextToClipboard(payload);
-    setCopiedChatGpt(true);
-    setTimeout(() => setCopiedChatGpt(false), 3000);
-    addLog('CLAUDE', 'ChatGPT Bridge (ratneshbhm): Live Yahoo Finance ticks & Algo State copied for https://chatgpt.com/u/ratneshbhm.');
-  };
-
   // Copy full Algo State for https://claude.ai/
   const handleLaunchClaudeAi = () => {
     const payload = ClaudeService.generateClaudeAiContextPayload(buildCurrentContextParams());
@@ -675,71 +863,20 @@ export const AlgosEngine: React.FC = () => {
   };
 
   const handleCopyPayloadOnly = () => {
-    const payload =
-      copilotEngine === 'CLAUDE'
-        ? ClaudeService.generateClaudeAiContextPayload(buildCurrentContextParams())
-        : ClaudeService.generateChatGptContextPayload(buildCurrentContextParams());
-
+    const payload = ClaudeService.generateClaudeAiContextPayload(buildCurrentContextParams());
     ClaudeService.copyContextToClipboard(payload);
     setCopiedPayload(true);
     setTimeout(() => setCopiedPayload(false), 2500);
   };
 
-  // Simulate instant trade execution
+  // Trigger an on-demand REAL OHLCV Strategy Scan across all active bots
   const handleTriggerSimulatedTrade = async () => {
     setIsSimulating(true);
-    const activeStrats = strategies.filter(s => s.active);
-    const strat = activeStrats[Math.floor(Math.random() * activeStrats.length)] || strategies[0];
-    
-    const niftyQuote = yahooFinanceService.getQuote('nifty');
-    const spotPrice = niftyQuote?.price || 25897.60;
-    const atmStrike = Math.round(spotPrice / 50) * 50;
-    const optType = (niftyQuote?.change ?? 0) >= 0 ? 'CE' : 'PE';
-    const dynamicSymbol = `NIFTY ${atmStrike} ${optType}`;
-
-    addLog('SIGNAL', `Quant Signal Generator (Yahoo NIFTY ₹${spotPrice.toFixed(1)}): ${strat.name} detected sniper setup on ${dynamicSymbol}.`);
-    
-    await new Promise(r => setTimeout(r, 600));
-
-    const brokerService = getBrokerService(selectedBroker);
-    const isLive = executionMode === 'LIVE' && isBrokerConfigured;
-
-    if (isLive) {
-      try {
-        await brokerService.placeOrder({
-          tradingSymbol: dynamicSymbol,
-          transactionType: 'BUY',
-          orderType: 'MARKET',
-          quantity: strat.lots * 50,
-          productType: 'INTRADAY'
-        });
-        addLog('EXECUTION', `Broker API (${selectedBroker}): Live Order successfully dispatched for ${dynamicSymbol}.`);
-      } catch (e: any) {
-        addLog('ERROR', `Broker order routing error: ${e.message}`);
-      }
-    } else {
-      addLog('EXECUTION', `[Paper Mode]: Order simulated for ${dynamicSymbol} at active Yahoo Spot ₹${spotPrice.toFixed(1)}.`);
+    addLog('INFO', 'Running live Yahoo Finance OHLCV scan across active bots (CRT Master, SMC OB/FVG, VWAP+EMA)...');
+    const triggeredCount = await evaluateRealAlgoSignals();
+    if (triggeredCount === 0) {
+      addLog('INFO', 'Live Scan Complete: No fresh CRT Sweep, unmitigated OB/FVG, or VWAP+EMA crossover matched right now.');
     }
-
-    const newOrd: AlgoOrder = {
-      id: `ORD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
-      timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-      strategyId: strat.id,
-      strategyName: strat.name,
-      symbol: dynamicSymbol,
-      side: 'BUY',
-      quantity: strat.lots * 50,
-      entryPrice: 154.20,
-      currentPrice: 154.80,
-      stopLoss: 136.00,
-      targetPrice: 198.00,
-      pnl: 30,
-      status: 'OPEN',
-      brokerOrderId: `BRK-${selectedBroker[0]}-${Math.floor(10000 + Math.random() * 90000)}`,
-      brokerId: selectedBroker
-    };
-
-    setOrders(prev => [newOrd, ...prev]);
     setIsSimulating(false);
   };
 
@@ -793,15 +930,15 @@ export const AlgosEngine: React.FC = () => {
               addLog(next ? 'INFO' : 'RISK', `Master Algo Engine ${next ? 'ACTIVATED' : 'PAUSED'}.`);
             }}
             className={`px-4 py-2 rounded-lg font-mono font-extrabold text-xs uppercase tracking-wider flex items-center gap-2 transition-all shadow-sm ${
-              !marketHours.isOpen
+              !marketHours.isOpen && executionMode === 'LIVE'
                 ? 'bg-slate-800 text-slate-400 border border-slate-700'
                 : masterAlgoRunning
                 ? 'bg-emerald-500 hover:bg-emerald-400 text-black shadow-emerald-500/20'
                 : 'bg-amber-500 hover:bg-amber-400 text-black shadow-amber-500/20'
             }`}
           >
-            {masterAlgoRunning && marketHours.isOpen ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}
-            {!marketHours.isOpen ? 'MARKET BAND HAI (HALTED)' : masterAlgoRunning ? 'ALGOS ACTIVE' : 'ALGOS PAUSED'}
+            {masterAlgoRunning && (executionMode === 'PAPER' || marketHours.isOpen) ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}
+            {!marketHours.isOpen && executionMode === 'LIVE' ? 'MARKET BAND HAI (LIVE HALTED)' : masterAlgoRunning ? 'ALGOS ACTIVE (AUTO)' : 'ALGOS PAUSED'}
           </button>
 
           {/* Mode Switcher */}
@@ -916,7 +1053,7 @@ export const AlgosEngine: React.FC = () => {
         </div>
       </div>
 
-      {/* CHATGPT (ratneshbhm), CLAUDE & GEMINI AI TRADING COPILOT */}
+      {/* CLAUDE & GEMINI AI TRADING COPILOT */}
       <div className="hud-panel p-5 lg:p-6 rounded-2xl relative overflow-hidden">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-black/5 dark:border-white/10">
           <div className="flex items-center gap-3.5">
@@ -926,14 +1063,14 @@ export const AlgosEngine: React.FC = () => {
             <div>
               <div className="flex flex-wrap items-center gap-2 font-mono">
                 <h3 className="text-base lg:text-lg font-black font-display text-slate-900 dark:text-white tracking-tight flex items-center gap-2">
-                  ChatGPT (ratneshbhm) &amp; AI Trading Copilot
+                  Claude &amp; Gemini AI Trading Copilot
                 </h3>
                 <span className="text-[10px] text-emerald-400 font-extrabold uppercase">
                   · FULL ALGO CONTROL
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Sabhi kaam ek jagah: Yahoo Finance sync, Broker switch, Strategy on/off, CRT scans, order execution aur direct sync with <strong className="text-emerald-400">https://chatgpt.com/u/ratneshbhm</strong>
+                Sabhi kaam ek jagah: Yahoo Finance sync, Broker switch, Strategy on/off, CRT scans, order execution aur direct sync with <strong className="text-amber-400">https://claude.ai</strong>
               </p>
             </div>
           </div>
@@ -941,7 +1078,7 @@ export const AlgosEngine: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2 shrink-0 font-mono">
             {/* Engine Switcher */}
             <div className="flex items-center bg-black/15 dark:bg-black/40 p-1 rounded-lg border border-black/5 dark:border-white/10 text-[10px] font-bold">
-              {(['CHATGPT', 'CLAUDE', 'AUTO'] as const).map((eng) => (
+              {(['AUTO', 'CLAUDE', 'GEMINI'] as const).map((eng) => (
                 <button
                   key={eng}
                   onClick={() => setCopilotEngine(eng)}
@@ -956,27 +1093,15 @@ export const AlgosEngine: React.FC = () => {
               ))}
             </div>
 
-            {/* Open https://chatgpt.com/u/ratneshbhm */}
-            <a
-              href={ClaudeService.CHATGPT_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={handleLaunchChatGpt}
-              className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-teal-400 hover:opacity-95 text-black rounded-lg text-xs font-extrabold uppercase tracking-wider flex items-center gap-2 shadow-sm transition-all active:scale-95"
-            >
-              <ExternalLink size={14} />
-              {copiedChatGpt ? 'Copied! Opening ChatGPT' : 'Open ChatGPT (ratneshbhm)'}
-            </a>
-
             {/* Open https://claude.ai/ */}
             <a
               href={ClaudeService.CLAUDE_AI_URL}
               target="_blank"
               rel="noopener noreferrer"
               onClick={handleLaunchClaudeAi}
-              className="px-3.5 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:opacity-95 text-black rounded-lg text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all active:scale-95"
+              className="px-4 py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:opacity-95 text-black rounded-lg text-xs font-extrabold uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all active:scale-95"
             >
-              <ExternalLink size={13} />
+              <ExternalLink size={14} />
               Claude.ai
             </a>
 
@@ -984,7 +1109,7 @@ export const AlgosEngine: React.FC = () => {
             <button
               onClick={handleCopyPayloadOnly}
               className="px-3 py-2 bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-slate-300 border border-black/5 dark:border-white/10 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center gap-1.5 transition-all"
-              title="Copy complete Algo & Yahoo Finance context for ChatGPT"
+              title="Copy complete Algo & Yahoo Finance context for Claude.ai / Gemini"
             >
               {copiedPayload ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
               {copiedPayload ? 'Copied' : 'Copy Context'}
@@ -1011,7 +1136,7 @@ export const AlgosEngine: React.FC = () => {
                   Anthropic Claude API Key (Optional)
                 </h5>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  Optional: Enter your Anthropic Claude Key to prioritize Claude alongside the server-side ChatGPT &amp; Gemini engines.
+                  Optional: Enter your Anthropic Claude Key to prioritize Claude alongside the server-side Gemini &amp; Autonomous CRT engines.
                 </p>
               </div>
             </div>
@@ -1081,10 +1206,10 @@ export const AlgosEngine: React.FC = () => {
                   <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-800 text-[10px] font-black uppercase text-emerald-400">
                     <span className="flex items-center gap-1.5">
                       <Sparkles size={11} className="text-emerald-400" />
-                      ChatGPT (ratneshbhm) &amp; AI Copilot
+                      Claude &amp; Gemini AI Copilot
                     </span>
                     <span className="text-[9px] text-slate-500 font-mono">
-                      {msg.source ? msg.source.replace(/_/g, ' ') : 'ChatGPT Copilot'}
+                      {msg.source ? msg.source.replace(/_/g, ' ') : 'AI Copilot'}
                     </span>
                   </div>
                 )}
@@ -1107,7 +1232,7 @@ export const AlgosEngine: React.FC = () => {
             <div className="flex justify-start">
               <div className="bg-slate-900/90 rounded-2xl rounded-bl-none p-3 border border-slate-800 flex items-center gap-2 text-xs text-emerald-300">
                 <RefreshCw size={13} className="animate-spin text-emerald-400" />
-                ChatGPT Copilot is analyzing Yahoo Finance ticks &amp; executing command...
+                AI Copilot is analyzing Yahoo Finance ticks &amp; executing command...
               </div>
             </div>
           )}
@@ -1118,7 +1243,7 @@ export const AlgosEngine: React.FC = () => {
         <div className="mt-3 flex items-center gap-2">
           <input
             type="text"
-            placeholder="Command ChatGPT: 'Buy Nifty CE', 'Dhan broker lagao', 'Start all algos', 'Max loss 3000', 'Square off'..."
+            placeholder="Command AI Copilot: 'Buy Nifty CE', 'Dhan broker lagao', 'Start all algos', 'Max loss 3000', 'Square off'..."
             value={claudeInput}
             onChange={(e) => setClaudeInput(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && handleClaudeSubmit()}
@@ -1178,7 +1303,6 @@ export const AlgosEngine: React.FC = () => {
             <option value="UPSTOX">Upstox Pro (REST & WS v2)</option>
             <option value="GROWW">Groww Terminal</option>
             <option value="FYERS">Fyers API v3</option>
-            <option value="BINANCE">Binance Futures</option>
           </select>
 
           <button
@@ -1239,7 +1363,7 @@ export const AlgosEngine: React.FC = () => {
           </div>
           <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mt-2">
             <span>Closed: {orders.filter(o => o.status !== 'OPEN').length}</span>
-            <span className="text-cyan-400 font-bold">PF: 2.65</span>
+            <span className="text-cyan-400 font-bold">PF: {profitFactorMetric}</span>
           </div>
           <div className="w-full h-1 bg-black/10 dark:bg-white/5 rounded-full mt-2 overflow-hidden">
             <div className="h-full bg-cyan-400 rounded-full" style={{ width: `${winRateMetric}%` }} />
@@ -1329,7 +1453,7 @@ export const AlgosEngine: React.FC = () => {
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {tab === 'ALL' ? 'All (5)' : tab === 'ACTIVE' ? 'Active Only' : `${tab} Only`}
+                  {tab === 'ALL' ? `All (${strategiesWithStats.length})` : tab === 'ACTIVE' ? 'Active Only' : `${tab} Only`}
                 </button>
               ))}
             </div>
@@ -1340,16 +1464,16 @@ export const AlgosEngine: React.FC = () => {
               className="px-3.5 py-1.5 bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-500 dark:text-indigo-400 border border-indigo-500/30 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50"
             >
               <Zap size={13} className={isSimulating ? 'animate-spin' : ''} />
-              {isSimulating ? 'Testing...' : 'Test Signal'}
+              {isSimulating ? 'Scanning...' : 'Run Live Scan'}
             </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-          {strategies
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-2 gap-5">
+          {strategiesWithStats
             .filter(strat => {
               if (stratFilter === 'ACTIVE') return strat.active;
-              if (stratFilter === 'CRT') return strat.category.includes('CRT') || strat.category === 'BREAKOUT';
+              if (stratFilter === 'CRT') return strat.category.includes('CRT');
               if (stratFilter === 'SMC') return strat.category.includes('SMC');
               return true;
             })
@@ -1414,8 +1538,8 @@ export const AlgosEngine: React.FC = () => {
                     <span className="text-xs font-black text-indigo-400">{strat.targetRR}</span>
                   </div>
                   <div>
-                    <span className="text-[9px] text-slate-400 font-sans block">Lots Allocated</span>
-                    <span className="text-xs font-black text-slate-200">{strat.lots}x</span>
+                    <span className="text-[9px] text-slate-400 font-sans block">Trades / Lots</span>
+                    <span className="text-xs font-black text-slate-200">{strat.dailyTrades} / {strat.lots}x</span>
                   </div>
                 </div>
               </div>
@@ -1426,8 +1550,8 @@ export const AlgosEngine: React.FC = () => {
                   <span className={`w-1.5 h-1.5 rounded-full ${strat.active ? 'bg-emerald-500 animate-pulse' : 'bg-slate-500'}`} />
                   {strat.statusText}
                 </span>
-                <span className="font-mono font-black text-emerald-400 shrink-0 ml-2">
-                  +₹{strat.dailyPnl.toLocaleString('en-IN')}
+                <span className={`font-mono font-black shrink-0 ml-2 ${strat.dailyPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {strat.dailyPnl >= 0 ? `+₹${strat.dailyPnl.toLocaleString('en-IN')}` : `-₹${Math.abs(strat.dailyPnl).toLocaleString('en-IN')}`}
                 </span>
               </div>
             </div>

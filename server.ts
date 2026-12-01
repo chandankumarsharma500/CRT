@@ -1,4 +1,5 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
@@ -8,10 +9,12 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 const ALLOWED_GEMINI_MODELS = new Set([
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
 ]);
+const geminiCooldownUntil = new Map<string, number>();
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -35,6 +38,25 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
+function isModelInCooldown(model: string): number {
+  const until = geminiCooldownUntil.get(model) ?? 0;
+  const remaining = Math.ceil((until - Date.now()) / 1000);
+  if (remaining <= 0) {
+    geminiCooldownUntil.delete(model);
+    return 0;
+  }
+  return remaining;
+}
+
+function recordModelCooldownIf429(model: string, status: number, message: string) {
+  if (status !== 429 && !message.includes('RESOURCE_EXHAUSTED')) return;
+  const match = message.match(/retryDelay["']?\s*:\s*["']?(\d+)s/i);
+  const parsedSec = match ? Number(match[1]) : 0;
+  // Cap local memory cooldown at 15 minutes so a fresh key/reset recovers smoothly
+  const cooldownSec = parsedSec > 0 ? Math.min(parsedSec, 900) : 300;
+  geminiCooldownUntil.set(model, Date.now() + cooldownSec * 1000);
+}
+
 function extractErrorDetails(err: unknown): { status: number; message: string; code: string } {
   const anyErr = err as {
     status?: number;
@@ -44,7 +66,7 @@ function extractErrorDetails(err: unknown): { status: number; message: string; c
     error?: { code?: number; status?: string; message?: string };
   };
 
-  const status =
+  let status =
     typeof anyErr?.status === 'number'
       ? anyErr.status
       : typeof anyErr?.statusCode === 'number'
@@ -53,7 +75,7 @@ function extractErrorDetails(err: unknown): { status: number; message: string; c
           ? anyErr.error.code
           : 500;
 
-  const code =
+  let code =
     typeof anyErr?.code === 'string'
       ? anyErr.code
       : typeof anyErr?.error?.status === 'string'
@@ -64,6 +86,11 @@ function extractErrorDetails(err: unknown): { status: number; message: string; c
     anyErr?.error?.message ||
     anyErr?.message ||
     'An unexpected error occurred while calling the Gemini API.';
+
+  if (status === 500 && (message.includes('"code":429') || message.includes('RESOURCE_EXHAUSTED'))) {
+    status = 429;
+    code = 'RESOURCE_EXHAUSTED';
+  }
 
   return {
     status: status >= 400 && status <= 599 ? status : 500,
@@ -88,7 +115,10 @@ function buildGenerateParams(body: Record<string, unknown>) {
   }
 
   const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
-  const model = ALLOWED_GEMINI_MODELS.has(requestedModel) ? requestedModel : DEFAULT_GEMINI_MODEL;
+  let model = ALLOWED_GEMINI_MODELS.has(requestedModel) ? requestedModel : DEFAULT_GEMINI_MODEL;
+  if (model === DEFAULT_GEMINI_MODEL && isModelInCooldown(DEFAULT_GEMINI_MODEL) > 0 && isModelInCooldown(FALLBACK_GEMINI_MODEL) === 0) {
+    model = FALLBACK_GEMINI_MODEL;
+  }
 
   const config: Record<string, unknown> = {};
   if (typeof body.systemInstruction === 'string' && body.systemInstruction.trim().length > 0) {
@@ -117,16 +147,51 @@ async function startServer() {
 
   // --- Server-Side Gemini API Routes ---
   app.post('/api/gemini/generate', async (req: Request, res: Response) => {
+    let activeModel = DEFAULT_GEMINI_MODEL;
     try {
       const ai = getGeminiClient();
       const params = buildGenerateParams((req.body ?? {}) as Record<string, unknown>);
-      const response: GenerateContentResponse = await ai.models.generateContent(params as never);
-      res.json({
-        text: response.text ?? '',
-        model: params.model,
-      });
+      activeModel = params.model;
+
+      const cooldownRem = isModelInCooldown(activeModel);
+      if (cooldownRem > 0) {
+        res.status(429).json({
+          error: `Gemini API quota exhausted for ${activeModel}. Retry in ${cooldownRem}s or select a billing-enabled key in Settings > Secrets.`,
+          code: 'RESOURCE_EXHAUSTED',
+          retryAfterSeconds: cooldownRem,
+        });
+        return;
+      }
+
+      try {
+        const response: GenerateContentResponse = await ai.models.generateContent(params as never);
+        res.json({
+          text: response.text ?? '',
+          model: params.model,
+        });
+        return;
+      } catch (primaryErr) {
+        const primary = extractErrorDetails(primaryErr);
+        recordModelCooldownIf429(activeModel, primary.status, primary.message);
+
+        // Try fallback model once on 429 if primary was not already fallback
+        if (primary.status === 429 && activeModel !== FALLBACK_GEMINI_MODEL && isModelInCooldown(FALLBACK_GEMINI_MODEL) === 0) {
+          activeModel = FALLBACK_GEMINI_MODEL;
+          const fallbackResponse: GenerateContentResponse = await ai.models.generateContent({
+            ...params,
+            model: FALLBACK_GEMINI_MODEL,
+          } as never);
+          res.json({
+            text: fallbackResponse.text ?? '',
+            model: FALLBACK_GEMINI_MODEL,
+          });
+          return;
+        }
+        throw primaryErr;
+      }
     } catch (err) {
       const { status, message, code } = extractErrorDetails(err);
+      recordModelCooldownIf429(activeModel, status, message);
       console.error('[Gemini Generate Error]', code, message);
       res.status(status).json({ error: message, code });
     }
@@ -134,10 +199,35 @@ async function startServer() {
 
   app.post('/api/gemini/stream', async (req: Request, res: Response) => {
     let headersSent = false;
+    let activeModel = DEFAULT_GEMINI_MODEL;
     try {
       const ai = getGeminiClient();
       const params = buildGenerateParams((req.body ?? {}) as Record<string, unknown>);
-      const stream = await ai.models.generateContentStream(params as never);
+      activeModel = params.model;
+
+      const cooldownRem = isModelInCooldown(activeModel);
+      if (cooldownRem > 0) {
+        res.status(429).json({
+          error: `Gemini API quota exhausted for ${activeModel}. Retry in ${cooldownRem}s or select a billing-enabled key in Settings > Secrets.`,
+          code: 'RESOURCE_EXHAUSTED',
+          retryAfterSeconds: cooldownRem,
+        });
+        return;
+      }
+
+      let stream: AsyncIterable<GenerateContentResponse>;
+      try {
+        stream = await ai.models.generateContentStream(params as never);
+      } catch (primaryErr) {
+        const primary = extractErrorDetails(primaryErr);
+        recordModelCooldownIf429(activeModel, primary.status, primary.message);
+        if (primary.status === 429 && activeModel !== FALLBACK_GEMINI_MODEL && isModelInCooldown(FALLBACK_GEMINI_MODEL) === 0) {
+          activeModel = FALLBACK_GEMINI_MODEL;
+          stream = await ai.models.generateContentStream({ ...params, model: FALLBACK_GEMINI_MODEL } as never);
+        } else {
+          throw primaryErr;
+        }
+      }
 
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -156,6 +246,7 @@ async function startServer() {
       res.end();
     } catch (err) {
       const { status, message, code } = extractErrorDetails(err);
+      recordModelCooldownIf429(activeModel, status, message);
       console.error('[Gemini Stream Error]', code, message);
       if (!headersSent) {
         res.status(status).json({ error: message, code });
@@ -341,66 +432,6 @@ async function startServer() {
     }
   });
 
-  // --- Server-Side OpenAI / ChatGPT Bridge ---
-  app.post('/api/openai/chat', async (req: Request, res: Response) => {
-    try {
-      const apiKey = process.env.OPENAI_API_KEY || '';
-      if (!apiKey.trim()) {
-        res.status(503).json({ error: 'OpenAI API key is not configured on the server.' });
-        return;
-      }
-      const { model, max_tokens, messages } = req.body ?? {};
-      if (!Array.isArray(messages) || messages.length === 0 || messages.length > 20) {
-        res.status(400).json({ error: 'Valid messages array (1-20 items) is required.' });
-        return;
-      }
-
-      const allowedRoles = new Set(['system', 'user', 'assistant']);
-      const sanitizedMessages = messages
-        .filter((m: unknown): m is { role: string; content: string } =>
-          Boolean(
-            m &&
-              typeof m === 'object' &&
-              typeof (m as { role?: unknown }).role === 'string' &&
-              allowedRoles.has((m as { role: string }).role) &&
-              typeof (m as { content?: unknown }).content === 'string'
-          )
-        )
-        .map((m) => ({
-          role: m.role,
-          content: m.content.slice(0, 8000),
-        }));
-
-      if (sanitizedMessages.length === 0) {
-        res.status(400).json({ error: 'At least one valid message is required.' });
-        return;
-      }
-
-      const allowedModels = new Set(['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1']);
-      const chosenModel =
-        typeof model === 'string' && allowedModels.has(model) ? model : 'gpt-4o-mini';
-
-      const upstream = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiKey.trim()}`,
-          'Content-Type': 'application/json',
-        },
-        signal: AbortSignal.timeout(15000),
-        body: JSON.stringify({
-          model: chosenModel,
-          max_tokens: typeof max_tokens === 'number' ? Math.min(2048, Math.max(64, max_tokens)) : 800,
-          messages: sanitizedMessages,
-        }),
-      });
-      const data = await upstream.json().catch(() => ({}));
-      res.status(upstream.status).json(data);
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      res.status(502).json({ error: `OpenAI ChatGPT request failed: ${message}` });
-    }
-  });
-
   // --- Dedicated Yahoo Finance Live Quotes Endpoint (v8/finance/chart) ---
   const YAHOO_QUOTE_SYMBOLS: Array<{ id: string; symbol: string; name: string }> = [
     { id: 'nifty', symbol: '^NSEI', name: 'NIFTY 50' },
@@ -515,76 +546,671 @@ async function startServer() {
     }
   });
 
-  // --- Live Global Indices & Crypto Quotes via Yahoo Finance ---
-  const GLOBAL_YAHOO_SYMBOLS: Array<{ id: string; symbol: string; displaySymbol: string; name: string; category: 'INDEX' | 'CRYPTO' }> = [
-    { id: 'spx', symbol: '^GSPC', displaySymbol: 'SPX', name: 'S&P 500', category: 'INDEX' },
-    { id: 'ndx', symbol: '^IXIC', displaySymbol: 'IXIC', name: 'Nasdaq Composite', category: 'INDEX' },
-    { id: 'dxy', symbol: 'DX-Y.NYB', displaySymbol: 'DXY', name: 'US Dollar Index', category: 'INDEX' },
-    { id: 'us10y', symbol: '^TNX', displaySymbol: 'US10Y', name: 'US 10Y Yield', category: 'INDEX' },
-    { id: 'vix', symbol: '^VIX', displaySymbol: 'VIX', name: 'Volatility Index', category: 'INDEX' },
-    { id: 'btc', symbol: 'BTC-USD', displaySymbol: 'BTC/USD', name: 'Bitcoin', category: 'CRYPTO' },
-    { id: 'eth', symbol: 'ETH-USD', displaySymbol: 'ETH/USD', name: 'Ethereum', category: 'CRYPTO' },
-    { id: 'sol', symbol: 'SOL-USD', displaySymbol: 'SOL/USD', name: 'Solana', category: 'CRYPTO' },
-  ];
+  // --- Live Option Chain Endpoint (DhanHQ v2 -> NSE India -> Graceful BS Fallback Signal) ---
+  interface OptionSideData {
+    ltp: number;
+    change: number;
+    oi: number;
+    chgOi: number;
+    iv: number;
+    delta: number;
+    theta: number;
+    gamma: number;
+    volume: number;
+    buyQty: number;
+    sellQty: number;
+    lastTradeQty: number;
+  }
 
-  app.get('/api/global-quotes', async (_req: Request, res: Response) => {
+  interface NormalizedOptionRow {
+    strike: number;
+    call: OptionSideData;
+    put: OptionSideData;
+  }
+
+  interface OptionChainPayload {
+    source: 'DHAN_LIVE' | 'EXCHANGE_LIVE' | 'NSE_LIVE' | 'UNAVAILABLE';
+    symbol: string;
+    spotPrice: number;
+    spotChange?: number;
+    spotChangePercent?: number;
+    expiryDates: string[];
+    activeExpiry: string;
+    pcr: number | null;
+    totalCallOi: number;
+    totalPutOi: number;
+    maxPain: number | null;
+    maxCallOiStrike: number | null;
+    maxPutOiStrike: number | null;
+    timestamp: number;
+    cached?: boolean;
+    message?: string;
+    rows: NormalizedOptionRow[];
+  }
+
+  const OPTION_CHAIN_UNDERLYING_MAP: Record<
+    string,
+    {
+      canonical: string;
+      nseSymbol: string | null;
+      growwSlug: string | null;
+      dhanScrip: number;
+      dhanSeg: string;
+      altSeg?: string;
+      step: number;
+    }
+  > = {
+    NIFTY: { canonical: 'NIFTY', nseSymbol: 'NIFTY', growwSlug: 'nifty', dhanScrip: 13, dhanSeg: 'IDX_I', step: 50 },
+    'NIFTY 50': { canonical: 'NIFTY', nseSymbol: 'NIFTY', growwSlug: 'nifty', dhanScrip: 13, dhanSeg: 'IDX_I', step: 50 },
+    NIFTY50: { canonical: 'NIFTY', nseSymbol: 'NIFTY', growwSlug: 'nifty', dhanScrip: 13, dhanSeg: 'IDX_I', step: 50 },
+    BANKNIFTY: { canonical: 'BANKNIFTY', nseSymbol: 'BANKNIFTY', growwSlug: 'nifty-bank', dhanScrip: 25, dhanSeg: 'IDX_I', step: 100 },
+    'BANK NIFTY': { canonical: 'BANKNIFTY', nseSymbol: 'BANKNIFTY', growwSlug: 'nifty-bank', dhanScrip: 25, dhanSeg: 'IDX_I', step: 100 },
+    'NIFTY BANK': { canonical: 'BANKNIFTY', nseSymbol: 'BANKNIFTY', growwSlug: 'nifty-bank', dhanScrip: 25, dhanSeg: 'IDX_I', step: 100 },
+    FINNIFTY: { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
+    'FIN NIFTY': { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
+    'NIFTY FINANCIAL': { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
+    MIDCPNIFTY: { canonical: 'MIDCPNIFTY', nseSymbol: 'MIDCPNIFTY', growwSlug: 'nifty-midcap-select', dhanScrip: 43, dhanSeg: 'IDX_I', step: 25 },
+    'MIDCAP 50': { canonical: 'MIDCPNIFTY', nseSymbol: 'MIDCPNIFTY', growwSlug: 'nifty-midcap-select', dhanScrip: 43, dhanSeg: 'IDX_I', step: 25 },
+    'NIFTY MIDCAP': { canonical: 'MIDCPNIFTY', nseSymbol: 'MIDCPNIFTY', growwSlug: 'nifty-midcap-select', dhanScrip: 43, dhanSeg: 'IDX_I', step: 25 },
+    SENSEX: { canonical: 'SENSEX', nseSymbol: null, growwSlug: 'sp-bse-sensex', dhanScrip: 51, dhanSeg: 'IDX_I', altSeg: 'IDX_B', step: 100 },
+    'BSE SENSEX': { canonical: 'SENSEX', nseSymbol: null, growwSlug: 'sp-bse-sensex', dhanScrip: 51, dhanSeg: 'IDX_I', altSeg: 'IDX_B', step: 100 },
+    BANKEX: { canonical: 'BANKEX', nseSymbol: null, growwSlug: null, dhanScrip: 52, dhanSeg: 'IDX_B', altSeg: 'IDX_I', step: 100 },
+  };
+
+  const optionChainCache = new Map<string, { timestamp: number; payload: OptionChainPayload }>();
+  let nseSessionCache: { cookie: string; timestamp: number } | null = null;
+
+  function getUpcomingFallbackExpiries(canonical = 'NIFTY', count = 5): string[] {
+    const out: string[] = [];
+    const targetDay = canonical === 'SENSEX' || canonical === 'BANKEX' ? 4 : 2; // BSE Thu, NSE Tue
+    const nowIst = new Date(Date.now() + 5.5 * 3600 * 1000);
+    for (let i = 1; i <= 60 && out.length < count; i++) {
+      const d = new Date(nowIst.getTime() + i * 86400000);
+      if (d.getUTCDay() === targetDay) {
+        const yyyy = d.getUTCFullYear();
+        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(d.getUTCDate()).padStart(2, '0');
+        out.push(`${yyyy}-${mm}-${dd}`);
+      }
+    }
+    return out;
+  }
+
+  function computeOptionChainMetrics(rows: NormalizedOptionRow[]) {
+    let totalCallOi = 0;
+    let totalPutOi = 0;
+    let maxCallOi = -1;
+    let maxPutOi = -1;
+    let maxCallOiStrike: number | null = null;
+    let maxPutOiStrike: number | null = null;
+
+    for (const r of rows) {
+      totalCallOi += r.call.oi;
+      totalPutOi += r.put.oi;
+      if (r.call.oi > maxCallOi && r.call.oi > 0) {
+        maxCallOi = r.call.oi;
+        maxCallOiStrike = r.strike;
+      }
+      if (r.put.oi > maxPutOi && r.put.oi > 0) {
+        maxPutOi = r.put.oi;
+        maxPutOiStrike = r.strike;
+      }
+    }
+
+    const pcr = totalCallOi > 0 ? Number((totalPutOi / totalCallOi).toFixed(2)) : null;
+
+    let maxPain: number | null = null;
+    if (rows.length > 0 && totalCallOi + totalPutOi > 0) {
+      let minLoss = Number.POSITIVE_INFINITY;
+      for (const candidate of rows) {
+        const expirySpot = candidate.strike;
+        let writerLoss = 0;
+        for (const r of rows) {
+          if (expirySpot > r.strike) {
+            writerLoss += (expirySpot - r.strike) * r.call.oi;
+          } else if (expirySpot < r.strike) {
+            writerLoss += (r.strike - expirySpot) * r.put.oi;
+          }
+        }
+        if (writerLoss < minLoss) {
+          minLoss = writerLoss;
+          maxPain = expirySpot;
+        }
+      }
+    }
+
+    return { totalCallOi, totalPutOi, pcr, maxPain, maxCallOiStrike, maxPutOiStrike };
+  }
+
+  async function refreshNseSessionCookie(): Promise<string> {
+    const now = Date.now();
+    if (nseSessionCache && now - nseSessionCache.timestamp < 180000 && nseSessionCache.cookie) {
+      return nseSessionCache.cookie;
+    }
+
+    const baseResp = await fetch('https://www.nseindia.com/option-chain', {
+      headers: {
+        'User-Agent': BROWSER_USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    const getSetCookie = (baseResp.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+    const rawCookies = typeof getSetCookie === 'function' ? getSetCookie.call(baseResp.headers) : [];
+    const fallbackCookieHeader = baseResp.headers.get('set-cookie');
+    const cookieList = rawCookies.length > 0 ? rawCookies : fallbackCookieHeader ? [fallbackCookieHeader] : [];
+
+    const cookiePairs = cookieList
+      .map((entry) => entry.split(';')[0]?.trim())
+      .filter((pair) => Boolean(pair && pair.includes('=')));
+
+    const cookieStr = cookiePairs.join('; ');
+    if (cookieStr) {
+      nseSessionCache = { cookie: cookieStr, timestamp: now };
+    }
+    return cookieStr;
+  }
+
+  async function fetchDhanOptionChain(
+    meta: { canonical: string; dhanScrip: number; dhanSeg: string; altSeg?: string },
+    requestedExpiry: string,
+    accessToken: string,
+    clientId: string
+  ): Promise<OptionChainPayload | null> {
+    const segsToTry = meta.altSeg ? [meta.dhanSeg, meta.altSeg] : [meta.dhanSeg];
+
+    for (const seg of segsToTry) {
+      try {
+        const expResp = await fetch('https://api.dhan.co/v2/optionchain/expirylist', {
+          method: 'POST',
+          headers: {
+            'access-token': accessToken,
+            'client-id': clientId,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({ UnderlyingScrip: meta.dhanScrip, UnderlyingSeg: seg }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!expResp.ok) continue;
+        const expJson = (await expResp.json()) as { data?: string[] };
+        const expiryDates = Array.isArray(expJson?.data) ? expJson.data.filter(Boolean) : [];
+        if (expiryDates.length === 0) continue;
+
+        const activeExpiry = requestedExpiry && expiryDates.includes(requestedExpiry) ? requestedExpiry : expiryDates[0];
+
+        const ocResp = await fetch('https://api.dhan.co/v2/optionchain', {
+          method: 'POST',
+          headers: {
+            'access-token': accessToken,
+            'client-id': clientId,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify({
+            UnderlyingScrip: meta.dhanScrip,
+            UnderlyingSeg: seg,
+            Expiry: activeExpiry,
+          }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!ocResp.ok) continue;
+
+        const ocJson = (await ocResp.json()) as {
+          data?: {
+            last_price?: number;
+            oc?: Record<
+              string,
+              {
+                ce?: {
+                  last_price?: number;
+                  previous_close_price?: number;
+                  oi?: number;
+                  previous_oi?: number;
+                  implied_volatility?: number;
+                  volume?: number;
+                  top_bid_quantity?: number;
+                  top_ask_quantity?: number;
+                  last_quantity?: number;
+                  greeks?: { delta?: number; theta?: number; gamma?: number };
+                };
+                pe?: {
+                  last_price?: number;
+                  previous_close_price?: number;
+                  oi?: number;
+                  previous_oi?: number;
+                  implied_volatility?: number;
+                  volume?: number;
+                  top_bid_quantity?: number;
+                  top_ask_quantity?: number;
+                  last_quantity?: number;
+                  greeks?: { delta?: number; theta?: number; gamma?: number };
+                };
+              }
+            >;
+          };
+        };
+
+        const ocMap = ocJson?.data?.oc;
+        if (!ocMap || typeof ocMap !== 'object') continue;
+
+        const rows: NormalizedOptionRow[] = Object.entries(ocMap)
+          .map(([strikeKey, legs]) => {
+            const strike = Math.round(Number(strikeKey) * 100) / 100;
+            const ce = legs?.ce;
+            const pe = legs?.pe;
+            const ceLtp = Number(ce?.last_price ?? 0);
+            const cePrev = Number(ce?.previous_close_price ?? ceLtp);
+            const peLtp = Number(pe?.last_price ?? 0);
+            const pePrev = Number(pe?.previous_close_price ?? peLtp);
+            const ceOi = Number(ce?.oi ?? 0);
+            const peOi = Number(pe?.oi ?? 0);
+            return {
+              strike,
+              call: {
+                ltp: ceLtp,
+                change: Number((ceLtp - cePrev).toFixed(2)),
+                oi: ceOi,
+                chgOi: ceOi - Number(ce?.previous_oi ?? ceOi),
+                iv: Number(ce?.implied_volatility ?? 0),
+                delta: Number(ce?.greeks?.delta ?? 0),
+                theta: Number(ce?.greeks?.theta ?? 0),
+                gamma: Number(ce?.greeks?.gamma ?? 0),
+                volume: Number(ce?.volume ?? 0),
+                buyQty: Number(ce?.top_bid_quantity ?? 0),
+                sellQty: Number(ce?.top_ask_quantity ?? 0),
+                lastTradeQty: Number(ce?.last_quantity ?? 0),
+              },
+              put: {
+                ltp: peLtp,
+                change: Number((peLtp - pePrev).toFixed(2)),
+                oi: peOi,
+                chgOi: peOi - Number(pe?.previous_oi ?? peOi),
+                iv: Number(pe?.implied_volatility ?? 0),
+                delta: Number(pe?.greeks?.delta ?? 0),
+                theta: Number(pe?.greeks?.theta ?? 0),
+                gamma: Number(pe?.greeks?.gamma ?? 0),
+                volume: Number(pe?.volume ?? 0),
+                buyQty: Number(pe?.top_bid_quantity ?? 0),
+                sellQty: Number(pe?.top_ask_quantity ?? 0),
+                lastTradeQty: Number(pe?.last_quantity ?? 0),
+              },
+            };
+          })
+          .filter((r) => Number.isFinite(r.strike) && r.strike > 0)
+          .sort((a, b) => a.strike - b.strike);
+
+        if (rows.length === 0) continue;
+
+        const spotPrice = Number(ocJson?.data?.last_price ?? 0);
+        const metrics = computeOptionChainMetrics(rows);
+        return {
+          source: 'DHAN_LIVE',
+          symbol: meta.canonical,
+          spotPrice,
+          expiryDates,
+          activeExpiry,
+          ...metrics,
+          timestamp: Date.now(),
+          rows,
+        };
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  async function fetchNseOptionChain(
+    meta: { canonical: string; nseSymbol: string | null },
+    requestedExpiry: string
+  ): Promise<OptionChainPayload | null> {
+    if (!meta.nseSymbol) return null;
+    try {
+      const cookie = await refreshNseSessionCookie();
+      if (!cookie) return null;
+
+      const resp = await fetch(
+        `https://www.nseindia.com/api/option-chain-indices?symbol=${encodeURIComponent(meta.nseSymbol)}`,
+        {
+          headers: {
+            'User-Agent': BROWSER_USER_AGENT,
+            Accept: 'application/json, text/plain, */*',
+            'Accept-Language': 'en-US,en;q=0.9',
+            Referer: 'https://www.nseindia.com/option-chain',
+            Cookie: cookie,
+          },
+          signal: AbortSignal.timeout(5500),
+        }
+      );
+
+      if (resp.status === 401 || resp.status === 403) {
+        nseSessionCache = null;
+        return null;
+      }
+      if (!resp.ok) return null;
+
+      const json = (await resp.json()) as {
+        records?: {
+          expiryDates?: string[];
+          underlyingValue?: number;
+          data?: Array<{
+            strikePrice?: number;
+            expiryDate?: string;
+            CE?: {
+              lastPrice?: number;
+              change?: number;
+              openInterest?: number;
+              changeinOpenInterest?: number;
+              impliedVolatility?: number;
+              totalTradedVolume?: number;
+              totalBuyQuantity?: number;
+              totalSellQuantity?: number;
+            };
+            PE?: {
+              lastPrice?: number;
+              change?: number;
+              openInterest?: number;
+              changeinOpenInterest?: number;
+              impliedVolatility?: number;
+              totalTradedVolume?: number;
+              totalBuyQuantity?: number;
+              totalSellQuantity?: number;
+            };
+          }>;
+        };
+      };
+
+      const expiryDates = Array.isArray(json?.records?.expiryDates) ? json.records.expiryDates.filter(Boolean) : [];
+      const rawData = Array.isArray(json?.records?.data) ? json.records.data : [];
+      if (rawData.length === 0 || expiryDates.length === 0) return null;
+
+      const activeExpiry = requestedExpiry && expiryDates.includes(requestedExpiry) ? requestedExpiry : expiryDates[0];
+
+      const rows: NormalizedOptionRow[] = rawData
+        .filter((item) => item.expiryDate === activeExpiry && typeof item.strikePrice === 'number')
+        .map((item) => ({
+          strike: Number(item.strikePrice),
+          call: {
+            ltp: Number(item.CE?.lastPrice ?? 0),
+            change: Number(item.CE?.change ?? 0),
+            oi: Number(item.CE?.openInterest ?? 0),
+            chgOi: Number(item.CE?.changeinOpenInterest ?? 0),
+            iv: Number(item.CE?.impliedVolatility ?? 0),
+            delta: 0,
+            theta: 0,
+            gamma: 0,
+            volume: Number(item.CE?.totalTradedVolume ?? 0),
+            buyQty: Number(item.CE?.totalBuyQuantity ?? 0),
+            sellQty: Number(item.CE?.totalSellQuantity ?? 0),
+            lastTradeQty: 0,
+          },
+          put: {
+            ltp: Number(item.PE?.lastPrice ?? 0),
+            change: Number(item.PE?.change ?? 0),
+            oi: Number(item.PE?.openInterest ?? 0),
+            chgOi: Number(item.PE?.changeinOpenInterest ?? 0),
+            iv: Number(item.PE?.impliedVolatility ?? 0),
+            delta: 0,
+            theta: 0,
+            gamma: 0,
+            volume: Number(item.PE?.totalTradedVolume ?? 0),
+            buyQty: Number(item.PE?.totalBuyQuantity ?? 0),
+            sellQty: Number(item.PE?.totalSellQuantity ?? 0),
+            lastTradeQty: 0,
+          },
+        }))
+        .sort((a, b) => a.strike - b.strike);
+
+      if (rows.length === 0) return null;
+
+      const spotPrice = Number(json?.records?.underlyingValue ?? 0);
+      const metrics = computeOptionChainMetrics(rows);
+
+      return {
+        source: 'NSE_LIVE',
+        symbol: meta.canonical,
+        spotPrice,
+        expiryDates,
+        activeExpiry,
+        ...metrics,
+        timestamp: Date.now(),
+        rows,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchGrowwOptionChain(
+    meta: { canonical: string; growwSlug: string | null },
+    requestedExpiry: string
+  ): Promise<OptionChainPayload | null> {
+    if (!meta.growwSlug) return null;
+    try {
+      const query = requestedExpiry ? `?expiry=${encodeURIComponent(requestedExpiry)}` : '';
+      const url = `https://groww.in/v1/api/option_chain_service/v1/option_chain/derivatives/${meta.growwSlug}${query}`;
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'application/json, text/plain, */*',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!resp.ok) return null;
+
+      const json = (await resp.json()) as {
+        livePrice?: { value?: number; dayChange?: number; dayChangePerc?: number };
+        optionChain?: {
+          expiryDetailsDto?: {
+            expiryDates?: string[];
+            currentExpiry?: string;
+            expiryLotSize?: number;
+          };
+          optionChains?: Array<{
+            strikePrice?: number;
+            callOption?: {
+              ltp?: number;
+              dayChange?: number;
+              openInterest?: number;
+              prevOpenInterest?: number;
+              marketLot?: number;
+              volume?: number;
+              totalBuyQty?: number;
+              totalSellQty?: number;
+              lastTradeQty?: number;
+            };
+            putOption?: {
+              ltp?: number;
+              dayChange?: number;
+              openInterest?: number;
+              prevOpenInterest?: number;
+              marketLot?: number;
+              volume?: number;
+              totalBuyQty?: number;
+              totalSellQty?: number;
+              lastTradeQty?: number;
+            };
+          }>;
+        };
+      };
+
+      const rawRows = json?.optionChain?.optionChains;
+      if (!Array.isArray(rawRows) || rawRows.length === 0) return null;
+
+      const expiryDates = Array.isArray(json?.optionChain?.expiryDetailsDto?.expiryDates)
+        ? json.optionChain!.expiryDetailsDto!.expiryDates!.filter(Boolean)
+        : [];
+      const activeExpiry =
+        json?.optionChain?.expiryDetailsDto?.currentExpiry ||
+        (requestedExpiry && expiryDates.includes(requestedExpiry) ? requestedExpiry : expiryDates[0] || '');
+      const defaultLot = Number(json?.optionChain?.expiryDetailsDto?.expiryLotSize ?? 1) || 1;
+
+      const rows: NormalizedOptionRow[] = rawRows
+        .filter((item) => typeof item.strikePrice === 'number' && item.strikePrice > 0)
+        .map((item) => {
+          const strike = Math.round((Number(item.strikePrice) / 100) * 100) / 100;
+          const ce = item.callOption;
+          const pe = item.putOption;
+          const ceLot = Number(ce?.marketLot ?? defaultLot) || defaultLot;
+          const peLot = Number(pe?.marketLot ?? defaultLot) || defaultLot;
+          const ceOiLots = Number(ce?.openInterest ?? 0);
+          const cePrevLots = Number(ce?.prevOpenInterest ?? ceOiLots);
+          const peOiLots = Number(pe?.openInterest ?? 0);
+          const pePrevLots = Number(pe?.prevOpenInterest ?? peOiLots);
+
+          return {
+            strike,
+            call: {
+              ltp: Number(ce?.ltp ?? 0),
+              change: Number((ce?.dayChange ?? 0).toFixed(2)),
+              oi: Math.round(ceOiLots * ceLot),
+              chgOi: Math.round((ceOiLots - cePrevLots) * ceLot),
+              iv: 0,
+              delta: 0,
+              theta: 0,
+              gamma: 0,
+              volume: Number(ce?.volume ?? 0),
+              buyQty: Number(ce?.totalBuyQty ?? 0),
+              sellQty: Number(ce?.totalSellQty ?? 0),
+              lastTradeQty: Number(ce?.lastTradeQty ?? 0),
+            },
+            put: {
+              ltp: Number(pe?.ltp ?? 0),
+              change: Number((pe?.dayChange ?? 0).toFixed(2)),
+              oi: Math.round(peOiLots * peLot),
+              chgOi: Math.round((peOiLots - pePrevLots) * peLot),
+              iv: 0,
+              delta: 0,
+              theta: 0,
+              gamma: 0,
+              volume: Number(pe?.volume ?? 0),
+              buyQty: Number(pe?.totalBuyQty ?? 0),
+              sellQty: Number(pe?.totalSellQty ?? 0),
+              lastTradeQty: Number(pe?.lastTradeQty ?? 0),
+            },
+          };
+        })
+        .sort((a, b) => a.strike - b.strike);
+
+      if (rows.length === 0) return null;
+
+      const spotPrice = Number(json?.livePrice?.value ?? 0);
+      const spotChange = Number(json?.livePrice?.dayChange ?? 0);
+      const spotChangePercent = Number(json?.livePrice?.dayChangePerc ?? 0);
+      const metrics = computeOptionChainMetrics(rows);
+
+      return {
+        source: 'EXCHANGE_LIVE',
+        symbol: meta.canonical,
+        spotPrice,
+        spotChange,
+        spotChangePercent,
+        expiryDates,
+        activeExpiry,
+        ...metrics,
+        timestamp: Date.now(),
+        rows,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  const handleOptionChainRequest = async (req: Request, res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
+
     try {
+      const rawSymbol = String(req.body?.symbol ?? req.query?.symbol ?? 'NIFTY').trim().toUpperCase();
+      const requestedExpiry = String(req.body?.expiry ?? req.query?.expiry ?? '').trim();
+      const force = req.query?.force === '1' || req.body?.force === true;
+
+      const meta =
+        OPTION_CHAIN_UNDERLYING_MAP[rawSymbol] || OPTION_CHAIN_UNDERLYING_MAP.NIFTY;
+
+      const { accessToken, clientId } = resolveDhanHeaders(req);
+      const isValidDhan =
+        Boolean(accessToken && clientId) &&
+        !clientId.toLowerCase().includes('demo') &&
+        !accessToken.toLowerCase().includes('demo') &&
+        accessToken.length >= 12;
+
+      const cacheKey = `${meta.canonical}:${requestedExpiry || 'NEAR'}:${isValidDhan ? 'DHAN' : 'PUB'}`;
+      const cachedEntry = optionChainCache.get(cacheKey);
       const now = Date.now();
-      const settled = await Promise.all(
-        GLOBAL_YAHOO_SYMBOLS.map(async (item) => {
-          try {
-            const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(item.symbol)}?interval=1d&range=1d&_=${now}`;
-            const resp = await fetch(url, {
-              headers: { 'User-Agent': BROWSER_USER_AGENT },
-              signal: AbortSignal.timeout(4500),
-            });
-            if (!resp.ok) return null;
-            const data = (await resp.json()) as {
-              chart?: {
-                result?: Array<{
-                  meta?: {
-                    regularMarketPrice?: number;
-                    chartPreviousClose?: number;
-                    previousClose?: number;
-                    regularMarketChange?: number;
-                    regularMarketChangePercent?: number;
-                  };
-                }>;
-              };
-            };
-            const meta = data?.chart?.result?.[0]?.meta;
-            if (!meta || typeof meta.regularMarketPrice !== 'number' || meta.regularMarketPrice <= 0) {
-              return null;
-            }
-            const price = meta.regularMarketPrice;
-            const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
-            const change = meta.regularMarketChange ?? price - prev;
-            const percentChange = meta.regularMarketChangePercent ?? (prev > 0 ? (change / prev) * 100 : 0);
-            return {
-              id: item.id,
-              symbol: item.displaySymbol,
-              name: item.name,
-              category: item.category,
-              price: Number(price.toFixed(2)),
-              change: Number(change.toFixed(2)),
-              percentChange: Number(percentChange.toFixed(2)),
-              trend: percentChange >= 0 ? 'Bullish' : 'Bearish',
-            };
-          } catch {
-            return null;
-          }
-        })
-      );
-      const assets = settled.filter((x): x is NonNullable<typeof x> => x !== null);
-      res.json({ status: 'GLOBAL_YAHOO_LIVE', timestamp: now, assets });
+      if (!force && cachedEntry && now - cachedEntry.timestamp < 10000) {
+        res.json({ ...cachedEntry.payload, cached: true });
+        return;
+      }
+
+      let payload: OptionChainPayload | null = null;
+
+      if (isValidDhan) {
+        payload = await fetchDhanOptionChain(meta, requestedExpiry, accessToken, clientId);
+      }
+
+      if (!payload && meta.growwSlug) {
+        payload = await fetchGrowwOptionChain(meta, requestedExpiry);
+      }
+
+      if (!payload && meta.nseSymbol) {
+        payload = await fetchNseOptionChain(meta, requestedExpiry);
+      }
+
+      if (!payload) {
+        const fallbackExpiries = getUpcomingFallbackExpiries(meta.canonical, 5);
+        payload = {
+          source: 'UNAVAILABLE',
+          symbol: meta.canonical,
+          spotPrice: 0,
+          expiryDates: fallbackExpiries,
+          activeExpiry:
+            requestedExpiry && fallbackExpiries.includes(requestedExpiry)
+              ? requestedExpiry
+              : fallbackExpiries[0] || '',
+          pcr: null,
+          totalCallOi: 0,
+          totalPutOi: 0,
+          maxPain: null,
+          maxCallOiStrike: null,
+          maxPutOiStrike: null,
+          timestamp: now,
+          message: meta.nseSymbol
+            ? 'Live exchange OI requires DhanHQ credentials in Broker Connect when NSE public feed blocks cloud server requests. Showing exact Black-Scholes theoretical Greeks & pricing anchored to live spot.'
+            : `${meta.canonical} live OI requires DhanHQ credentials in Broker Connect. Showing exact Black-Scholes theoretical Greeks & pricing anchored to live spot.`,
+          rows: [],
+        };
+      }
+
+      optionChainCache.set(cacheKey, { timestamp: now, payload });
+      res.json(payload);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ status: 'ERROR', error: message, assets: [] });
+      const fallbackExpiries = getUpcomingFallbackExpiries('NIFTY', 5);
+      res.status(200).json({
+        source: 'UNAVAILABLE',
+        symbol: 'NIFTY',
+        spotPrice: 0,
+        expiryDates: fallbackExpiries,
+        activeExpiry: fallbackExpiries[0] || '',
+        pcr: null,
+        totalCallOi: 0,
+        totalPutOi: 0,
+        maxPain: null,
+        maxCallOiStrike: null,
+        maxPutOiStrike: null,
+        timestamp: Date.now(),
+        message: `Option chain upstream unavailable (${message}). Showing Black-Scholes theoretical Greeks & pricing.`,
+        rows: [],
+      });
     }
-  });
+  };
+
+  app.get('/api/option-chain', handleOptionChainRequest);
+  app.post('/api/option-chain', handleOptionChainRequest);
 
   // --- Existing Market Data Endpoints & Proxies ---
   app.get('/api/live-stream', async (_req: Request, res: Response) => {
@@ -920,6 +1546,318 @@ async function startServer() {
     }
   });
 
+  // ===========================================================================
+  // 24x7 ALWAYS-ON ALGOS 5.0 SERVER DAEMON (Survives browser closes & reloads)
+  // ===========================================================================
+  interface DaemonLogEntry {
+    id: string;
+    time: string;
+    level: 'INFO' | 'SIGNAL' | 'EXECUTION' | 'RISK' | 'EXIT';
+    message: string;
+  }
+  interface DaemonPosition {
+    id: string;
+    symbol: string;
+    shortCode: string;
+    strategyCode: string;
+    side: 'BUY';
+    entry: number;
+    stop: number;
+    target: number;
+    quantity: number;
+    status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+    exitPrice?: number;
+    realizedPnl?: number;
+    recordedAt: string;
+  }
+  interface Algos5DaemonState {
+    enabled: boolean;
+    autoExecute: boolean;
+    cycleSeconds: number;
+    cycleCount: number;
+    lastRunAt: string | null;
+    lastSignalsCount: number;
+    capital: number;
+    positions: DaemonPosition[];
+    logs: DaemonLogEntry[];
+  }
+
+  const DAEMON_STATE_FILE = '/tmp/algos5_daemon_state.json';
+  const DAEMON_SYMBOLS = [
+    'RELIANCE.NS',
+    'TCS.NS',
+    'HDFCBANK.NS',
+    'ICICIBANK.NS',
+    'INFY.NS',
+    'SBIN.NS',
+    'BHARTIARTL.NS',
+    'ITC.NS',
+    'LT.NS',
+    'AXISBANK.NS',
+    'KOTAKBANK.NS',
+    'HINDUNILVR.NS',
+    'BAJFINANCE.NS',
+    'MARUTI.NS',
+    'SUNPHARMA.NS',
+    'TITAN.NS',
+    'NTPC.NS',
+    'POWERGRID.NS',
+    'ONGC.NS',
+    'TRENT.NS',
+    'TATASTEEL.NS',
+    '^NSEI',
+    '^NSEBANK',
+  ];
+
+  const loadDaemonState = (): Algos5DaemonState => {
+    try {
+      if (fs.existsSync(DAEMON_STATE_FILE)) {
+        const parsed = JSON.parse(fs.readFileSync(DAEMON_STATE_FILE, 'utf-8')) as Partial<Algos5DaemonState>;
+        return {
+          enabled: parsed.enabled ?? true,
+          autoExecute: parsed.autoExecute ?? true,
+          cycleSeconds: typeof parsed.cycleSeconds === 'number' ? Math.max(60, parsed.cycleSeconds) : 180,
+          cycleCount: typeof parsed.cycleCount === 'number' ? parsed.cycleCount : 0,
+          lastRunAt: parsed.lastRunAt ?? null,
+          lastSignalsCount: typeof parsed.lastSignalsCount === 'number' ? parsed.lastSignalsCount : 0,
+          capital: typeof parsed.capital === 'number' ? parsed.capital : 100000,
+          positions: Array.isArray(parsed.positions) ? parsed.positions.slice(0, 50) : [],
+          logs: Array.isArray(parsed.logs) ? parsed.logs.slice(0, 60) : [],
+        };
+      }
+    } catch {
+      // Ignore corrupt cache and reinitialize
+    }
+    return {
+      enabled: true,
+      autoExecute: true,
+      cycleSeconds: 180,
+      cycleCount: 0,
+      lastRunAt: null,
+      lastSignalsCount: 0,
+      capital: 100000,
+      positions: [],
+      logs: [
+        {
+          id: `boot-${Date.now()}`,
+          time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
+          level: 'INFO',
+          message: 'Algos 5.0 24x7 Server Daemon auto-started.',
+        },
+      ],
+    };
+  };
+
+  let daemonState: Algos5DaemonState = loadDaemonState();
+  let daemonTimer: NodeJS.Timeout | null = null;
+  let daemonCycleBusy = false;
+
+  const saveDaemonState = () => {
+    try {
+      fs.writeFileSync(DAEMON_STATE_FILE, JSON.stringify(daemonState), 'utf-8');
+    } catch {
+      // Ignore disk persistence error
+    }
+  };
+
+  const addDaemonLog = (level: DaemonLogEntry['level'], message: string) => {
+    daemonState.logs = [
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
+        level,
+        message,
+      },
+      ...daemonState.logs,
+    ].slice(0, 60);
+  };
+
+  const calcWilderRsi = (closes: number[], period = 14): number | null => {
+    if (closes.length <= period) return null;
+    let avgGain = 0;
+    let avgLoss = 0;
+    for (let i = 1; i <= period; i++) {
+      const diff = closes[i] - closes[i - 1];
+      avgGain += Math.max(diff, 0) / period;
+      avgLoss += Math.max(-diff, 0) / period;
+    }
+    for (let i = period + 1; i < closes.length; i++) {
+      const diff = closes[i] - closes[i - 1];
+      avgGain = (avgGain * (period - 1) + Math.max(diff, 0)) / period;
+      avgLoss = (avgLoss * (period - 1) + Math.max(-diff, 0)) / period;
+    }
+    if (avgLoss === 0) return 100;
+    const rs = avgGain / avgLoss;
+    return 100 - 100 / (1 + rs);
+  };
+
+  async function runAlgos5DaemonCycle(reason = 'AUTO') {
+    if (daemonCycleBusy || !daemonState.enabled) return;
+    daemonCycleBusy = true;
+    try {
+      const priceMap = new Map<string, number>();
+      const signals: Array<{ symbol: string; shortCode: string; setup: string; close: number; stop: number; target: number }> = [];
+
+      const CHUNK_SIZE = 6;
+      for (let i = 0; i < DAEMON_SYMBOLS.length; i += CHUNK_SIZE) {
+        const chunk = DAEMON_SYMBOLS.slice(i, i + CHUNK_SIZE);
+        const settled = await Promise.allSettled(
+          chunk.map(async (sym) => ({ sym, ...(await fetchSingleYahooCandles(sym, '1d', '3mo')) }))
+        );
+        for (const item of settled) {
+          if (item.status !== 'fulfilled') continue;
+          const { sym, bars } = item.value;
+          if (bars.length < 25) continue;
+          const closes = bars.map((b) => b.close);
+          const last = bars[bars.length - 1];
+          const prev = bars[bars.length - 2];
+          priceMap.set(sym, last.close);
+
+          const ma20 = closes.slice(-20).reduce((s, v) => s + v, 0) / 20;
+          const prevMa20 = closes.slice(-21, -1).reduce((s, v) => s + v, 0) / 20;
+          const prior20CloseHigh = Math.max(...closes.slice(-21, -1));
+          const extPct = ((last.close - ma20) / ma20) * 100;
+
+          const priorRun = closes.slice(-15, -5);
+          const flag = closes.slice(-5);
+          const isBullFlag =
+            priorRun[0] > 0 &&
+            Math.max(...priorRun) / Math.min(...priorRun) - 1 > 0.1 &&
+            Math.max(...flag) / Math.min(...flag) - 1 <= 0.05;
+
+          const rsi = calcWilderRsi(closes, 14);
+          const prevRsi = calcWilderRsi(closes.slice(0, -1), 14);
+          const isOversoldBounce = prevRsi !== null && prevRsi < 30 && last.close > prev.close;
+
+          let setup = '';
+          if (last.close > prior20CloseHigh && last.close > ma20) setup = 'ALGO-20D-BO';
+          else if (isBullFlag) setup = 'ALGO-FLAG';
+          else if (prev.close < prevMa20 && last.close > ma20) setup = 'ALGO-MA20';
+          else if (isOversoldBounce && (rsi === null || rsi < 55)) setup = 'ALGO-BOUNCE';
+
+          if (setup && extPct <= 5.0) {
+            const stop = Number((last.close * 0.97).toFixed(2));
+            const target = Number((last.close * 1.06).toFixed(2));
+            signals.push({
+              symbol: sym,
+              shortCode: sym.replace(/\.(NS|BO)$/, '').replace('^NSEI', 'NIFTY 50').replace('^NSEBANK', 'BANK NIFTY'),
+              setup,
+              close: last.close,
+              stop,
+              target,
+            });
+          }
+        }
+      }
+
+      // Evaluate open daemon positions against latest prices
+      for (const pos of daemonState.positions) {
+        if (pos.status !== 'OPEN') continue;
+        const ltp = priceMap.get(pos.symbol);
+        if (!ltp) continue;
+        if (ltp >= pos.target || ltp <= pos.stop) {
+          pos.status = ltp >= pos.target ? 'TARGET_HIT' : 'SL_HIT';
+          pos.exitPrice = ltp;
+          pos.realizedPnl = Number(((ltp - pos.entry) * pos.quantity).toFixed(2));
+          addDaemonLog('EXIT', `${pos.shortCode} ${pos.status} @ ₹${ltp} (PnL ₹${pos.realizedPnl})`);
+        }
+      }
+
+      if (daemonState.autoExecute && signals.length > 0) {
+        let openCount = daemonState.positions.filter((p) => p.status === 'OPEN').length;
+        for (const sig of signals) {
+          if (openCount >= 5) break;
+          if (daemonState.positions.some((p) => p.symbol === sig.symbol && p.status === 'OPEN')) continue;
+          const riskPerShare = Math.max(0.5, sig.close - sig.stop);
+          const qty = Math.min(
+            Math.floor((daemonState.capital * 0.005) / riskPerShare),
+            Math.floor((daemonState.capital * 0.2) / sig.close)
+          );
+          if (qty < 1) continue;
+          daemonState.positions.unshift({
+            id: `DMN-${Date.now()}-${sig.shortCode}`,
+            symbol: sig.symbol,
+            shortCode: sig.shortCode,
+            strategyCode: sig.setup,
+            side: 'BUY',
+            entry: sig.close,
+            stop: sig.stop,
+            target: sig.target,
+            quantity: qty,
+            status: 'OPEN',
+            recordedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
+          });
+          openCount += 1;
+          addDaemonLog('EXECUTION', `[24x7] Auto-opened BUY ${qty} ${sig.shortCode} @ ₹${sig.close} (${sig.setup})`);
+          break;
+        }
+      }
+
+      daemonState.cycleCount += 1;
+      daemonState.lastSignalsCount = signals.length;
+      daemonState.lastRunAt = new Date().toLocaleTimeString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+      if (reason === 'MANUAL' || daemonState.cycleCount === 1) {
+        addDaemonLog('SIGNAL', `24x7 Algo Cycle #${daemonState.cycleCount}: ${signals.length} setup(s) across ${priceMap.size} symbols.`);
+      }
+      saveDaemonState();
+    } finally {
+      daemonCycleBusy = false;
+    }
+  }
+
+  const rescheduleDaemon = () => {
+    if (daemonTimer) {
+      clearInterval(daemonTimer);
+      daemonTimer = null;
+    }
+    if (daemonState.enabled) {
+      daemonTimer = setInterval(() => {
+        runAlgos5DaemonCycle('AUTO');
+      }, Math.max(60, daemonState.cycleSeconds) * 1000);
+    }
+  };
+
+  app.get('/api/algos5/daemon', (_req: Request, res: Response) => {
+    res.json(daemonState);
+  });
+
+  app.post('/api/algos5/daemon/config', async (req: Request, res: Response) => {
+    const body = req.body ?? {};
+    if (typeof body.enabled === 'boolean') {
+      daemonState.enabled = body.enabled;
+      addDaemonLog('INFO', `24x7 Algo Daemon ${body.enabled ? 'STARTED' : 'PAUSED'} by user.`);
+    }
+    if (typeof body.autoExecute === 'boolean') {
+      daemonState.autoExecute = body.autoExecute;
+    }
+    if (typeof body.cycleSeconds === 'number' && Number.isFinite(body.cycleSeconds)) {
+      daemonState.cycleSeconds = Math.max(60, Math.min(900, Math.round(body.cycleSeconds)));
+    }
+    if (typeof body.capital === 'number' && body.capital >= 1000) {
+      daemonState.capital = body.capital;
+    }
+    if (body.squareOffAll === true) {
+      daemonState.enabled = false;
+      daemonState.positions = daemonState.positions.map((p) =>
+        p.status === 'OPEN' ? { ...p, status: 'SQUARED_OFF', exitPrice: p.entry, realizedPnl: 0 } : p
+      );
+      addDaemonLog('RISK', '24x7 Algo Daemon KILLSWITCH: All daemon positions squared off.');
+    }
+    rescheduleDaemon();
+    if (body.runNow === true && daemonState.enabled) {
+      await runAlgos5DaemonCycle('MANUAL');
+    } else {
+      saveDaemonState();
+    }
+    res.json(daemonState);
+  });
+
   // --- Vite Middleware (Dev) or Static Dist (Prod) ---
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -942,6 +1880,10 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`SMC Intelligence server running on http://localhost:${PORT}`);
+    rescheduleDaemon();
+    setTimeout(() => {
+      runAlgos5DaemonCycle('BOOT');
+    }, 3500);
   });
 }
 

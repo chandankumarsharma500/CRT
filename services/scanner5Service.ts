@@ -30,7 +30,6 @@ export const US_UNIVERSE: UniverseItem[] = [
   { symbol: 'SPY', shortCode: 'SPY', name: 'SPDR S&P 500 ETF', sector: 'Index ETF', exchange: 'US' },
   { symbol: 'QQQ', shortCode: 'QQQ', name: 'Invesco QQQ Trust', sector: 'Index ETF', exchange: 'US' },
   { symbol: 'PLTR', shortCode: 'PLTR', name: 'Palantir Technologies', sector: 'Software', exchange: 'US' },
-  { symbol: 'COIN', shortCode: 'COIN', name: 'Coinbase Global', sector: 'Crypto Equity', exchange: 'US' },
   { symbol: 'MSTR', shortCode: 'MSTR', name: 'MicroStrategy Inc.', sector: 'Software', exchange: 'US' },
 ];
 
@@ -201,9 +200,6 @@ export const GOLD_GLOBAL_FUTURES_UNIVERSE: UniverseItem[] = [
   { symbol: '6E=F', shortCode: 'EUR/USD FUT', name: 'Euro FX Futures (6E=F)', sector: 'FX Futures', exchange: 'COMMODITY' },
   { symbol: '6B=F', shortCode: 'GBP/USD FUT', name: 'British Pound Futures (6B=F)', sector: 'FX Futures', exchange: 'COMMODITY' },
   { symbol: '6J=F', shortCode: 'JPY/USD FUT', name: 'Japanese Yen Futures (6J=F)', sector: 'FX Futures', exchange: 'COMMODITY' },
-  { symbol: 'BTC-USD', shortCode: 'BTC/USD', name: 'Bitcoin Spot / Perp Proxy', sector: 'Crypto Futures', exchange: 'COMMODITY' },
-  { symbol: 'ETH-USD', shortCode: 'ETH/USD', name: 'Ethereum Spot / Perp Proxy', sector: 'Crypto Futures', exchange: 'COMMODITY' },
-  { symbol: 'SOL-USD', shortCode: 'SOL/USD', name: 'Solana Spot / Perp Proxy', sector: 'Crypto Futures', exchange: 'COMMODITY' },
 ];
 
 export interface MonthlyDailyCRTResult {
@@ -373,36 +369,61 @@ export interface DerivativesRow {
 // ============================================================================
 // 1. BATCH YAHOO FINANCE CANDLES FETCHER (via hardened Express /api/scanner)
 // ============================================================================
+const VALID_SCANNER_SYMBOL = /^[A-Z0-9^._=&-]{1,24}$/;
+
 export async function fetchScannerCandles(
   symbols: string[],
   interval: '5m' | '15m' | '1h' | '60m' | '1d' | '1wk' = '1d',
   range: '5d' | '1mo' | '2mo' | '3mo' | '6mo' | '1y' | '2y' | '3y' | '5y' = '3mo'
 ): Promise<{ candlesBySymbol: Record<string, ScannerBar[]>; errors: Array<{ symbol: string; error: string }> }> {
-  const clean = Array.from(new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean)));
+  const clean = Array.from(
+    new Set(
+      symbols
+        .map((s) => s.trim().toUpperCase())
+        .filter((s) => VALID_SCANNER_SYMBOL.test(s))
+    )
+  );
   const allCandles: Record<string, ScannerBar[]> = {};
   const allErrors: Array<{ symbol: string; error: string }> = [];
 
+  if (clean.length === 0) {
+    return { candlesBySymbol: allCandles, errors: [{ symbol: 'INPUT', error: 'No valid ticker symbols provided.' }] };
+  }
+
+  let lastBatchError: Error | null = null;
   for (let i = 0; i < clean.length; i += 30) {
     const batch = clean.slice(i, i + 30);
-    const resp = await fetch('/api/scanner/candles', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbols: batch, interval, range }),
-    });
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => '');
-      throw new Error(`Scanner candle fetch failed (${resp.status}): ${txt}`);
+    try {
+      const resp = await fetch('/api/scanner/candles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbols: batch, interval, range }),
+      });
+      if (!resp.ok) {
+        const txt = await resp.text().catch(() => '');
+        const msg = `Scanner candle fetch failed (${resp.status}): ${txt}`;
+        allErrors.push({ symbol: batch.join(','), error: msg });
+        lastBatchError = new Error(msg);
+        continue;
+      }
+      const contentType = resp.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error('Historical OHLCV scanner requires Express backend (/api/scanner/candles) to be running.');
+      }
+      const json = (await resp.json()) as {
+        candlesBySymbol?: Record<string, ScannerBar[]>;
+        errors?: Array<{ symbol: string; error: string }>;
+      };
+      Object.assign(allCandles, json.candlesBySymbol ?? {});
+      if (Array.isArray(json.errors)) allErrors.push(...json.errors);
+    } catch (err) {
+      lastBatchError = err instanceof Error ? err : new Error(String(err));
+      allErrors.push({ symbol: batch.join(','), error: lastBatchError.message });
     }
-    const contentType = resp.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      throw new Error('Historical OHLCV scanner requires Express backend (/api/scanner/candles) to be running.');
-    }
-    const json = (await resp.json()) as {
-      candlesBySymbol?: Record<string, ScannerBar[]>;
-      errors?: Array<{ symbol: string; error: string }>;
-    };
-    Object.assign(allCandles, json.candlesBySymbol ?? {});
-    if (Array.isArray(json.errors)) allErrors.push(...json.errors);
+  }
+
+  if (Object.keys(allCandles).length === 0 && lastBatchError) {
+    throw lastBatchError;
   }
 
   return { candlesBySymbol: allCandles, errors: allErrors };
@@ -1640,9 +1661,6 @@ export function toTradingViewSymbol(symbol: string): string {
     '6E=F': 'CME:6E1!',
     '6B=F': 'CME:6B1!',
     '6J=F': 'CME:6J1!',
-    'BTC-USD': 'BINANCE:BTCUSDT',
-    'ETH-USD': 'BINANCE:ETHUSDT',
-    'SOL-USD': 'BINANCE:SOLUSDT',
   };
   if (map[s]) return map[s];
   if (s.endsWith('.NS')) return `NSE:${s.slice(0, -3)}`;
@@ -1865,7 +1883,7 @@ export function runHistoricalCRTBacktest(
 }
 
 // ============================================================================
-// 12. 12-ALGO RESEARCH BENCHMARK ENGINE (algo_research.py)
+// 12. 11-ALGO RESEARCH BENCHMARK ENGINE (algo_research.py - Deduplicated)
 // ============================================================================
 export const ALGO_RESEARCH_NAMES = [
   'EMA 9/21 Crossover',
@@ -1878,7 +1896,6 @@ export const ALGO_RESEARCH_NAMES = [
   'EMA 20 + RSI Trend Filter',
   'DAY: VWAP Reclaim',
   'DAY: Opening Range Breakout (30m)',
-  'DAY: EMA 9/21 Intraday Cross',
   'DAY: RSI + VWAP Trend',
 ] as const;
 
@@ -2029,7 +2046,6 @@ export function runAlgoResearchBacktest(
 
       switch (algo) {
         case 'EMA 9/21 Crossover':
-        case 'DAY: EMA 9/21 Intraday Cross':
           rawSig[i] = ema9[i] > ema21[i] ? 1 : -1;
           break;
         case 'RSI 14 Mean Reversion':

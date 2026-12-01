@@ -233,42 +233,12 @@ export const ALL_BROKERS: BrokerMetadata[] = [
     ]
   },
 
-  // --- Global & Crypto Brokers ---
-  {
-    id: 'BINANCE',
-    name: 'Binance Futures & Spot',
-    tagline: 'World\'s largest crypto exchange for high-speed algorithmic execution',
-    category: 'GLOBAL_CRYPTO',
-    badgeColor: 'border-yellow-400/40 text-yellow-400 bg-yellow-400/10',
-    logoLetter: 'B',
-    logoBg: 'bg-[#F3BA2F] text-black',
-    portalUrl: 'https://binance.com',
-    supportedSegments: ['USDT_FUTURES', 'COIN_FUTURES', 'SPOT'],
-    fields: [
-      { key: 'apiKey', label: 'Binance API Key', placeholder: 'e.g. vmPUZE6mv9SD5VNHk4H...', type: 'text', required: true },
-      { key: 'apiSecret', label: 'Binance API Secret Key', placeholder: '••••••••••••••••••••••••••••••••', type: 'password', required: true }
-    ]
-  },
-  {
-    id: 'BYBIT',
-    name: 'Bybit V5 Unified',
-    tagline: 'Bybit Unified Margin & Perpetual Contracts API',
-    category: 'GLOBAL_CRYPTO',
-    badgeColor: 'border-amber-400/40 text-amber-300 bg-amber-400/10',
-    logoLetter: 'BY',
-    logoBg: 'bg-[#17181E] border border-amber-400',
-    portalUrl: 'https://bybit.com',
-    supportedSegments: ['LINEAR_PERPETUAL', 'INVERSE_FUTURES', 'SPOT'],
-    fields: [
-      { key: 'apiKey', label: 'Bybit API Key', placeholder: 'Bybit V5 Key', type: 'text', required: true },
-      { key: 'apiSecret', label: 'Bybit API Secret Key', placeholder: '••••••••••••••••••••••••', type: 'password', required: true }
-    ]
-  },
+  // --- Global Markets Brokers ---
   {
     id: 'IBKR',
     name: 'Interactive Brokers (IBKR)',
     tagline: 'TWS / IB Gateway API connecting to 150+ global exchanges',
-    category: 'GLOBAL_CRYPTO',
+    category: 'GLOBAL_MARKETS',
     badgeColor: 'border-red-600/40 text-red-400 bg-red-600/10',
     logoLetter: 'IB',
     logoBg: 'bg-red-800',
@@ -282,13 +252,13 @@ export const ALL_BROKERS: BrokerMetadata[] = [
   {
     id: 'ALPACA',
     name: 'Alpaca Markets',
-    tagline: 'Commission-free stock & crypto trading API',
-    category: 'GLOBAL_CRYPTO',
+    tagline: 'Commission-free US stocks & ETF trading API',
+    category: 'GLOBAL_MARKETS',
     badgeColor: 'border-yellow-300/40 text-yellow-300 bg-yellow-300/10',
     logoLetter: 'AL',
     logoBg: 'bg-yellow-500 text-black',
     portalUrl: 'https://alpaca.markets',
-    supportedSegments: ['US_EQUITY', 'CRYPTO'],
+    supportedSegments: ['US_EQUITY', 'ETF'],
     fields: [
       { key: 'apiKey', label: 'Alpaca Key ID', placeholder: 'e.g. PK8392019482...', type: 'text', required: true },
       { key: 'apiSecret', label: 'Alpaca Secret Key', placeholder: '••••••••••••••••••••••••••••••••', type: 'password', required: true }
@@ -298,7 +268,7 @@ export const ALL_BROKERS: BrokerMetadata[] = [
     id: 'METATRADER',
     name: 'MetaTrader 4 / 5 Bridge',
     tagline: 'ZeroMQ / Socket bridge for MT4 and MT5 terminal EA execution',
-    category: 'GLOBAL_CRYPTO',
+    category: 'GLOBAL_MARKETS',
     badgeColor: 'border-emerald-400/40 text-emerald-400 bg-emerald-400/10',
     logoLetter: 'MT',
     logoBg: 'bg-emerald-700',
@@ -420,19 +390,6 @@ export const BROKER_API_GUIDES: Record<string, BrokerStepGuide> = {
       { title: 'Step 3: Save & Connect', desc: 'Dono keys daalkar automated algo engine start karein.' }
     ],
     proTip: 'Redirect URI: https://crt-9nue.onrender.com'
-  },
-  BINANCE: {
-    brokerId: 'BINANCE',
-    title: 'Binance Futures & Spot API Guide',
-    isFree: true,
-    costDetail: '100% FREE Crypto API',
-    officialPortal: 'https://www.binance.com/en/my/settings/api-management',
-    steps: [
-      { title: 'Step 1: API Management', desc: 'Binance profile avatar par click karein > "API Management" chunein.' },
-      { title: 'Step 2: Create API Key', desc: '"Create API" button dabayein.' },
-      { title: 'Step 3: API Key & Secret Key', desc: 'Sirf API Key aur Secret Key copy karke terminal me paste karein.' }
-    ],
-    proTip: 'Withdrawals hamesha disabled rakhein.'
   }
 };
 

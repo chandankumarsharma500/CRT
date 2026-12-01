@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   LayoutDashboard, BookOpen, BarChart, List, Layers, LogIn, TrendingUp, Menu, X, 
-  Activity, Terminal, Shield, Zap, Moon, Sun, Globe, FlaskConical, AlertCircle, 
+  Activity, Terminal, Shield, Zap, Moon, Sun, FlaskConical, AlertCircle, 
   Maximize2, RefreshCw, Bot, ExternalLink, Copy, Check, AlertOctagon,
-  ChevronRight, Radio, ShieldAlert, Cpu, Sparkles, Radar, Crosshair
+  ChevronRight, Radio, ShieldAlert, Cpu, Sparkles, Crosshair, Table2
 } from 'lucide-react';
 import { Dashboard } from './components/Dashboard';
 import { StrategyRules } from './components/StrategyRules';
@@ -12,22 +12,27 @@ import { IndicesTracker } from './components/IndicesTracker';
 import { SmartMoneyTracker } from './components/SmartMoneyTracker';
 import { BrokerConnect } from './components/BrokerConnect';
 import { FinancialAnalyst } from './components/FinancialAnalyst';
-import { GlobalPulse } from './components/GlobalPulse';
 import { StrategyLab } from './components/StrategyLab';
 import { CRTStrategy } from './components/CRTStrategy';
 import { SMCLogo } from './components/SMCLogo';
 import { AlgosEngine } from './components/AlgosEngine';
-import { Scanner5Hub } from './components/Scanner5Hub';
 import { IndiaCrtDashboardPanel } from './components/IndiaCrtDashboardPanel';
+import { OptionChain } from './components/OptionChain';
+import { Scanner5Mode } from './components/Scanner5Mode';
 import { upstoxService } from './services/upstoxService';
 import { yahooFinanceService, YahooQuote } from './services/yahooFinanceService';
 import { ClaudeService } from './services/claudeService';
 import { marketHoursService, MarketHoursStatus } from './services/marketHoursService';
 import { brokerRegistry } from './services/brokerRegistry';
 
-type View = 'dashboard' | 'algos' | 'india-crt' | 'scanner' | 'crt' | 'indices' | 'global-pulse' | 'smart-money' | 'analyst' | 'lab' | 'backtest' | 'rules' | 'login';
+type WorkspaceMode = 'SMC_TERMINAL' | 'SCANNER_5';
+type View = 'dashboard' | 'algos' | 'india-crt' | 'crt' | 'indices' | 'option-chain' | 'smart-money' | 'analyst' | 'lab' | 'backtest' | 'rules' | 'login';
 
 export const App: React.FC = () => {
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
+    const saved = localStorage.getItem('app_workspace_mode');
+    return saved === 'SCANNER_5' ? 'SCANNER_5' : 'SMC_TERMINAL';
+  });
   const [currentView, setCurrentView] = useState<View>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [quotes, setQuotes] = useState<Record<string, YahooQuote>>(() => yahooFinanceService.getAllQuotes());
@@ -43,6 +48,10 @@ export const App: React.FC = () => {
   });
   const [marketHours, setMarketHours] = useState<MarketHoursStatus>(() => marketHoursService.getStatus());
   const [activeBrokerId, setActiveBrokerId] = useState(() => brokerRegistry.getActiveBrokerId());
+
+  useEffect(() => {
+    localStorage.setItem('app_workspace_mode', workspaceMode);
+  }, [workspaceMode]);
 
   useEffect(() => {
     const unsubHours = marketHoursService.subscribe((status) => {
@@ -105,7 +114,7 @@ export const App: React.FC = () => {
 
   const CurrentComponent = useMemo(() => {
     switch (currentView) {
-      case 'algos': return <AlgosEngine />;
+      case 'algos': return null;
       case 'dashboard': return (
         <Dashboard 
           darkMode={darkMode} 
@@ -116,9 +125,12 @@ export const App: React.FC = () => {
       );
       case 'crt': return <CRTStrategy />;
       case 'india-crt': return <IndiaCrtDashboardPanel darkMode={darkMode} />;
-      case 'scanner': return <Scanner5Hub />;
       case 'indices': return <IndicesTracker darkMode={darkMode} />;
-      case 'global-pulse': return <GlobalPulse />;
+      case 'option-chain': return (
+        <div className="h-[calc(100vh-140px)] min-h-[600px]">
+          <OptionChain darkMode={darkMode} />
+        </div>
+      );
       case 'smart-money': return <SmartMoneyTracker />;
       case 'analyst': return <FinancialAnalyst />;
       case 'lab': return <StrategyLab />;
@@ -142,9 +154,8 @@ export const App: React.FC = () => {
       title: 'MARKET RADAR',
       items: [
         { view: 'india-crt' as View, icon: Crosshair, label: 'INDIA CRT SCANNER', badge: 'ACTIVE' },
-        { view: 'scanner' as View, icon: Radar, label: 'SCANNER 5.0', badge: 'ACTIVE' },
+        { view: 'option-chain' as View, icon: Table2, label: 'OPTION CHAIN', badge: 'ACTIVE' },
         { view: 'indices' as View, icon: List, label: 'TAPE TICKER' },
-        { view: 'global-pulse' as View, icon: Globe, label: 'GLOBAL PULSE' },
         { view: 'smart-money' as View, icon: Layers, label: 'SMC STRUCT' },
       ]
     },
@@ -167,8 +178,71 @@ export const App: React.FC = () => {
 
   const primaryTickers = ['nifty', 'bank_nifty', 'sensex', 'fin_nifty', 'midcap'];
 
+  const renderModeSwitcher = () => (
+    <div className="flex items-center p-0.5 rounded-lg bg-black/10 dark:bg-slate-950 border border-black/10 dark:border-slate-800 font-mono text-[10px] font-extrabold shrink-0">
+      <button
+        onClick={() => setWorkspaceMode('SMC_TERMINAL')}
+        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 ${
+          workspaceMode === 'SMC_TERMINAL'
+            ? 'bg-cyan-500 text-slate-950 shadow-sm'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+        }`}
+      >
+        <Terminal size={11} />
+        <span>TERMINAL</span>
+      </button>
+      <button
+        onClick={() => setWorkspaceMode('SCANNER_5')}
+        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 ${
+          workspaceMode === 'SCANNER_5'
+            ? 'bg-emerald-500 text-slate-950 shadow-sm'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+        }`}
+      >
+        <Zap size={11} />
+        <span>ALGOS 5.0</span>
+      </button>
+    </div>
+  );
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 cyber-grid selection:bg-cyan-500/30 selection:text-white transition-colors duration-300">
+    <>
+      {/* Isolated Standalone Mode: When SCANNER_5 (Algos 5.0) is active, show ONLY Algos 5.0 */}
+      <div className={workspaceMode === 'SCANNER_5' ? 'min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 transition-colors duration-300' : 'hidden'}>
+        <header className="sticky top-0 z-40 border-b border-black/10 dark:border-slate-800 bg-white/90 dark:bg-[#060b18]/95 backdrop-blur px-4 lg:px-6 py-2.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
+              <Zap size={18} />
+            </div>
+            <div>
+              <div className="text-sm font-black tracking-tight flex items-center gap-2">
+                <span>ALGOS 5.0</span>
+                <span className="text-[10px] font-mono text-emerald-400 font-bold">NSE · BSE · US</span>
+              </div>
+              <div className="text-[10px] font-mono text-slate-400">
+                {marketHours.status} · {marketHours.istTimeString}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {renderModeSwitcher()}
+            <button
+              onClick={() => setDarkMode(!darkMode)}
+              className="p-2 rounded-lg bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 border border-black/5 dark:border-white/10 transition-all"
+              title={darkMode ? 'Light Theme' : 'Dark Theme'}
+            >
+              {darkMode ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+          </div>
+        </header>
+
+        <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8 custom-scrollbar">
+          <Scanner5Mode darkMode={darkMode} />
+        </main>
+      </div>
+
+      <div className={workspaceMode === 'SMC_TERMINAL' ? 'min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 cyber-grid selection:bg-cyan-500/30 selection:text-white transition-colors duration-300' : 'hidden'}>
       
       {/* ========================================================================= */}
       {/* TOP INSTITUTIONAL TELEMETRY COMMAND BAR (ALWAYS VISIBLE)                 */}
@@ -235,7 +309,8 @@ export const App: React.FC = () => {
 
         {/* Action Controls & Fast Triggers (Right) */}
         <div className="flex items-center gap-2.5 shrink-0">
-          
+          {renderModeSwitcher()}
+
           {/* Execution Mode Segmented Toggle */}
           <div className="hidden sm:flex items-center p-0.5 rounded bg-black/5 dark:bg-black/40 border border-black/5 dark:border-white/10 font-mono text-[10px] font-bold">
             <button
@@ -410,7 +485,10 @@ export const App: React.FC = () => {
         {/* Central Operations Arena */}
         <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8 custom-scrollbar">
           <div className="max-w-[1720px] mx-auto">
-            {CurrentComponent}
+            <div className={currentView === 'algos' ? 'block' : 'hidden'}>
+              <AlgosEngine />
+            </div>
+            {currentView !== 'algos' && CurrentComponent}
           </div>
         </main>
       </div>
@@ -420,7 +498,6 @@ export const App: React.FC = () => {
         {[
           { id: 'dashboard' as View, icon: LayoutDashboard, label: 'Dashboard' },
           { id: 'india-crt' as View, icon: Crosshair, label: 'India CRT' },
-          { id: 'scanner' as View, icon: Radar, label: 'Scan 5.0' },
           { id: 'algos' as View, icon: Zap, label: 'Algos' },
           { id: 'analyst' as View, icon: TrendingUp, label: 'Copilot' },
         ].map((tab) => (
@@ -440,6 +517,7 @@ export const App: React.FC = () => {
       </div>
 
     </div>
+    </>
   );
 };
 

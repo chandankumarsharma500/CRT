@@ -27,7 +27,7 @@ export interface TradingSignal {
 export interface IndexDefinition {
   id: string;
   symbol: string;
-  exchange: 'NSE' | 'BSE' | 'GLOBAL' | 'CRYPTO';
+  exchange: 'NSE' | 'BSE' | 'GLOBAL';
   name: string;
 }
 
@@ -217,8 +217,6 @@ export type BrokerId =
   | 'HDFC_SKY' 
   | 'MOTILAL' 
   | 'FLAT_TRADE' 
-  | 'BINANCE' 
-  | 'BYBIT' 
   | 'IBKR' 
   | 'ALPACA' 
   | 'METATRADER' 
@@ -238,7 +236,7 @@ export interface BrokerMetadata {
   id: BrokerId;
   name: string;
   tagline: string;
-  category: 'INDIAN_DISCOUNT' | 'INDIAN_FULLSERVICE' | 'GLOBAL_CRYPTO' | 'WEBHOOK_ALGO';
+  category: 'INDIAN_DISCOUNT' | 'INDIAN_FULLSERVICE' | 'GLOBAL_MARKETS' | 'WEBHOOK_ALGO';
   badgeColor: string;
   logoLetter: string;
   logoBg: string;
@@ -270,17 +268,6 @@ export interface MobileBackendConfig {
 export type TimeFrame = 'DAILY' | 'WEEKLY' | 'INTRADAY';
 
 export type SMCPatternType = 'FVG' | 'IFVG' | 'OB' | 'BOB';
-
-export interface GlobalAssetData {
-  id: string;
-  symbol: string;
-  name: string;
-  category: 'INDEX' | 'CRYPTO';
-  price: number;
-  change: number;
-  percentChange: number;
-  trend: Trend;
-}
 
 // CRT (Candle Range Theory) Strategy Types
 export type CRTTimeframe = 'MONTHLY' | 'WEEKLY' | 'DAILY' | '4H' | '1H';

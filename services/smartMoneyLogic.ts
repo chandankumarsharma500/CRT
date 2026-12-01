@@ -240,37 +240,43 @@ export class SmartMoneyLogic {
     let finalHindiAdvice = hindiAdvice;
     let finalEnglishAdvice = englishAdvice;
 
-    // Attempt server-side Gemini GenAI enhancement
-    try {
-      const resp = await fetch('/api/gemini/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: `Refine this institutional SMC trade for ${symbol} at ₹${currentPrice}. Bias: ${bias}. Zone: ${ote.currentZone}. Entry: ₹${exactEntry}, SL: ₹${tightStopLoss}, TP1: ₹${target1}, TP2: ₹${target2}. Return concise JSON with hindiAdvice and englishAdvice under 2 lines each.`,
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: 'OBJECT',
-            properties: {
-              hindiAdvice: { type: 'STRING' },
-              englishAdvice: { type: 'STRING' },
+    // Attempt server-side Gemini GenAI enhancement (respecting 429 cooldown)
+    const cooldownKey = 'smc_gemini_cooldown_until';
+    const cooldownUntil = typeof sessionStorage !== 'undefined' ? Number(sessionStorage.getItem(cooldownKey) || 0) : 0;
+    if (Date.now() >= cooldownUntil) {
+      try {
+        const resp = await fetch('/api/gemini/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: `Refine this institutional SMC trade for ${symbol} at ₹${currentPrice}. Bias: ${bias}. Zone: ${ote.currentZone}. Entry: ₹${exactEntry}, SL: ₹${tightStopLoss}, TP1: ₹${target1}, TP2: ₹${target2}. Return concise JSON with hindiAdvice and englishAdvice under 2 lines each.`,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: {
+                hindiAdvice: { type: 'STRING' },
+                englishAdvice: { type: 'STRING' },
+              },
+              required: ['hindiAdvice', 'englishAdvice'],
             },
-            required: ['hindiAdvice', 'englishAdvice'],
-          },
-          maxOutputTokens: 350,
-        }),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        const parsed = JSON.parse(data?.text || '{}');
-        if (parsed?.hindiAdvice && parsed.hindiAdvice.length > 20) {
-          finalHindiAdvice = parsed.hindiAdvice;
+            maxOutputTokens: 350,
+          }),
+        });
+        if (resp.status === 429 && typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem(cooldownKey, String(Date.now() + 5 * 60 * 1000));
+        } else if (resp.ok) {
+          const data = await resp.json();
+          const parsed = JSON.parse(data?.text || '{}');
+          if (parsed?.hindiAdvice && parsed.hindiAdvice.length > 20) {
+            finalHindiAdvice = parsed.hindiAdvice;
+          }
+          if (parsed?.englishAdvice && parsed.englishAdvice.length > 20) {
+            finalEnglishAdvice = parsed.englishAdvice;
+          }
         }
-        if (parsed?.englishAdvice && parsed.englishAdvice.length > 20) {
-          finalEnglishAdvice = parsed.englishAdvice;
-        }
+      } catch (_e) {
+        // Graceful fallback to deterministic high-accuracy model
       }
-    } catch (_e) {
-      // Graceful fallback to deterministic high-accuracy model
     }
 
     return {

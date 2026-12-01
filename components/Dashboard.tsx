@@ -15,7 +15,7 @@ import { AILogic, AIAnalysisResult } from '../services/aiLogic';
 import { yahooFinanceService, YahooQuote } from '../services/yahooFinanceService';
 import { ClaudeService } from '../services/claudeService';
 import { IndiaCrtDashboardPanel } from './IndiaCrtDashboardPanel';
-import { Scanner5Hub } from './Scanner5Hub';
+import { DepthOfMarket } from './DepthOfMarket';
 
 interface DashboardProps {
   darkMode: boolean;
@@ -39,7 +39,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [isAuditingScalp, setIsAuditingScalp] = useState(false);
   const [yahooQuotes, setYahooQuotes] = useState<Record<string, YahooQuote>>(() => yahooFinanceService.getAllQuotes());
   const [copiedClaude, setCopiedClaude] = useState(false);
-  const [activeRepoScanner, setActiveRepoScanner] = useState<'both' | 'india-crt' | 'scanner-5'>('both');
   const intervalRef = useRef<any>(null);
 
   const activeBrokerId = brokerRegistry.getActiveBrokerId();
@@ -70,9 +69,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
     SmartMoneyLogic.scanAllIndices().then(res => setSmcZones(Object.values(res).flat()));
   }, []);
 
-  const triggerScalpAudit = async (point: MarketDataPoint, price: number) => {
+  const triggerManualScalpAudit = async () => {
+    const latestPoint = data[data.length - 1];
+    const price = activeYahooQuote?.price || selectedIndex?.price;
+    if (!latestPoint || !price) return;
     setIsAuditingScalp(true);
-    const audit = await AILogic.generateScalpAnalysis(point, price);
+    const audit = await AILogic.generateScalpAnalysis(latestPoint, price);
     setScalpSignal(audit);
     setIsAuditingScalp(false);
   };
@@ -95,10 +97,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
         };
         setData(prev => [...prev, newPoint].slice(-60));
 
-        // Optimized 5m Scalper Audit
+        // Deterministic 5m Scalper Audit on 1s ticks (never spams Gemini quota in background)
         const scalp = VegaStrategy.detect5mScalp(newPoint, selected.price, smcZones);
         if (scalp) {
-          triggerScalpAudit(newPoint, selected.price);
+          setScalpSignal(prev => (prev?.source === 'GEMINI' ? prev : AILogic.getLocalAnalysis(newPoint)));
         } else {
           setScalpSignal(null);
         }
@@ -135,16 +137,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
     };
   }, [activeYahooQuote, selectedIndex]);
 
-  const [copiedChatGpt, setCopiedChatGpt] = useState(false);
-
   const handleCopyForClaude = () => {
     const payload = ClaudeService.generateClaudeAiContextPayload({
       activeStrategies: [
-        { name: 'CRT 0.5 EQ Mean-Reversion Bot', active: true, pnl: 8450 },
-        { name: 'SMC Order Block & FVG Sweeper', active: true, pnl: 6200 },
+        { name: 'Ayub Rana CRT Master (0.5 EQ + Breakout)', active: true, pnl: 0 },
+        { name: 'SMC Order Block & FVG Sniper', active: true, pnl: 0 },
       ],
       openOrders: [],
-      totalPnl: 14650,
+      totalPnl: 0,
       executionMode: 'PAPER',
       quotes: yahooQuotes
     });
@@ -152,23 +152,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
     ClaudeService.copyContextToClipboard(payload);
     setCopiedClaude(true);
     setTimeout(() => setCopiedClaude(false), 3000);
-  };
-
-  const handleCopyForChatGpt = () => {
-    const payload = ClaudeService.generateChatGptContextPayload({
-      activeStrategies: [
-        { name: 'CRT 0.5 EQ Mean-Reversion Bot', active: true, pnl: 8450 },
-        { name: 'SMC Order Block & FVG Sweeper', active: true, pnl: 6200 },
-      ],
-      openOrders: [],
-      totalPnl: 14650,
-      executionMode: 'PAPER',
-      quotes: yahooQuotes
-    });
-
-    ClaudeService.copyContextToClipboard(payload);
-    setCopiedChatGpt(true);
-    setTimeout(() => setCopiedChatGpt(false), 3000);
   };
 
   const tickerList = [
@@ -272,17 +255,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
           <div className="flex flex-wrap items-center gap-2">
             <a
-              href={ClaudeService.CHATGPT_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={handleCopyForChatGpt}
-              className="px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-400 font-mono text-xs font-bold flex items-center gap-2 transition-all active:scale-95"
-            >
-              <Bot size={14} className="text-emerald-400" />
-              {copiedChatGpt ? 'COPIED TO CHATGPT!' : 'CHATGPT (ratneshbhm)'}
-              <ExternalLink size={12} />
-            </a>
-            <a
               href={ClaudeService.CLAUDE_AI_URL}
               target="_blank"
               rel="noopener noreferrer"
@@ -365,61 +337,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
       </div>
 
       {/* ========================================================================= */}
-      {/* 2B. UNIFIED STRATEGY SCANNER DECK (INDIA-CRT-SCANNER + SCANNER 5.0)       */}
+      {/* 2B. INDIA CRT SETUP SCANNER                                               */}
       {/* ========================================================================= */}
-      <div className="space-y-4">
-        <div className="hud-panel rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-cyan-500/25">
-          <div>
-            <div className="flex items-center gap-2 font-mono text-[10px] text-cyan-400 font-extrabold tracking-wider">
-              <Radar size={13} />
-              <span>FULL REPOSITORY STRATEGY SCANNERS</span>
-            </div>
-            <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
-              India CRT Setup Scanner &amp; Scanner 5.0 (NSE · BSE · US · Gold/FX · Backtest)
-            </h3>
-          </div>
+      <IndiaCrtDashboardPanel darkMode={darkMode} />
 
-          <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-black/5 dark:bg-white/[0.04] border border-black/10 dark:border-white/10 shrink-0">
-            <button
-              onClick={() => setActiveRepoScanner('both')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-mono font-bold transition-colors whitespace-nowrap ${
-                activeRepoScanner === 'both'
-                  ? 'bg-emerald-500 text-slate-950'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              Show Both Scanners
-            </button>
-            <button
-              onClick={() => setActiveRepoScanner('india-crt')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-mono font-bold transition-colors whitespace-nowrap ${
-                activeRepoScanner === 'india-crt'
-                  ? 'bg-cyan-500 text-slate-950'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              India CRT Setup Scanner
-            </button>
-            <button
-              onClick={() => setActiveRepoScanner('scanner-5')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-mono font-bold transition-colors whitespace-nowrap ${
-                activeRepoScanner === 'scanner-5'
-                  ? 'bg-cyan-500 text-slate-950'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              Scanner 5.0 (NSE/BSE/US/Risk)
-            </button>
-          </div>
-        </div>
-
-        {(activeRepoScanner === 'both' || activeRepoScanner === 'india-crt') && (
-          <IndiaCrtDashboardPanel darkMode={darkMode} />
-        )}
-        {(activeRepoScanner === 'both' || activeRepoScanner === 'scanner-5') && (
-          <Scanner5Hub />
-        )}
-      </div>
+      {/* ========================================================================= */}
+      {/* 2C. REAL-TIME DOM (DEPTH OF MARKET) & ORDER FLOW IMBALANCE                */}
+      {/* ========================================================================= */}
+      <DepthOfMarket
+        selectedIndexId={selectedIndexId}
+        activeYahooQuote={activeYahooQuote}
+        selectedIndex={selectedIndex}
+        marketDataHistory={data}
+        darkMode={darkMode}
+      />
 
       {/* ========================================================================= */}
       {/* 3. NEURAL 5M SCALPER & LIVE VEGA WAVEFORM MATRIX                         */}
@@ -433,11 +364,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
               <Cpu size={14} className="text-cyan-400" />
               <span>NEURAL 5M SNIPER AUDIT</span>
             </h3>
-            {scalpSignal?.source === 'CACHE' && (
-              <span className="text-[9px] font-mono text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
-                FAST CACHE
-              </span>
-            )}
+            <div className="flex items-center gap-2">
+              {scalpSignal?.source === 'CACHE' && (
+                <span className="text-[9px] font-mono text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">
+                  FAST CACHE
+                </span>
+              )}
+              <button
+                onClick={triggerManualScalpAudit}
+                disabled={isAuditingScalp || data.length === 0}
+                className="text-[10px] font-mono font-bold text-cyan-400 bg-cyan-500/10 hover:bg-cyan-500/20 px-2.5 py-1 rounded border border-cyan-500/25 disabled:opacity-50"
+              >
+                {isAuditingScalp ? 'AUDITING...' : 'RUN AI AUDIT'}
+              </button>
+            </div>
           </div>
 
           {isAuditingScalp ? (
@@ -502,11 +442,22 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className="hud-panel rounded-2xl p-4 font-mono text-xs space-y-2">
             <div className="flex items-center justify-between text-[10px] text-slate-400">
               <span className="font-bold uppercase tracking-wider">ACTIVE BOT FLEET</span>
-              <span className="text-emerald-400 font-bold">4 BOTS ARMED</span>
+              <span className="text-emerald-400 font-bold">3 REAL ALGOS ACTIVE · 1 MANUAL</span>
             </div>
             <div className="flex items-center justify-between pt-1">
-              <span className="text-slate-400">Day Algo P&L:</span>
-              <span className="font-extrabold text-emerald-400 text-sm font-mono">+₹24,850.00</span>
+              <span className="text-slate-400">Tracked Algo Orders:</span>
+              <span className="font-extrabold text-cyan-400 text-xs font-mono">
+                {(() => {
+                  try {
+                    const raw = localStorage.getItem('algo_orders_v2');
+                    const list = raw ? (JSON.parse(raw) as Array<{ pnl?: number }>) : [];
+                    const total = list.reduce((s, o) => s + (Number(o.pnl) || 0), 0);
+                    return `${list.length} Orders · ${total >= 0 ? '+' : '-'}₹${Math.abs(total).toLocaleString('en-IN')}`;
+                  } catch {
+                    return '0 Orders · ₹0';
+                  }
+                })()}
+              </span>
             </div>
           </div>
         </div>

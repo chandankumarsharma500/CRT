@@ -32,13 +32,12 @@ export interface ClaudeAction {
 export interface ClaudeResponse {
   text: string;
   action: ClaudeAction;
-  source: 'CHATGPT_API' | 'CLAUDE_API' | 'GEMINI_API' | 'AUTONOMOUS_CRT_ENGINE';
+  source: 'CLAUDE_API' | 'GEMINI_API' | 'AUTONOMOUS_CRT_ENGINE';
   suggestedPromptForClaudeAiWeb?: string;
 }
 
 export class ClaudeService {
   public static CLAUDE_AI_URL = 'https://claude.ai/';
-  public static CHATGPT_URL = 'https://chatgpt.com/u/ratneshbhm';
 
   public static getClaudeApiKey(): string {
     if (typeof window !== 'undefined') {
@@ -106,22 +105,6 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
   }
 
   /**
-   * Generates a complete clipboard payload tailored for ChatGPT (https://chatgpt.com/u/ratneshbhm)
-   * with live Yahoo Finance ticks, DhanHQ quotes, open algo positions, and Ayub Rana CRT rules.
-   */
-  public static generateChatGptContextPayload(params: {
-    activeStrategies: { name: string; active: boolean; pnl: number }[];
-    openOrders: { symbol: string; side: string; qty: number; pnl: number; entry: number; ltp: number }[];
-    totalPnl: number;
-    executionMode: 'PAPER' | 'LIVE';
-    quotes: Record<string, YahooQuote>;
-  }): string {
-    return this.generateClaudeAiContextPayload(params)
-      .replace('FOR CLAUDE.AI / GEMINI', 'FOR CHATGPT (ratneshbhm)')
-      .replace('MY REQUEST TO CLAUDE', 'MY REQUEST TO CHATGPT (https://chatgpt.com/u/ratneshbhm)');
-  }
-
-  /**
    * Copies context to clipboard safely (link navigation handled via standard anchor elements).
    */
   public static copyContextToClipboard(contextText: string): void {
@@ -166,7 +149,7 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
       return { type: 'TOGGLE_MODE', mode: 'LIVE', details: 'Execution mode changed to LIVE broker trading.' };
     }
 
-    // 5. Switch Broker (Dhan, Zerodha, Angel One, Upstox, Groww, Fyers, Binance)
+    // 5. Switch Broker (Dhan, Zerodha, Angel One, Upstox, Groww, Fyers)
     if (
       q.includes('broker') ||
       q.includes('switch') ||
@@ -182,7 +165,6 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
         { keywords: ['upstox'], id: 'UPSTOX', label: 'Upstox' },
         { keywords: ['groww'], id: 'GROWW', label: 'Groww' },
         { keywords: ['fyers'], id: 'FYERS', label: 'Fyers' },
-        { keywords: ['binance'], id: 'BINANCE', label: 'Binance' },
       ];
       for (const b of brokerMap) {
         if (b.keywords.some((k) => q.includes(k))) {
@@ -218,9 +200,9 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
       if (q.includes('breakout')) {
         return {
           type: 'TOGGLE_STRATEGY',
-          strategyFilter: 'crt_momentum_breakout',
+          strategyFilter: 'crt_05_eq',
           strategyActive: wantsOn && !wantsOff,
-          details: `CRT Range Breakout strategy ${wantsOn && !wantsOff ? 'ENABLED' : 'PAUSED'}.`,
+          details: `Ayub Rana CRT Master (0.5 EQ + Breakout) strategy ${wantsOn && !wantsOff ? 'ENABLED' : 'PAUSED'}.`,
         };
       }
       if (q.includes('theta') || q.includes('expiry') || q.includes('straddle')) {
@@ -400,12 +382,12 @@ Aap mujhse koi bhi command de sakte hain:
   }
 
   /**
-   * Main Query Handler: Executes via ChatGPT (/api/openai/chat), Claude, Gemini, or Autonomous CRT Engine
+   * Main Query Handler: Executes via Claude, Gemini, or Autonomous CRT Engine
    */
   public static async processQuery(
     query: string,
     quote?: YahooQuote,
-    preferredEngine: 'CHATGPT' | 'CLAUDE' | 'AUTO' = 'CHATGPT'
+    preferredEngine: 'CLAUDE' | 'GEMINI' | 'AUTO' = 'AUTO'
   ): Promise<ClaudeResponse> {
     const claudeKey = this.getClaudeApiKey();
     const action = this.detectActionFromText(query, quote);
@@ -417,52 +399,14 @@ Aap mujhse koi bhi command de sakte hain:
       dhanNifty?.lastPrice ||
       25800.60;
 
-    const systemPrompt = `You are ChatGPT (ratneshbhm) & Institutional Trading Copilot for an Indian stock & options algorithmic trading terminal connected to Yahoo Finance & DhanHQ.
+    const systemPrompt = `You are Claude & Institutional Trading Copilot for an Indian stock & options algorithmic trading terminal connected to Yahoo Finance & DhanHQ.
 You execute and analyze Ayub Rana's Candle Range Theory (CRT) 3-candle model (C1 Anchor, C2 Manipulation Sweep with close-back inside, C3 Distribution on 5M MSS), Smart Money Concepts (OB/FVG), risk limits, and broker execution.
 Live Price for ${quote?.name || 'NIFTY 50'}: ₹${livePrice} (Source: ${dhanService.isConfigured() && dhanNifty?.source === 'REST_API' ? 'DhanHQ + Yahoo Finance' : 'Yahoo Finance Live'}).
 ${action.type !== 'NONE' ? `Action triggered in terminal: ${action.details}` : ''}
 Reply concisely in clear Hinglish/English with exact Entry, Stop Loss, and Targets.`;
 
-    // 1. Call Server-Side OpenAI / ChatGPT Bridge (/api/openai/chat)
-    if (preferredEngine === 'CHATGPT' || preferredEngine === 'AUTO') {
-      try {
-        const response = await fetch('/api/openai/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: 'gpt-4o-mini',
-            max_tokens: 750,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: query },
-            ],
-          }),
-        });
-        if (response.ok) {
-          const data = await response.json();
-          const text = data?.choices?.[0]?.message?.content;
-          if (text && String(text).trim().length > 0) {
-            return {
-              text,
-              action,
-              source: 'CHATGPT_API',
-              suggestedPromptForClaudeAiWeb: this.generateChatGptContextPayload({
-                activeStrategies: [],
-                openOrders: [],
-                totalPnl: 0,
-                executionMode: 'LIVE',
-                quotes: yahooFinanceService.getCachedQuotes(),
-              }),
-            };
-          }
-        }
-      } catch (e) {
-        console.warn('Server ChatGPT bridge fallback to next engine:', e);
-      }
-    }
-
-    // 2. If Anthropic Claude API Key is present, call Claude via server proxy with live Dhan + Yahoo context
-    if (claudeKey) {
+    // 1. If Anthropic Claude API Key is present (and not GEMINI-only), call Claude via server proxy with live Dhan + Yahoo context
+    if (claudeKey && preferredEngine !== 'GEMINI') {
       try {
         const response = await fetch('/api/claude/messages', {
           method: 'POST',
@@ -501,41 +445,47 @@ Reply concisely in clear Hinglish/English with exact Entry, Stop Loss, and Targe
       }
     }
 
-    // 2. Call server-side Gemini API endpoint
-    try {
-      const response = await fetch('/api/gemini/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: `You are Trading Assistant & Ayub Rana CRT Expert.
+    // 2. Call server-side Gemini API endpoint (respecting 429 cooldown)
+    const cooldownKey = 'smc_gemini_cooldown_until';
+    const cooldownUntil = typeof sessionStorage !== 'undefined' ? Number(sessionStorage.getItem(cooldownKey) || 0) : 0;
+    if (Date.now() >= cooldownUntil) {
+      try {
+        const response = await fetch('/api/gemini/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: `You are Trading Assistant & Ayub Rana CRT Expert.
 Live Yahoo Finance Market: ${quote?.name || 'NIFTY'} @ ₹${quote?.price || 24865}.
 User request: ${query}
 Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep + Close Back Inside, C3 M5 MSS, 0.5 EQ TP1, Target 2). Give exact numbers.`,
-          maxOutputTokens: 1024,
-        }),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        if (data?.text && String(data.text).trim().length > 0) {
-          return {
-            text: data.text,
-            action,
-            source: 'GEMINI_API',
-            suggestedPromptForClaudeAiWeb: this.generateClaudeAiContextPayload({
-              activeStrategies: [],
-              openOrders: [],
-              totalPnl: 0,
-              executionMode: 'LIVE',
-              quotes: yahooFinanceService.getCachedQuotes()
-            })
-          };
+            maxOutputTokens: 1024,
+          }),
+        });
+        if (response.status === 429 && typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem(cooldownKey, String(Date.now() + 5 * 60 * 1000));
+        } else if (response.ok) {
+          const data = await response.json();
+          if (data?.text && String(data.text).trim().length > 0) {
+            return {
+              text: data.text,
+              action,
+              source: 'GEMINI_API',
+              suggestedPromptForClaudeAiWeb: this.generateClaudeAiContextPayload({
+                activeStrategies: [],
+                openOrders: [],
+                totalPnl: 0,
+                executionMode: 'LIVE',
+                quotes: yahooFinanceService.getCachedQuotes()
+              })
+            };
+          }
+        } else {
+          const errData = await response.json().catch(() => ({}));
+          console.warn('Server Gemini API returned error, using autonomous CRT engine:', errData?.error || response.status);
         }
-      } else {
-        const errData = await response.json().catch(() => ({}));
-        console.warn('Server Gemini API returned error, using autonomous CRT engine:', errData?.error || response.status);
+      } catch (e) {
+        console.warn('Gemini server endpoint failed, using autonomous CRT engine:', e);
       }
-    } catch (e) {
-      console.warn('Gemini server endpoint failed, using autonomous CRT engine:', e);
     }
 
     // 3. 100% Reliable Autonomous Ayub Rana CRT Engine (Zero errors, instantaneous execution)
