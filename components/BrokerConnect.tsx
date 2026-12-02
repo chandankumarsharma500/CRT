@@ -163,14 +163,16 @@ export const BrokerConnect: React.FC = () => {
     setTimeout(() => setCopiedRedirect(false), 2500);
   };
 
-  const handleOpenUpstoxOAuth = () => {
-    const apiKey = creds.apiKey || upstoxService.getConfig()?.apiKey;
-    if (!apiKey) {
-      alert("Kripya pehle Upstox API Key enter karein.");
-      return;
-    }
-    const dialogUrl = upstoxService.getOAuthDialogUrl(apiKey, creds.redirectUri || currentRedirectUri);
-    window.open(dialogUrl, '_blank');
+  const upstoxApiKey = creds.apiKey || upstoxService.getConfig()?.apiKey || '';
+  const upstoxOAuthUrl = upstoxApiKey
+    ? upstoxService.getOAuthDialogUrl(upstoxApiKey, creds.redirectUri || currentRedirectUri)
+    : '';
+
+  const handleMissingUpstoxApiKey = () => {
+    setTestResult({
+      success: false,
+      message: 'Kripya pehle Upstox API Key enter karein.',
+    });
   };
 
   const handleExchangeUpstoxCode = async () => {
@@ -805,13 +807,25 @@ export const BrokerConnect: React.FC = () => {
                         {copiedRedirect ? <Check size={12} /> : <Copy size={12} />}
                         {copiedRedirect ? 'Copied URI!' : 'Copy Redirect URI'}
                       </button>
-                      <button
-                        onClick={handleOpenUpstoxOAuth}
-                        className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all shrink-0 shadow-md shadow-indigo-600/20"
-                      >
-                        <ExternalLink size={12} />
-                        Login with Upstox
-                      </button>
+                      {upstoxOAuthUrl ? (
+                        <a
+                          href={upstoxOAuthUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all shrink-0 shadow-md shadow-indigo-600/20"
+                        >
+                          <ExternalLink size={12} />
+                          Login with Upstox
+                        </a>
+                      ) : (
+                        <button
+                          onClick={handleMissingUpstoxApiKey}
+                          className="px-3.5 py-2 bg-indigo-600/70 hover:bg-indigo-500 text-white rounded-lg text-[10px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all shrink-0 shadow-md shadow-indigo-600/20"
+                        >
+                          <ExternalLink size={12} />
+                          Login with Upstox
+                        </button>
+                      )}
                     </div>
 
                     {/* Code Exchange Section */}

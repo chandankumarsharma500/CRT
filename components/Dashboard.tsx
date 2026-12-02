@@ -41,14 +41,19 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [copiedClaude, setCopiedClaude] = useState(false);
   const intervalRef = useRef<any>(null);
 
-  const activeBrokerId = brokerRegistry.getActiveBrokerId();
+  const [activeBrokerId, setActiveBrokerId] = useState(() => brokerRegistry.getActiveBrokerId());
   const activeBrokerMeta = brokerRegistry.getBrokerMetadata(activeBrokerId);
   const isBrokerConfigured = brokerRegistry.isConfigured(activeBrokerId);
 
-  // Subscribe to Yahoo quotes for live prices
+  // Subscribe to Yahoo quotes & broker switch events
   useEffect(() => {
     const unsub = yahooFinanceService.subscribe((q) => setYahooQuotes({ ...q }));
-    return () => unsub();
+    const onBrokerChange = () => setActiveBrokerId(brokerRegistry.getActiveBrokerId());
+    window.addEventListener('smc-broker-change', onBrokerChange);
+    return () => {
+      unsub();
+      window.removeEventListener('smc-broker-change', onBrokerChange);
+    };
   }, []);
 
   const selectedIndex = useMemo(() => 
@@ -122,30 +127,46 @@ export const Dashboard: React.FC<DashboardProps> = ({
     const rangeHeight = price * 0.0075; // Approx 15m/1H CRT range
     const crtHigh = Number((price + rangeHeight * 0.6).toFixed(1));
     const crtLow = Number((price - rangeHeight * 0.4).toFixed(1));
-    const eqMidpoint = Number(((crtHigh + crtLow) / 2).toFixed(1));
+    const oppositeTarget = isBullish ? crtHigh : crtLow;
     
     return {
       crtHigh,
       crtLow,
-      eqMidpoint,
       currentPrice: price,
       phase: isBullish ? 'C3_DISTRIBUTION' : 'C2_MANIPULATION',
       phaseLabel: isBullish ? 'Phase C3: 5M Sniper Delivery' : 'Phase C2: Liquidity Sweep & Close-back',
       sweepStatus: 'Stops Raided & Candle Closed Inside Anchor Range (Valid CRT Setup)',
-      target1: eqMidpoint,
-      target2: isBullish ? crtHigh : crtLow,
+      oppositeTarget,
     };
   }, [activeYahooQuote, selectedIndex]);
 
   const handleCopyForClaude = () => {
+    let realOrders: any[] = [];
+    try {
+      const raw = localStorage.getItem('algo_orders_v2');
+      if (raw) realOrders = JSON.parse(raw);
+    } catch {}
+    const openOrders = realOrders
+      .filter((o) => o.status === 'OPEN')
+      .map((o) => ({
+        symbol: o.symbol,
+        side: o.side,
+        qty: Number(o.quantity) || 0,
+        pnl: Number(o.pnl) || 0,
+        entry: Number(o.entryPrice) || 0,
+        ltp: Number(o.currentPrice ?? o.entryPrice) || 0,
+      }));
+    const totalPnl = realOrders.reduce((s, o) => s + (Number(o.pnl) || 0), 0);
+    const savedExecMode = localStorage.getItem('smc_algos_exec_mode_v1') === 'LIVE' ? 'LIVE' : 'PAPER';
+
     const payload = ClaudeService.generateClaudeAiContextPayload({
       activeStrategies: [
-        { name: 'Ayub Rana CRT Master (0.5 EQ + Breakout)', active: true, pnl: 0 },
-        { name: 'SMC Order Block & FVG Sniper', active: true, pnl: 0 },
+        { name: '1. Ayub Rana CRT Master (CRT + Key Levels)', active: true, pnl: realOrders.filter((o) => o.strategyId === 'crt_05_eq').reduce((s, o) => s + (Number(o.pnl) || 0), 0) },
+        { name: '2. SMC Order Block & FVG Sniper', active: true, pnl: realOrders.filter((o) => o.strategyId === 'smc_orderblock_fvg').reduce((s, o) => s + (Number(o.pnl) || 0), 0) },
       ],
-      openOrders: [],
-      totalPnl: 0,
-      executionMode: 'PAPER',
+      openOrders,
+      totalPnl,
+      executionMode: savedExecMode,
       quotes: yahooQuotes
     });
 
@@ -290,8 +311,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 <span className="font-bold text-rose-400">₹{crtMetrics.crtLow}</span>
               </div>
               <div className="flex justify-between pt-1 border-t border-black/5 dark:border-white/5 font-extrabold">
-                <span className="text-amber-400">0.5 Equilibrium:</span>
-                <span className="text-amber-400">₹{crtMetrics.eqMidpoint}</span>
+                <span className="text-amber-400">Key Levels:</span>
+                <span className="text-amber-400">RB · FVG · OB · IFVG</span>
               </div>
             </div>
           </div>
@@ -324,12 +345,8 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 <span className="font-bold text-emerald-400">Displacement Confirmed</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-slate-400">Target 1 (50% EQ):</span>
-                <span className="font-bold text-amber-400">₹{crtMetrics.target1}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-slate-400">Target 2 (Boundary):</span>
-                <span className="font-bold text-cyan-400">₹{crtMetrics.target2}</span>
+                <span className="text-slate-400">Target (Opposite CRT):</span>
+                <span className="font-bold text-cyan-400">₹{crtMetrics.oppositeTarget}</span>
               </div>
             </div>
           </div>
@@ -442,7 +459,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className="hud-panel rounded-2xl p-4 font-mono text-xs space-y-2">
             <div className="flex items-center justify-between text-[10px] text-slate-400">
               <span className="font-bold uppercase tracking-wider">ACTIVE BOT FLEET</span>
-              <span className="text-emerald-400 font-bold">3 REAL ALGOS ACTIVE · 1 MANUAL</span>
+              <span className="text-emerald-400 font-bold">3 AUTO BOTS · 1 MANUAL</span>
             </div>
             <div className="flex items-center justify-between pt-1">
               <span className="text-slate-400">Tracked Algo Orders:</span>
@@ -521,9 +538,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
 
           <div className="mt-4 pt-3 border-t border-black/5 dark:border-white/10 flex items-center justify-between text-[11px] font-mono text-slate-400">
-            <span>Vega Differential: <strong className="text-white font-extrabold">{selectedIndex?.difference.toFixed(1)}</strong></span>
-            <span>Delta Skew: <strong className="text-cyan-400 font-extrabold">+18.4% Call Skew</strong></span>
-            <span>Sampling: <strong className="text-emerald-400 font-extrabold">2.0s Ticks</strong></span>
+            <span>Vega Differential: <strong className="text-white font-extrabold">{(selectedIndex?.difference ?? 0).toFixed(1)}</strong></span>
+            <span>
+              Delta Skew:{' '}
+              <strong className="text-cyan-400 font-extrabold">
+                {(() => {
+                  const cv = selectedIndex?.callVega ?? 0;
+                  const pv = Math.abs(selectedIndex?.putVega ?? 0);
+                  const denom = Math.max(1, cv + pv);
+                  const skewPct = ((cv - pv) / denom) * 100;
+                  return `${skewPct >= 0 ? '+' : ''}${skewPct.toFixed(1)}% ${skewPct >= 0 ? 'Call' : 'Put'} Skew`;
+                })()}
+              </strong>
+            </span>
+            <span>Sampling: <strong className="text-emerald-400 font-extrabold">1.0s Ticks</strong></span>
           </div>
         </div>
       </div>

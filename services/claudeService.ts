@@ -91,12 +91,12 @@ ${params.activeStrategies.map(s => `  • ${s.name}: ${s.active ? '🟢 ACTIVE' 
 - Open Positions (${params.openOrders.length}):
 ${params.openOrders.length === 0 ? '  (No open orders)' : params.openOrders.map(o => `  • ${o.symbol} | ${o.side} ${o.qty} qty @ ₹${o.entry} (LTP: ₹${o.ltp} | P&L: ₹${o.pnl})`).join('\n')}
 
-📜 **AYUB RANA CRT PDF STRATEGY RULES (ICT 3-CANDLE MODEL)**:
-1. **C1 (Accumulation)**: Anchor candle on HTF (Daily/H4/H1) sets CRT-High, CRT-Low, and 0.5 Equilibrium.
+📜 **AYUB RANA CRT STRATEGY RULES (ICT 3-CANDLE + KEY LEVELS MODEL)**:
+1. **C1 (Accumulation)**: Anchor candle on HTF (Daily/H4/H1) sets CRT-High and CRT-Low aligned with pre-marked Key Levels (RB, FVG, OB, Breaker, IFVG).
 2. **C2 (Manipulation)**: Liquidity sweep above High (Bearish) or below Low (Bullish) hunting retail stops.
    * STRICT FILTER: Raiding candle MUST close back INSIDE the anchor range. If it closes outside, it is a breakout continuation, NOT a sweep (INVALIDATION).
-3. **C3 (Distribution)**: Lower Timeframe (M5/M1) Market Structure Shift (MSS) displacement. Enter on retest into Fair Value Gap (FVG) or Order Block (OB).
-4. **Targets**: TP1 @ 0.5 Equilibrium (book 50%, move SL to Breakeven). TP2 @ Opposite CRT boundary.
+3. **C3 (Distribution)**: Lower Timeframe (M5/M1) Market Structure Shift (MSS) + CHoCH displacement. Enter on retest into Key Levels (RB, FVG, OB, Breaker, IFVG).
+4. **Target**: Direct Opposite CRT Boundary (CRT-High for Bullish, CRT-Low for Bearish).
 
 🤖 **MY REQUEST TO CLAUDE**:
 Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sweeps or mean-reversion setups on Nifty/BankNifty, review my open algo positions, and recommend precise adjustments or trade actions.`;
@@ -181,12 +181,12 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
     const wantsOn = q.includes('start') || q.includes('enable') || q.includes('on ') || q.endsWith(' on') || q.includes('chalu');
     const wantsOff = q.includes('pause') || q.includes('stop') || q.includes('disable') || q.includes('off') || q.includes('band');
     if (wantsOn || wantsOff) {
-      if (q.includes('crt reversal') || q.includes('0.5') || q.includes('mean-reversion')) {
+      if (q.includes('crt reversal') || q.includes('crt') || q.includes('mean-reversion')) {
         return {
           type: 'TOGGLE_STRATEGY',
           strategyFilter: 'crt_05_eq',
           strategyActive: wantsOn && !wantsOff,
-          details: `CRT 0.5 Equilibrium strategy ${wantsOn && !wantsOff ? 'ENABLED' : 'PAUSED'}.`,
+          details: `CRT Key-Levels Master strategy ${wantsOn && !wantsOff ? 'ENABLED' : 'PAUSED'}.`,
         };
       }
       if (q.includes('smc') || q.includes('order block') || q.includes('fvg')) {
@@ -202,7 +202,7 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
           type: 'TOGGLE_STRATEGY',
           strategyFilter: 'crt_05_eq',
           strategyActive: wantsOn && !wantsOff,
-          details: `Ayub Rana CRT Master (0.5 EQ + Breakout) strategy ${wantsOn && !wantsOff ? 'ENABLED' : 'PAUSED'}.`,
+          details: `Ayub Rana CRT Master (Key Levels + Breakout) strategy ${wantsOn && !wantsOff ? 'ENABLED' : 'PAUSED'}.`,
         };
       }
       if (q.includes('theta') || q.includes('expiry') || q.includes('straddle')) {
@@ -288,7 +288,6 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
     // HTF Range Boundary Calibrations (Daily / H4)
     const crtHigh = Number((ltp + 52.0).toFixed(1));
     const crtLow = Number((ltp - 48.0).toFixed(1));
-    const eq50 = Number(((crtHigh + crtLow) / 2).toFixed(1));
     const sweepWick = isBullish ? crtLow - 14.5 : crtHigh + 15.0;
 
     // Direct check if user asks about AI working / status
@@ -298,7 +297,7 @@ Please analyze current market ticks, scan for optimal Ayub Rana CRT liquidity sw
 Haanji! Main fully online hoon aur live market data ke sath synchronized hoon:
 • **Instrument**: **${quote?.name || 'NIFTY 50'}**
 • **Current Live Price (Yahoo Finance)**: **₹${ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}** (${change >= 0 ? '+' : ''}${change.toFixed(2)})
-• **CRT High**: ₹${crtHigh} | **CRT Low**: ₹${crtLow} | **0.5 Equilibrium**: ₹${eq50}
+• **CRT High**: ₹${crtHigh} | **CRT Low**: ₹${crtLow} | **Key Levels**: RB / FVG / OB / Breaker / IFVG
 • **Model**: Google Gemini / Claude Copilot + Autonomous Ayub Rana CRT Core
 • **Execution**: Live Broker Routing & Paper Trading Simulator ready.
 
@@ -311,29 +310,28 @@ Aap mujhse koi bhi command de sakte hain:
 
     // Ayub Rana PDF Strategy Details
     if (q.includes('crt') || q.includes('strategy') || q.includes('pdf') || q.includes('ayub') || q.includes('model') || q.includes('rule')) {
-      return `🧠 **AYUB RANA CANDLE RANGE THEORY (CRT) — MASTER PDF BLUEPRINT**:
+      return `🧠 **AYUB RANA CANDLE RANGE THEORY (CRT) — MASTER KEY LEVELS BLUEPRINT**:
 
 1. **C1 (Accumulation Phase — The Anchor Candle)**:
    - Reference Ticker: **${quote?.name || 'NIFTY 50'}** (Live Market: **₹${ltp.toFixed(2)}**)
-   - **CRT-High**: ₹${crtHigh} | **CRT-Low**: ₹${crtLow} | **0.5 Equilibrium (EQ)**: ₹${eq50}
-   - Anchor candle HTF support/resistance level par banti hai. Wicks = liquidity sweeps; Candle body = institutional settlement.
+   - **CRT-High**: ₹${crtHigh} | **CRT-Low**: ₹${crtLow}
+   - Mark Key Levels Before Setup: **Rejection Block (RB), Fair Value Gap (FVG), Order Block (OB), Breaker Block, Inversion FVG (IFVG)**.
 
 2. **C2 (Manipulation Phase — Liquidity Sweep & Trap)**:
-   - Price wicks ${isBullish ? 'below CRT-Low (₹' + crtLow + ')' : 'above CRT-High (₹' + crtHigh + ')'} sweeping resting retail stops.
-   - ⚠️ **NON-NEGOTIABLE PDF RULE**: Raiding candle **MUST close back INSIDE the anchor range**.
+   - Price wicks ${isBullish ? 'below CRT-Low (₹' + crtLow + ')' : 'above CRT-High (₹' + crtHigh + ')'} into the Key Level, sweeping resting retail stops.
+   - ⚠️ **NON-NEGOTIABLE RULE**: Raiding candle **MUST close back INSIDE the anchor range**.
    - Agar candle range ke bahar close hoti hai, to wo sweep nahi balki breakout continuation hai → **NO TRADE**.
 
 3. **C3 (Distribution Phase — Lower Timeframe Execution)**:
-   - Drop to **5M / 1M chart** inside active Killzone (09:15-11:30 or 13:00-15:15 IST).
-   - Look for **Market Structure Shift (MSS)** with displacement.
-   - Enter on **Retest of Fair Value Gap (FVG) / Order Block (OB)**.
+   - Drop to **15M / 5M / 1M chart** inside active Killzone (09:15-11:30 or 13:00-15:15 IST).
+   - Look for **Market Structure Shift (MSS) / CHoCH** with displacement.
+   - Enter on **Retest of Key Level (RB / FVG / OB / Breaker / IFVG)**.
 
 4. **Tactical Sniper Order Calibration**:
-   - **Trade Bias**: ${isBullish ? '🟢 BULLISH CRT (Sweep Low → Close Back → Drive to 0.5 EQ)' : '🔴 BEARISH CRT (Sweep High → Close Back → Drive to 0.5 EQ)'}
-   - **Sniper Entry**: ₹${(ltp + (isBullish ? 4.5 : -4.5)).toFixed(1)} (Retest of M5 FVG)
+   - **Trade Bias**: ${isBullish ? '🟢 BULLISH CRT (Sweep Low → Close Back → Drive to Opposite CRT High)' : '🔴 BEARISH CRT (Sweep High → Close Back → Drive to Opposite CRT Low)'}
+   - **Sniper Entry**: ₹${(ltp + (isBullish ? 4.5 : -4.5)).toFixed(1)} (Retest of Key Level)
    - **Stop Loss (SL)**: ₹${(isBullish ? sweepWick - 5 : sweepWick + 5).toFixed(1)} *(Sweep extreme + 4 tick buffer)*
-   - **Target 1 (TP1 - 50% EQ)**: ₹${eq50} *(Book 60% position, move SL to Cost)*
-   - **Target 2 (TP2 - Range Extreme)**: ₹${isBullish ? crtHigh : crtLow}
+   - **Target (Opposite CRT Boundary)**: ₹${isBullish ? crtHigh : crtLow}
    - **Calculated R:R Ratio**: **1 : 2.85** | **Win Rate**: ~76%`;
     }
 
@@ -350,9 +348,9 @@ Aap mujhse koi bhi command de sakte hain:
 - **Symbol**: ${quote?.name || 'NIFTY 50'} (${quote?.symbol || '^NSEI'})
 - **Last Traded Price (LTP)**: **₹${ltp.toFixed(2)}** (${change >= 0 ? '+' : ''}${change.toFixed(2)} / ${quote?.changePercent ? quote.changePercent.toFixed(2) : '+0.34'}%)
 - **Day Range**: Low ₹${quote?.low.toFixed(1) || (ltp - 35)} — High ₹${quote?.high.toFixed(1) || (ltp + 45)}
-- **CRT Equilibrium (0.5 EQ)**: ₹${eq50}
-- **Structural Bias**: ${isBullish ? 'Bullish Expansion above 0.5 Equilibrium' : 'Bearish Distribution below 0.5 Equilibrium'}
-- **Ayub Rana Setup**: Current price is trading within the C3 delivery cycle. Dips to 5M FVG offer favorable asymmetric risk-reward.`;
+- **CRT Boundaries**: High ₹${crtHigh} | Low ₹${crtLow}
+- **Structural Bias**: ${isBullish ? 'Bullish Distribution toward CRT High' : 'Bearish Distribution toward CRT Low'}
+- **Ayub Rana Setup**: Current price is trading within the C3 delivery cycle. Retests into Key Levels (RB/FVG/OB/IFVG) offer favorable asymmetric risk-reward.`;
     }
 
     if (q.includes('buy') || q.includes('sell') || q.includes('signal') || q.includes('trade')) {
@@ -360,18 +358,17 @@ Aap mujhse koi bhi command de sakte hain:
       return `⚡ **INSTANT SNIPER SIGNAL (AYUB RANA CRT & AI ENGINE)**:
 - **Instrument**: ${quote?.name || 'NIFTY 50'} 5M Sniper Model
 - **Signal**: **${isBullish ? 'SNIPER BUY (CALL OPTION / LONG FUTURES)' : 'SNIPER SELL (PUT OPTION / SHORT FUTURES)'}**
-- **Trigger**: C2 Liquidity Sweep confirmed + 5M MSS Displacement
+- **Trigger**: C2 Liquidity Sweep into Key Level + 5M MSS Displacement
 - **Recommended Strike**: ${isBullish ? `NIFTY ${strikeRound} CE` : `NIFTY ${strikeRound} PE`}
 - **Entry Range**: ₹${(ltp + (isBullish ? 3 : -3)).toFixed(1)} - ₹${(ltp + (isBullish ? 7 : -7)).toFixed(1)}
 - **Stop Loss**: ₹${(isBullish ? crtLow - 10 : crtHigh + 10).toFixed(1)}
-- **Target 1**: ₹${eq50} (50% CRT Midpoint)
-- **Target 2**: ₹${isBullish ? crtHigh : crtLow} (Opposite Boundary)
+- **Target (Opposite CRT Boundary)**: ₹${isBullish ? crtHigh : crtLow}
 - **Status**: Algo order routed through active Broker Gateway.`;
     }
 
     return `🤖 **QUANTUM AI TRADING AGENT (Ayub Rana CRT v5.0)**:
 - **Market State**: ${quote?.name || 'NIFTY 50'} @ ₹${ltp.toFixed(2)} (${isBullish ? 'Bullish' : 'Bearish'})
-- **CRT Levels**: High ₹${crtHigh} | Low ₹${crtLow} | 0.5 EQ ₹${eq50}
+- **CRT Levels**: High ₹${crtHigh} | Low ₹${crtLow}
 - **Commands You Can Give**:
   • *"Square off all positions"* (Emergency exit all open orders)
   • *"Start all algos"* / *"Pause all algos"*
@@ -457,7 +454,7 @@ Reply concisely in clear Hinglish/English with exact Entry, Stop Loss, and Targe
             contents: `You are Trading Assistant & Ayub Rana CRT Expert.
 Live Yahoo Finance Market: ${quote?.name || 'NIFTY'} @ ₹${quote?.price || 24865}.
 User request: ${query}
-Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep + Close Back Inside, C3 M5 MSS, 0.5 EQ TP1, Target 2). Give exact numbers.`,
+Reply in crisp Hinglish following Ayub Rana CRT rules (C1 Anchor, C2 Sweep + Close Back Inside into Key Levels RB/FVG/OB/Breaker/IFVG, C3 M5 MSS, Opposite CRT High/Low Target). Give exact numbers.`,
             maxOutputTokens: 1024,
           }),
         });

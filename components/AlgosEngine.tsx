@@ -51,6 +51,16 @@ export interface AlgoOrder {
   status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
   brokerOrderId: string;
   brokerId: BrokerId;
+  tradeDate?: string;
+}
+
+function getTodayIstKey(): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
 }
 
 export interface AlgoLog {
@@ -166,23 +176,38 @@ function calcEmaLast(values: number[], period: number): number[] {
   return out;
 }
 
+const PERM_AUTO_STORAGE_KEY = 'smc_algos_perm_auto_v1';
+
 export const AlgosEngine: React.FC = () => {
-  // Master Algo Engine Controls (Persisted & Auto-Started)
-  const [masterAlgoRunning, setMasterAlgoRunning] = useState<boolean>(() => {
-    const saved = localStorage.getItem('smc_algos_running_v1');
-    return saved === null ? true : saved === 'true';
-  });
+  // Master Algo Engine Controls (Always Auto-Started on Every Load)
+  const [permanentAuto, setPermanentAuto] = useState<boolean>(true);
+  const [masterAlgoRunning, setMasterAlgoRunning] = useState<boolean>(true);
   const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>(() => {
     const saved = localStorage.getItem('smc_algos_exec_mode_v1');
-    return saved === 'LIVE' ? 'LIVE' : 'PAPER';
+    const brokerConfigured = brokerRegistry.isConfigured(brokerRegistry.getActiveBrokerId());
+    if (saved === 'LIVE' && brokerConfigured && marketHoursService.getStatus().canExecuteLiveOrders) {
+      return 'LIVE';
+    }
+    return 'PAPER';
   });
 
   useEffect(() => {
-    localStorage.setItem('smc_algos_running_v1', String(masterAlgoRunning));
+    try {
+      localStorage.setItem(PERM_AUTO_STORAGE_KEY, String(permanentAuto));
+    } catch {}
+  }, [permanentAuto]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('smc_algos_running_v1', String(masterAlgoRunning));
+    } catch {}
   }, [masterAlgoRunning]);
 
   useEffect(() => {
-    localStorage.setItem('smc_algos_exec_mode_v1', executionMode);
+    try {
+      localStorage.setItem('smc_algos_exec_mode_v1', executionMode);
+    } catch {}
+    window.dispatchEvent(new CustomEvent('smc-exec-mode-change', { detail: executionMode }));
   }, [executionMode]);
   const [selectedBroker, setSelectedBroker] = useState<BrokerId>(() => brokerRegistry.getActiveBrokerId());
   const selectedBrokerMeta = useMemo(() => brokerRegistry.getBrokerMetadata(selectedBroker), [selectedBroker]);
@@ -247,8 +272,9 @@ export const AlgosEngine: React.FC = () => {
     claudeChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [claudeMessages, isClaudeThinking]);
 
-  // Yahoo Finance Real-time 1s Tick Subscription
+  // Yahoo Finance Real-time 1s Tick Subscription + Immediate Boot Sync
   useEffect(() => {
+    fetchYahooQuotes();
     const unsub = yahooFinanceService.subscribe((q) => {
       setYahooQuotes({ ...q });
       setLastYahooSync(new Date().toLocaleTimeString('en-US', { hour12: false }));
@@ -258,9 +284,31 @@ export const AlgosEngine: React.FC = () => {
       setMarketHours(status);
     });
 
+    const onExecModeChange = (e: Event) => {
+      const mode = (e as CustomEvent<'PAPER' | 'LIVE'>).detail;
+      if (mode === 'PAPER' || mode === 'LIVE') {
+        setExecutionMode((prev) => (prev === mode ? prev : mode));
+      }
+    };
+    const onBrokerChange = () => {
+      setSelectedBroker(brokerRegistry.getActiveBrokerId());
+    };
+    const onGlobalKillswitch = () => {
+      setMasterAlgoRunning(false);
+      setOrders((prev) => prev.map((o) => (o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' } : o)));
+      addLog('RISK', '🚨 GLOBAL EMERGENCY KILLSWITCH RECEIVED! All open positions squared off and engine paused.');
+    };
+
+    window.addEventListener('smc-exec-mode-change', onExecModeChange);
+    window.addEventListener('smc-broker-change', onBrokerChange);
+    window.addEventListener('smc-emergency-killswitch', onGlobalKillswitch);
+
     return () => {
       unsub();
       unsubHours();
+      window.removeEventListener('smc-exec-mode-change', onExecModeChange);
+      window.removeEventListener('smc-broker-change', onBrokerChange);
+      window.removeEventListener('smc-emergency-killswitch', onGlobalKillswitch);
     };
   }, []);
 
@@ -299,6 +347,9 @@ export const AlgosEngine: React.FC = () => {
   const lastNiftySpotRef = useRef<number | null>(null);
   const lastBankNiftySpotRef = useRef<number | null>(null);
   const isEvaluatingRef = useRef<boolean>(false);
+  const dailyGuardLockedDateRef = useRef<string | null>(null);
+  const permanentAutoRef = useRef<boolean>(permanentAuto);
+  permanentAutoRef.current = permanentAuto;
 
   const dispatchAlgoOrder = (params: {
     strategy: AlgoStrategy;
@@ -310,6 +361,12 @@ export const AlgosEngine: React.FC = () => {
     lotSize: number;
     reason: string;
   }): boolean => {
+    const mh = marketHoursService.getStatus();
+    if (!mh.canExecuteLiveOrders) {
+      addLog('RISK', `⛔ Market Band Hai (${mh.statusText}): NSE Trading Hours (09:15 AM – 03:15 PM IST) ke bahar koi bhi Paper ya Live order execute nahi hoga.`);
+      return false;
+    }
+
     const { strategy, symbol, side, entryPrice, stopLoss, targetPrice, lotSize, reason } = params;
     const qty = strategy.lots * lotSize;
 
@@ -332,7 +389,8 @@ export const AlgosEngine: React.FC = () => {
       pnl: 0,
       status: 'OPEN',
       brokerOrderId: `BRK-${selectedBroker[0]}-${Math.floor(10000 + Math.random() * 90000)}`,
-      brokerId: selectedBroker
+      brokerId: selectedBroker,
+      tradeDate: getTodayIstKey(),
     };
 
     ordersRef.current = [autoOrder, ...ordersRef.current];
@@ -386,7 +444,7 @@ export const AlgosEngine: React.FC = () => {
         time: b.time, open: b.open, high: b.high, low: b.low, close: b.close
       }));
 
-      // 1. Ayub Rana CRT Master (0.5 EQ + Breakout) on real Daily + 5m OHLCV
+      // 1. Ayub Rana CRT Master (CRT + Key Levels) on real Daily + 5m OHLCV
       const crtStrat = activeStrats.find(s => s.id === 'crt_05_eq');
       if (crtStrat) {
         const crtNifty = analyzeMonthlyDailyCRT('^NSEI', 'NIFTY 50', dailyMap['^NSEI'] ?? []);
@@ -537,8 +595,8 @@ export const AlgosEngine: React.FC = () => {
       lastNiftySpotRef.current = liveSpot;
       lastBankNiftySpotRef.current = liveBankSpot;
 
-      // Only halt/auto-square-off when LIVE broker mode is selected during closed hours; PAPER runs 24x7
-      if (!currentMH.isOpen && executionModeRef.current === 'LIVE') {
+      // Outside NSE trading hours: halt BOTH Paper & Live execution and auto-close any open intraday positions
+      if (!currentMH.isOpen) {
         setOrders(prev => prev.some(o => o.status === 'OPEN')
           ? prev.map(ord => ord.status === 'OPEN' ? { ...ord, status: 'SQUARED_OFF' } : ord)
           : prev
@@ -552,7 +610,8 @@ export const AlgosEngine: React.FC = () => {
         const updated = prev.map(ord => {
           if (ord.status !== 'OPEN') return ord;
 
-          if (currentMH.autoSquareOffTriggered) {
+          // Auto square-off BOTH Paper & Live intraday positions during NSE 03:15-03:30 PM close window
+          if (currentMH.status === 'AUTO_SQUARE_OFF') {
             changed = true;
             addLog('RISK', `⏰ NSE 03:15 PM AUTO SQUARE-OFF: Closing ${ord.symbol} at ₹${ord.currentPrice.toFixed(2)}.`);
             return { ...ord, status: 'SQUARED_OFF' as const };
@@ -592,25 +651,43 @@ export const AlgosEngine: React.FC = () => {
           return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta) };
         });
 
-        // Enforce Max Daily Loss & Daily Profit Target
-        const totalPnl = updated.reduce((s, o) => s + o.pnl, 0);
+        // Enforce Max Daily Loss & Daily Profit Target scoped strictly to TODAY'S IST orders
+        const todayKey = getTodayIstKey();
+        const todayTotalPnl = updated
+          .filter(o => o.tradeDate === todayKey)
+          .reduce((s, o) => s + o.pnl, 0);
         const hasOpen = updated.some(o => o.status === 'OPEN');
-        if (hasOpen && totalPnl <= -Math.abs(maxDailyLossRef.current)) {
+        if (hasOpen && todayTotalPnl <= -Math.abs(maxDailyLossRef.current)) {
+          dailyGuardLockedDateRef.current = todayKey;
           setMasterAlgoRunning(false);
-          addLog('RISK', `🚨 MAX DAILY LOSS (-₹${maxDailyLossRef.current}) BREACHED! Auto squaring off all open positions & pausing Algos.`);
+          addLog('RISK', `🚨 MAX DAILY LOSS (-₹${maxDailyLossRef.current}) BREACHED TODAY! Auto squaring off open positions until tomorrow.`);
           return updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
         }
-        if (hasOpen && totalPnl >= Math.abs(dailyProfitTargetRef.current)) {
+        if (hasOpen && todayTotalPnl >= Math.abs(dailyProfitTargetRef.current)) {
+          dailyGuardLockedDateRef.current = todayKey;
           setMasterAlgoRunning(false);
-          addLog('EXECUTION', `🏆 DAILY PROFIT TARGET (+₹${dailyProfitTargetRef.current}) ACHIEVED! Locking profit & pausing Algos.`);
+          addLog('EXECUTION', `🏆 DAILY PROFIT TARGET (+₹${dailyProfitTargetRef.current}) ACHIEVED TODAY! Locking profit until tomorrow.`);
           return updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
         }
 
         return changed ? updated : prev;
       });
 
-      // Real Strategy Evaluation on initial tick & every 30s (24x7 in PAPER, market hours in LIVE)
-      if (masterAlgoRunning && (executionModeRef.current === 'PAPER' || currentMH.canExecuteLiveOrders) && tickCounter % 30 === 1) {
+      // Auto-resume on new IST trading day if Permanent Auto is ON and yesterday hit daily guard
+      const nowIstKey = getTodayIstKey();
+      if (
+        !masterAlgoRunning &&
+        permanentAutoRef.current &&
+        dailyGuardLockedDateRef.current &&
+        dailyGuardLockedDateRef.current !== nowIstKey
+      ) {
+        dailyGuardLockedDateRef.current = null;
+        setMasterAlgoRunning(true);
+        addLog('INFO', `New IST trading day (${nowIstKey}): Permanent Auto automatically re-armed Quant Engine.`);
+      }
+
+      // Real Strategy Evaluation strictly during NSE Trading Hours (09:15 AM – 03:15 PM IST) for BOTH Paper & Live
+      if (masterAlgoRunning && currentMH.canExecuteLiveOrders && tickCounter % 30 === 1) {
         evaluateRealAlgoSignals();
       }
     }, 1000);
@@ -737,6 +814,11 @@ export const AlgosEngine: React.FC = () => {
       await fetchYahooQuotes();
       addLog('CLAUDE', 'AI Copilot Executed: Yahoo Finance live prices refreshed across all instruments.');
     } else if (action.type === 'EXECUTE_TRADE') {
+      const mh = marketHoursService.getStatus();
+      if (!mh.canExecuteLiveOrders) {
+        addLog('RISK', `⛔ Market Band Hai (${mh.statusText}): Trading hours (09:15 AM – 03:15 PM IST) ke bahar Paper ya Live order execute nahi hoga.`);
+        return;
+      }
       const niftyQuote = yahooFinanceService.getQuote('nifty');
       const liveSpot = niftyQuote?.price || 25897.60;
       const atmStrike = Math.round(liveSpot / 50) * 50;
@@ -776,7 +858,8 @@ export const AlgosEngine: React.FC = () => {
         pnl: 60,
         status: 'OPEN',
         brokerOrderId: `BRK-AI-${Math.floor(10000 + Math.random() * 90000)}`,
-        brokerId: selectedBroker
+        brokerId: selectedBroker,
+        tradeDate: getTodayIstKey(),
       };
 
       setOrders(prev => [newOrd, ...prev]);
@@ -871,6 +954,11 @@ export const AlgosEngine: React.FC = () => {
 
   // Trigger an on-demand REAL OHLCV Strategy Scan across all active bots
   const handleTriggerSimulatedTrade = async () => {
+    const mh = marketHoursService.getStatus();
+    if (!mh.canExecuteLiveOrders) {
+      addLog('RISK', `⛔ Market Band Hai (${mh.statusText}): Paper ya Live trading sirf NSE hours (09:15 AM – 03:15 PM IST) me chalti hai.`);
+      return;
+    }
     setIsSimulating(true);
     addLog('INFO', 'Running live Yahoo Finance OHLCV scan across active bots (CRT Master, SMC OB/FVG, VWAP+EMA)...');
     const triggeredCount = await evaluateRealAlgoSignals();
@@ -926,19 +1014,46 @@ export const AlgosEngine: React.FC = () => {
           <button
             onClick={() => {
               const next = !masterAlgoRunning;
+              if (next) dailyGuardLockedDateRef.current = null;
               setMasterAlgoRunning(next);
               addLog(next ? 'INFO' : 'RISK', `Master Algo Engine ${next ? 'ACTIVATED' : 'PAUSED'}.`);
             }}
             className={`px-4 py-2 rounded-lg font-mono font-extrabold text-xs uppercase tracking-wider flex items-center gap-2 transition-all shadow-sm ${
-              !marketHours.isOpen && executionMode === 'LIVE'
-                ? 'bg-slate-800 text-slate-400 border border-slate-700'
-                : masterAlgoRunning
+              masterAlgoRunning
                 ? 'bg-emerald-500 hover:bg-emerald-400 text-black shadow-emerald-500/20'
                 : 'bg-amber-500 hover:bg-amber-400 text-black shadow-amber-500/20'
             }`}
           >
-            {masterAlgoRunning && (executionMode === 'PAPER' || marketHours.isOpen) ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}
-            {!marketHours.isOpen && executionMode === 'LIVE' ? 'MARKET BAND HAI (LIVE HALTED)' : masterAlgoRunning ? 'ALGOS ACTIVE (AUTO)' : 'ALGOS PAUSED'}
+            {masterAlgoRunning ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}
+            {masterAlgoRunning
+              ? marketHours.canExecuteLiveOrders
+                ? 'ALGOS ACTIVE (TRADING)'
+                : 'AUTO ARMED (MARKET @ 09:15)'
+              : 'ALGOS PAUSED'}
+          </button>
+
+          {/* Permanent Auto Lock Toggle */}
+          <button
+            onClick={() => {
+              const next = !permanentAuto;
+              setPermanentAuto(next);
+              if (next) {
+                dailyGuardLockedDateRef.current = null;
+                setMasterAlgoRunning(true);
+                setStrategies(prev => prev.map(s => s.id === 'vega_straddle_decay' ? s : { ...s, active: true }));
+                addLog('INFO', 'Permanent Auto LOCKED ON: Quant Engine will stay active automatically across reloads & restarts.');
+              } else {
+                addLog('RISK', 'Permanent Auto unlocked: Manual pause will persist across reloads.');
+              }
+            }}
+            className={`px-3 py-2 rounded-lg font-mono text-[11px] font-bold border transition-all ${
+              permanentAuto
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
+                : 'bg-black/10 dark:bg-black/40 border-black/10 dark:border-white/10 text-slate-400'
+            }`}
+            title="When ON, Quant Engine auto-starts on every load and new IST trading day without clicking Start"
+          >
+            PERM AUTO: {permanentAuto ? 'ON' : 'OFF'}
           </button>
 
           {/* Mode Switcher */}
@@ -979,12 +1094,12 @@ export const AlgosEngine: React.FC = () => {
 
       {/* YAHOO FINANCE & CONNECTED BROKER REAL-TIME MARKET DATA TAPE */}
       <div className="hud-panel p-4 rounded-2xl overflow-hidden relative">
-        {!marketHours.isOpen && (
+        {!marketHours.canExecuteLiveOrders && (
           <div className="mb-3 p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center justify-between text-xs text-amber-400 font-mono">
             <div className="flex items-center gap-2">
               <Clock size={16} className="text-amber-400 shrink-0" />
               <span>
-                <strong>Market Band Hai:</strong> Exchange trading hours (09:15 AM - 03:30 PM IST) ke bahar naye orders execute nahi honge aur prices static rahengi.
+                <strong>Market Band Hai:</strong> Exchange trading hours (09:15 AM - 03:15 PM IST) ke bahar koi bhi <strong>Paper ya Live</strong> trade nahi hoga — Algos automatic open par shuru honge.
               </span>
             </div>
             <span className="text-[10px] text-amber-300 font-bold shrink-0 ml-2">
@@ -1460,11 +1575,12 @@ export const AlgosEngine: React.FC = () => {
 
             <button
               onClick={handleTriggerSimulatedTrade}
-              disabled={isSimulating}
+              disabled={isSimulating || !marketHours.canExecuteLiveOrders}
+              title={!marketHours.canExecuteLiveOrders ? 'Market closed: Sirf NSE Trading Hours (09:15 AM – 03:15 PM IST) me active' : 'Run immediate Yahoo OHLCV scan'}
               className="px-3.5 py-1.5 bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-500 dark:text-indigo-400 border border-indigo-500/30 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50"
             >
               <Zap size={13} className={isSimulating ? 'animate-spin' : ''} />
-              {isSimulating ? 'Scanning...' : 'Run Live Scan'}
+              {isSimulating ? 'Scanning...' : marketHours.canExecuteLiveOrders ? 'Run Live Scan' : 'Market Closed'}
             </button>
           </div>
         </div>

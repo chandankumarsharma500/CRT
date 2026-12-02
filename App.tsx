@@ -37,8 +37,14 @@ export const App: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [quotes, setQuotes] = useState<Record<string, YahooQuote>>(() => yahooFinanceService.getAllQuotes());
   const [isSyncingYahoo, setIsSyncingYahoo] = useState(false);
-  const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>('LIVE');
-  const [showClaudeDrawer, setShowClaudeDrawer] = useState(false);
+  const [executionMode, setExecutionModeState] = useState<'PAPER' | 'LIVE'>(() => {
+    const saved = localStorage.getItem('smc_algos_exec_mode_v1');
+    const brokerConfigured = brokerRegistry.isConfigured(brokerRegistry.getActiveBrokerId());
+    if (saved === 'LIVE' && brokerConfigured && marketHoursService.getStatus().canExecuteLiveOrders) {
+      return 'LIVE';
+    }
+    return 'PAPER';
+  });
   const [copiedPayload, setCopiedPayload] = useState(false);
   const [emergencyAlert, setEmergencyAlert] = useState<string | null>(null);
 
@@ -49,6 +55,14 @@ export const App: React.FC = () => {
   const [marketHours, setMarketHours] = useState<MarketHoursStatus>(() => marketHoursService.getStatus());
   const [activeBrokerId, setActiveBrokerId] = useState(() => brokerRegistry.getActiveBrokerId());
 
+  const handleSetExecutionMode = (mode: 'PAPER' | 'LIVE') => {
+    setExecutionModeState(mode);
+    try {
+      localStorage.setItem('smc_algos_exec_mode_v1', mode);
+    } catch {}
+    window.dispatchEvent(new CustomEvent('smc-exec-mode-change', { detail: mode }));
+  };
+
   useEffect(() => {
     localStorage.setItem('app_workspace_mode', workspaceMode);
   }, [workspaceMode]);
@@ -57,7 +71,24 @@ export const App: React.FC = () => {
     const unsubHours = marketHoursService.subscribe((status) => {
       setMarketHours(status);
     });
-    return () => unsubHours();
+    const onBrokerChange = () => {
+      setActiveBrokerId(brokerRegistry.getActiveBrokerId());
+    };
+    const onExecModeChange = (e: Event) => {
+      const mode = (e as CustomEvent<'PAPER' | 'LIVE'>).detail;
+      if (mode === 'PAPER' || mode === 'LIVE') {
+        setExecutionModeState(mode);
+      }
+    };
+    window.addEventListener('smc-broker-change', onBrokerChange);
+    window.addEventListener('smc-exec-mode-change', onExecModeChange);
+    window.addEventListener('storage', onBrokerChange);
+    return () => {
+      unsubHours();
+      window.removeEventListener('smc-broker-change', onBrokerChange);
+      window.removeEventListener('smc-exec-mode-change', onExecModeChange);
+      window.removeEventListener('storage', onBrokerChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -87,28 +118,100 @@ export const App: React.FC = () => {
   };
 
   const handleLaunchClaudeAi = () => {
+    let realOrders: Array<{ symbol: string; side: string; quantity?: number; pnl?: number; entryPrice?: number; currentPrice?: number; status?: string }> = [];
+    let algo5Pos: Array<{ symbol: string; side: string; quantity?: number; realizedPnl?: number; entry?: number; status?: string }> = [];
+    try {
+      const rawOrders = localStorage.getItem('algo_orders_v2');
+      if (rawOrders) realOrders = JSON.parse(rawOrders);
+    } catch {}
+    try {
+      const raw5 = localStorage.getItem('algos5_positions_v1');
+      if (raw5) algo5Pos = JSON.parse(raw5);
+    } catch {}
+
+    const openOrders = [
+      ...realOrders
+        .filter((o) => o.status === 'OPEN')
+        .map((o) => ({
+          symbol: o.symbol,
+          side: o.side,
+          qty: Number(o.quantity) || 0,
+          pnl: Number(o.pnl) || 0,
+          entry: Number(o.entryPrice) || 0,
+          ltp: Number(o.currentPrice ?? o.entryPrice) || 0,
+        })),
+      ...algo5Pos
+        .filter((p) => p.status === 'OPEN')
+        .map((p) => ({
+          symbol: p.symbol,
+          side: p.side,
+          qty: Number(p.quantity) || 0,
+          pnl: Number(p.realizedPnl) || 0,
+          entry: Number(p.entry) || 0,
+          ltp: Number(p.entry) || 0,
+        })),
+    ];
+
+    const totalPnl =
+      realOrders.reduce((s, o) => s + (Number(o.pnl) || 0), 0) +
+      algo5Pos.reduce((s, p) => s + (Number(p.realizedPnl) || 0), 0);
+
     const payload = ClaudeService.generateClaudeAiContextPayload({
       activeStrategies: [
-        { name: 'CRT 0.5 EQ Mean-Reversion Bot', active: true, pnl: 8450 },
-        { name: 'SMC Order Block & FVG Sweeper', active: true, pnl: 6200 },
-        { name: 'CRT Super-Breakout Momentum Bot', active: true, pnl: 4150 },
+        { name: '1. Ayub Rana CRT Master (CRT + Key Levels)', active: true, pnl: realOrders.filter((o: any) => o.strategyId === 'crt_05_eq').reduce((s, o) => s + (Number(o.pnl) || 0), 0) },
+        { name: '2. SMC Order Block & FVG Sniper', active: true, pnl: realOrders.filter((o: any) => o.strategyId === 'smc_orderblock_fvg').reduce((s, o) => s + (Number(o.pnl) || 0), 0) },
+        { name: '3. Intraday VWAP + EMA 9/21 Scalper', active: true, pnl: realOrders.filter((o: any) => o.strategyId === 'vwap_micro_scalper').reduce((s, o) => s + (Number(o.pnl) || 0), 0) },
       ],
-      openOrders: [
-        { symbol: 'NIFTY 24900 CE', side: 'BUY', qty: 50, pnl: 3200, entry: 112.5, ltp: 176.5 }
-      ],
-      totalPnl: 24850,
+      openOrders,
+      totalPnl,
       executionMode,
       quotes
     });
 
-    navigator.clipboard.writeText(payload);
+    ClaudeService.copyContextToClipboard(payload);
     setCopiedPayload(true);
     setTimeout(() => setCopiedPayload(false), 3000);
-    window.open('https://claude.ai/', '_blank');
   };
 
-  const handleEmergencySquareOff = () => {
-    setEmergencyAlert('EMERGENCY KILLSWITCH: All open algo positions have been squared off at market. Bot execution paused.');
+  const handleEmergencySquareOff = async () => {
+    try {
+      const rawOrders = localStorage.getItem('algo_orders_v2');
+      if (rawOrders) {
+        const parsed = JSON.parse(rawOrders);
+        if (Array.isArray(parsed)) {
+          localStorage.setItem(
+            'algo_orders_v2',
+            JSON.stringify(parsed.map((o: any) => (o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' } : o)))
+          );
+        }
+      }
+      const raw5 = localStorage.getItem('algos5_positions_v1');
+      if (raw5) {
+        const parsed5 = JSON.parse(raw5);
+        if (Array.isArray(parsed5)) {
+          localStorage.setItem(
+            'algos5_positions_v1',
+            JSON.stringify(
+              parsed5.map((p: any) =>
+                p.status === 'OPEN'
+                  ? { ...p, status: 'SQUARED_OFF', exitPrice: p.entry, realizedPnl: p.realizedPnl ?? 0 }
+                  : p
+              )
+            )
+          );
+        }
+      }
+      localStorage.setItem('smc_algos_running_v1', 'false');
+    } catch {}
+
+    window.dispatchEvent(new CustomEvent('smc-emergency-killswitch'));
+    fetch('/api/algos5/daemon/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ squareOffAll: true }),
+    }).catch(() => {});
+
+    setEmergencyAlert('EMERGENCY KILLSWITCH: All open algo positions (Algos & Algos 5.0 Daemon) squared off and bot execution paused.');
     setTimeout(() => setEmergencyAlert(null), 5000);
   };
 
@@ -314,7 +417,7 @@ export const App: React.FC = () => {
           {/* Execution Mode Segmented Toggle */}
           <div className="hidden sm:flex items-center p-0.5 rounded bg-black/5 dark:bg-black/40 border border-black/5 dark:border-white/10 font-mono text-[10px] font-bold">
             <button
-              onClick={() => setExecutionMode('LIVE')}
+              onClick={() => handleSetExecutionMode('LIVE')}
               className={`px-2.5 py-1 rounded transition-all flex items-center gap-1.5 ${
                 executionMode === 'LIVE' 
                   ? 'bg-rose-500 text-white shadow-sm font-extrabold' 
@@ -325,7 +428,7 @@ export const App: React.FC = () => {
               <span>LIVE BROKER</span>
             </button>
             <button
-              onClick={() => setExecutionMode('PAPER')}
+              onClick={() => handleSetExecutionMode('PAPER')}
               className={`px-2.5 py-1 rounded transition-all flex items-center gap-1 ${
                 executionMode === 'PAPER' 
                   ? 'bg-cyan-500 text-black shadow-sm font-extrabold' 
@@ -337,15 +440,18 @@ export const App: React.FC = () => {
           </div>
 
           {/* Direct Claude AI Bridge Button */}
-          <button
+          <a
+            href={ClaudeService.CLAUDE_AI_URL}
+            target="_blank"
+            rel="noopener noreferrer"
             onClick={handleLaunchClaudeAi}
             className="px-3 py-1.5 rounded bg-gradient-to-r from-amber-500/20 to-orange-500/20 hover:from-amber-500/30 hover:to-orange-500/30 border border-amber-500/40 text-amber-500 dark:text-amber-300 text-[11px] font-mono font-bold flex items-center gap-1.5 transition-all shadow-sm active:scale-95"
-            title="Send live algo state, Yahoo ticks, and CRT PDF rules to https://claude.ai/"
+            title="Copy live algo state, Yahoo ticks, and CRT rules & open Claude.ai"
           >
             <Bot size={14} className="text-amber-400" />
             <span className="hidden md:inline font-extrabold">CLAUDE.AI</span>
             <ExternalLink size={12} className="opacity-70" />
-          </button>
+          </a>
 
           {/* Master Emergency Kill Switch */}
           <button
@@ -473,10 +579,10 @@ export const App: React.FC = () => {
             ))}
           </div>
 
-          {/* Sidebar Footer: Version */}
+          {/* Sidebar Footer: Feed Sync & Version */}
           <div className="p-4 border-t border-black/5 dark:border-white/10">
             <div className="flex items-center justify-between text-[9px] font-mono text-slate-400">
-              <span>LATENCY: 8ms</span>
+              <span>SYNC: {quotes['nifty']?.lastUpdated || '--:--:--'}</span>
               <span>TERMINAL V5.0</span>
             </div>
           </div>

@@ -83,7 +83,7 @@ export class AILogic {
                     contents: `You are Trading Assistant & Ayub Rana CRT Expert.
 Live Yahoo Finance Market: ${nifty?.name || 'NIFTY'} @ ₹${nifty?.price || 24865} | Vega Delta: ${data.difference.toFixed(0)} | Trend: ${data.trend}.
 User request: ${question}
-Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep + Close Back Inside, C3 M5 MSS, 0.5 EQ TP1, Target 2). Give exact numbers.`,
+Reply in crisp Hinglish following Ayub Rana CRT rules (C1 Anchor, C2 Sweep + Close Back Inside into Key Levels RB/FVG/OB/Breaker/IFVG, C3 M5 MSS, Opposite CRT High/Low Target). Give exact numbers.`,
                 }),
             });
 
@@ -280,14 +280,14 @@ Reply in crisp Hinglish following Ayub Rana CRT PDF rules (C1 Anchor, C2 Sweep +
             reasoning: `Ayub Rana Candle Range Theory (CRT) & Quantitative Core active. Live NIFTY: ₹${ltp.toFixed(2)}. C2 Liquidity sweep filter engaged with C3 5M MSS retest.`,
             prediction: isBullish ? 'BULLISH' : 'BEARISH',
             confidence: 96.8,
-            summary: `Ayub Rana CRT Setup: C2 Liquidity sweep confirmed. Tracking 0.5 Equilibrium target ₹${(ltp + (isBullish ? 35 : -35)).toFixed(0)}.`,
-            suggestedAction: isBullish ? `Buy NIFTY ${strikeRound} CE near FVG Retest` : `Buy NIFTY ${strikeRound} PE near Order Block Retest`,
+            summary: `Ayub Rana CRT Setup: C2 Liquidity sweep confirmed. Tracking Opposite CRT target ₹${(ltp + (isBullish ? 45 : -45)).toFixed(0)}.`,
+            suggestedAction: isBullish ? `Buy NIFTY ${strikeRound} CE near Key Level Retest` : `Buy NIFTY ${strikeRound} PE near Key Level Retest`,
             source: 'LOCAL_CORE',
             signalStrength: 'HIGH',
             keyFactors: [
                 'C1 HTF Anchor Range Defined',
                 'C2 Sweep Wick + Close-back Inside Verified',
-                '0.5 Equilibrium Midpoint Target Primed'
+                'Opposite CRT High/Low Target Primed'
             ],
             scalpSetup: {
                 entry: `₹${(ltp + (isBullish ? 4 : -4)).toFixed(1)}`,

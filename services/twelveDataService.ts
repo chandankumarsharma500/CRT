@@ -23,8 +23,6 @@ const TD_SYMBOL_MAP: Record<string, string> = {
 class TwelveDataService {
   private config: TwelveDataConfig | null = null;
   private baseUrl = "https://api.twelvedata.com";
-  // Default Key provided
-  private readonly DEFAULT_API_KEY = "f6cc30e18bb94fd68ee0193c3a70b89f";
 
   constructor() {
     const saved = localStorage.getItem('twelvedata_config');
@@ -34,14 +32,6 @@ class TwelveDataService {
       } catch (e) {
         console.error("Failed to parse twelvedata config", e);
       }
-    }
-    
-    // Use default key if no configuration is found or apiKey is missing
-    if (!this.config || !this.config.apiKey) {
-        this.config = {
-            apiKey: this.DEFAULT_API_KEY,
-            symbol: this.config?.symbol || "SBIN/BSE"
-        };
     }
   }
 

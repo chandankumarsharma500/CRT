@@ -174,8 +174,8 @@ async function startServer() {
         const primary = extractErrorDetails(primaryErr);
         recordModelCooldownIf429(activeModel, primary.status, primary.message);
 
-        // Try fallback model once on 429 if primary was not already fallback
-        if (primary.status === 429 && activeModel !== FALLBACK_GEMINI_MODEL && isModelInCooldown(FALLBACK_GEMINI_MODEL) === 0) {
+        // Try fallback model once on 429 or transient 503/5xx overload if primary was not already fallback
+        if ((primary.status === 429 || primary.status === 503 || primary.status >= 500) && activeModel !== FALLBACK_GEMINI_MODEL && isModelInCooldown(FALLBACK_GEMINI_MODEL) === 0) {
           activeModel = FALLBACK_GEMINI_MODEL;
           const fallbackResponse: GenerateContentResponse = await ai.models.generateContent({
             ...params,
@@ -221,7 +221,7 @@ async function startServer() {
       } catch (primaryErr) {
         const primary = extractErrorDetails(primaryErr);
         recordModelCooldownIf429(activeModel, primary.status, primary.message);
-        if (primary.status === 429 && activeModel !== FALLBACK_GEMINI_MODEL && isModelInCooldown(FALLBACK_GEMINI_MODEL) === 0) {
+        if ((primary.status === 429 || primary.status === 503 || primary.status >= 500) && activeModel !== FALLBACK_GEMINI_MODEL && isModelInCooldown(FALLBACK_GEMINI_MODEL) === 0) {
           activeModel = FALLBACK_GEMINI_MODEL;
           stream = await ai.models.generateContentStream({ ...params, model: FALLBACK_GEMINI_MODEL } as never);
         } else {
@@ -1573,6 +1573,10 @@ async function startServer() {
   interface Algos5DaemonState {
     enabled: boolean;
     autoExecute: boolean;
+    permanentAuto: boolean;
+    lastPausedDate: string | null;
+    marketOpen: boolean;
+    marketStatus: string;
     cycleSeconds: number;
     cycleCount: number;
     lastRunAt: string | null;
@@ -1582,7 +1586,113 @@ async function startServer() {
     logs: DaemonLogEntry[];
   }
 
-  const DAEMON_STATE_FILE = '/tmp/algos5_daemon_state.json';
+  const DAEMON_DATA_DIR = path.resolve(process.cwd(), 'data');
+  const DAEMON_STATE_FILE = path.join(DAEMON_DATA_DIR, 'algos5_daemon_state.json');
+  const LEGACY_DAEMON_STATE_FILE = '/tmp/algos5_daemon_state.json';
+
+  const NSE_HOLIDAYS_SET = new Set<string>([
+    '2026-01-26', '2026-03-03', '2026-03-21', '2026-04-03', '2026-04-14',
+    '2026-05-01', '2026-05-27', '2026-08-15', '2026-09-04', '2026-10-02',
+    '2026-10-20', '2026-11-09', '2026-11-10', '2026-11-24', '2026-12-25',
+  ]);
+
+  const getIstDateKey = (): string =>
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+
+  const getNseTradingStatusIst = (): {
+    canTrade: boolean;
+    isSquareOffWindow: boolean;
+    statusCode: string;
+    statusText: string;
+    dateKey: string;
+  } => {
+    const now = new Date();
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(now);
+
+    const getPart = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+    const dateKey = `${getPart('year')}-${getPart('month')}-${getPart('day')}`;
+    const weekday = getPart('weekday');
+    const hour = Number(getPart('hour')) % 24;
+    const minute = Number(getPart('minute'));
+    const totalMinutes = hour * 60 + minute;
+
+    if (weekday === 'Sat' || weekday === 'Sun') {
+      return {
+        canTrade: false,
+        isSquareOffWindow: false,
+        statusCode: 'WEEKEND',
+        statusText: 'Market Closed (Weekend)',
+        dateKey,
+      };
+    }
+    if (NSE_HOLIDAYS_SET.has(dateKey)) {
+      return {
+        canTrade: false,
+        isSquareOffWindow: false,
+        statusCode: 'HOLIDAY',
+        statusText: 'Market Closed (NSE Holiday)',
+        dateKey,
+      };
+    }
+    if (totalMinutes >= 540 && totalMinutes < 555) {
+      return {
+        canTrade: false,
+        isSquareOffWindow: false,
+        statusCode: 'PRE_OPEN',
+        statusText: 'Pre-Market Session (Opens 09:15 AM IST)',
+        dateKey,
+      };
+    }
+    if (totalMinutes >= 555 && totalMinutes < 915) {
+      return {
+        canTrade: true,
+        isSquareOffWindow: false,
+        statusCode: 'OPEN',
+        statusText: 'NSE / BSE Market Open (Trading Hours)',
+        dateKey,
+      };
+    }
+    if (totalMinutes >= 915 && totalMinutes < 930) {
+      return {
+        canTrade: false,
+        isSquareOffWindow: true,
+        statusCode: 'AUTO_SQUARE_OFF',
+        statusText: 'Auto Square-Off Window (03:15–03:30 PM IST)',
+        dateKey,
+      };
+    }
+    if (totalMinutes >= 930 && totalMinutes < 960) {
+      return {
+        canTrade: false,
+        isSquareOffWindow: false,
+        statusCode: 'POST_CLOSE',
+        statusText: 'Post-Market Session (Closed)',
+        dateKey,
+      };
+    }
+    return {
+      canTrade: false,
+      isSquareOffWindow: false,
+      statusCode: 'CLOSED',
+      statusText: 'Market Closed (Off-Hours)',
+      dateKey,
+    };
+  };
+
   const DAEMON_SYMBOLS = [
     'RELIANCE.NS',
     'TCS.NS',
@@ -1610,12 +1720,27 @@ async function startServer() {
   ];
 
   const loadDaemonState = (): Algos5DaemonState => {
+    const todayIst = getIstDateKey();
+    const stateFileToRead = fs.existsSync(DAEMON_STATE_FILE)
+      ? DAEMON_STATE_FILE
+      : fs.existsSync(LEGACY_DAEMON_STATE_FILE)
+      ? LEGACY_DAEMON_STATE_FILE
+      : null;
     try {
-      if (fs.existsSync(DAEMON_STATE_FILE)) {
-        const parsed = JSON.parse(fs.readFileSync(DAEMON_STATE_FILE, 'utf-8')) as Partial<Algos5DaemonState>;
+      if (stateFileToRead) {
+        const parsed = JSON.parse(fs.readFileSync(stateFileToRead, 'utf-8')) as Partial<Algos5DaemonState>;
+        const permanentAuto = parsed.permanentAuto ?? true;
+        // When permanentAuto is ON, always auto-arm on server boot/restart
+        const enabled = permanentAuto ? true : parsed.enabled ?? true;
+        const autoExecute = permanentAuto ? true : parsed.autoExecute ?? true;
+        const mkt = getNseTradingStatusIst();
         return {
-          enabled: parsed.enabled ?? true,
-          autoExecute: parsed.autoExecute ?? true,
+          enabled,
+          autoExecute,
+          permanentAuto,
+          lastPausedDate: permanentAuto ? null : parsed.lastPausedDate ?? null,
+          marketOpen: mkt.canTrade,
+          marketStatus: mkt.statusText,
           cycleSeconds: typeof parsed.cycleSeconds === 'number' ? Math.max(60, parsed.cycleSeconds) : 180,
           cycleCount: typeof parsed.cycleCount === 'number' ? parsed.cycleCount : 0,
           lastRunAt: parsed.lastRunAt ?? null,
@@ -1628,9 +1753,14 @@ async function startServer() {
     } catch {
       // Ignore corrupt cache and reinitialize
     }
+    const mkt = getNseTradingStatusIst();
     return {
       enabled: true,
       autoExecute: true,
+      permanentAuto: true,
+      lastPausedDate: null,
+      marketOpen: mkt.canTrade,
+      marketStatus: mkt.statusText,
       cycleSeconds: 180,
       cycleCount: 0,
       lastRunAt: null,
@@ -1642,7 +1772,7 @@ async function startServer() {
           id: `boot-${Date.now()}`,
           time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
           level: 'INFO',
-          message: 'Algos 5.0 24x7 Server Daemon auto-started.',
+          message: `Algos 5.0 Permanent Auto Daemon armed (${todayIst}) · Trades strictly in NSE hours (09:15–15:15 IST).`,
         },
       ],
     };
@@ -1654,6 +1784,9 @@ async function startServer() {
 
   const saveDaemonState = () => {
     try {
+      if (!fs.existsSync(DAEMON_DATA_DIR)) {
+        fs.mkdirSync(DAEMON_DATA_DIR, { recursive: true });
+      }
       fs.writeFileSync(DAEMON_STATE_FILE, JSON.stringify(daemonState), 'utf-8');
     } catch {
       // Ignore disk persistence error
@@ -1692,9 +1825,57 @@ async function startServer() {
   };
 
   async function runAlgos5DaemonCycle(reason = 'AUTO') {
+    const todayIst = getIstDateKey();
+    const mkt = getNseTradingStatusIst();
+    daemonState.marketOpen = mkt.canTrade;
+    daemonState.marketStatus = mkt.statusText;
+
+    if (daemonState.permanentAuto && !daemonState.enabled && daemonState.lastPausedDate !== todayIst) {
+      daemonState.enabled = true;
+      daemonState.autoExecute = true;
+      daemonState.lastPausedDate = null;
+      addDaemonLog('INFO', `New IST trading day (${todayIst}): Permanent Auto Daemon re-armed.`);
+    }
     if (daemonCycleBusy || !daemonState.enabled) return;
     daemonCycleBusy = true;
     try {
+      // Outside NSE trading hours (09:15 - 15:15 IST): NEVER open new paper trades; auto-close any open intraday positions
+      if (!mkt.canTrade) {
+        const hadOpen = daemonState.positions.some((p) => p.status === 'OPEN');
+        if (hadOpen) {
+          daemonState.positions = daemonState.positions.map((p) =>
+            p.status === 'OPEN'
+              ? { ...p, status: 'SQUARED_OFF', exitPrice: p.entry, realizedPnl: 0 }
+              : p
+          );
+          addDaemonLog(
+            'RISK',
+            mkt.isSquareOffWindow
+              ? 'NSE 03:15 PM Auto Square-Off: Closed open daemon paper position(s).'
+              : `${mkt.statusText}: Auto-closed open intraday paper position(s).`
+          );
+        } else {
+          const latestMsg = daemonState.logs[0]?.message ?? '';
+          if (reason === 'MANUAL' || reason === 'BOOT' || !latestMsg.includes('No paper trades placed')) {
+            addDaemonLog(
+              'INFO',
+              `${mkt.statusText}: No paper trades placed outside NSE hours (09:15–15:15 IST). Auto-armed for next open.`
+            );
+          }
+        }
+        daemonState.cycleCount += 1;
+        daemonState.lastSignalsCount = 0;
+        daemonState.lastRunAt = new Date().toLocaleTimeString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        });
+        saveDaemonState();
+        return;
+      }
+
       const priceMap = new Map<string, number>();
       const signals: Array<{ symbol: string; shortCode: string; setup: string; close: number; stop: number; target: number }> = [];
 
@@ -1788,7 +1969,7 @@ async function startServer() {
             recordedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
           });
           openCount += 1;
-          addDaemonLog('EXECUTION', `[24x7] Auto-opened BUY ${qty} ${sig.shortCode} @ ₹${sig.close} (${sig.setup})`);
+          addDaemonLog('EXECUTION', `[AUTO] Auto-opened BUY ${qty} ${sig.shortCode} @ ₹${sig.close} (${sig.setup})`);
           break;
         }
       }
@@ -1802,8 +1983,8 @@ async function startServer() {
         second: '2-digit',
         hour12: false,
       });
-      if (reason === 'MANUAL' || daemonState.cycleCount === 1) {
-        addDaemonLog('SIGNAL', `24x7 Algo Cycle #${daemonState.cycleCount}: ${signals.length} setup(s) across ${priceMap.size} symbols.`);
+      if (reason === 'MANUAL' || reason === 'BOOT' || daemonState.cycleCount === 1) {
+        addDaemonLog('SIGNAL', `Algo Cycle #${daemonState.cycleCount}: ${signals.length} setup(s) across ${priceMap.size} symbols.`);
       }
       saveDaemonState();
     } finally {
@@ -1816,22 +1997,42 @@ async function startServer() {
       clearInterval(daemonTimer);
       daemonTimer = null;
     }
-    if (daemonState.enabled) {
+    if (daemonState.enabled || daemonState.permanentAuto) {
+      const intervalMs = daemonState.enabled
+        ? Math.max(60, daemonState.cycleSeconds) * 1000
+        : 60 * 1000;
       daemonTimer = setInterval(() => {
         runAlgos5DaemonCycle('AUTO');
-      }, Math.max(60, daemonState.cycleSeconds) * 1000);
+      }, intervalMs);
     }
   };
 
   app.get('/api/algos5/daemon', (_req: Request, res: Response) => {
+    const mkt = getNseTradingStatusIst();
+    daemonState.marketOpen = mkt.canTrade;
+    daemonState.marketStatus = mkt.statusText;
     res.json(daemonState);
   });
 
   app.post('/api/algos5/daemon/config', async (req: Request, res: Response) => {
     const body = req.body ?? {};
+    const todayIst = getIstDateKey();
+    const mkt = getNseTradingStatusIst();
+    daemonState.marketOpen = mkt.canTrade;
+    daemonState.marketStatus = mkt.statusText;
+    if (typeof body.permanentAuto === 'boolean') {
+      daemonState.permanentAuto = body.permanentAuto;
+      if (body.permanentAuto) {
+        daemonState.enabled = true;
+        daemonState.autoExecute = true;
+        daemonState.lastPausedDate = null;
+      }
+      addDaemonLog('INFO', `Permanent Auto Mode ${body.permanentAuto ? 'LOCKED ON' : 'DISABLED'}.`);
+    }
     if (typeof body.enabled === 'boolean') {
       daemonState.enabled = body.enabled;
-      addDaemonLog('INFO', `24x7 Algo Daemon ${body.enabled ? 'STARTED' : 'PAUSED'} by user.`);
+      daemonState.lastPausedDate = body.enabled ? null : todayIst;
+      addDaemonLog('INFO', `Server Algo Daemon ${body.enabled ? 'STARTED' : 'PAUSED'} by user.`);
     }
     if (typeof body.autoExecute === 'boolean') {
       daemonState.autoExecute = body.autoExecute;
@@ -1844,10 +2045,11 @@ async function startServer() {
     }
     if (body.squareOffAll === true) {
       daemonState.enabled = false;
+      daemonState.lastPausedDate = todayIst;
       daemonState.positions = daemonState.positions.map((p) =>
         p.status === 'OPEN' ? { ...p, status: 'SQUARED_OFF', exitPrice: p.entry, realizedPnl: 0 } : p
       );
-      addDaemonLog('RISK', '24x7 Algo Daemon KILLSWITCH: All daemon positions squared off.');
+      addDaemonLog('RISK', 'Server Algo Daemon KILLSWITCH: All daemon positions squared off.');
     }
     rescheduleDaemon();
     if (body.runNow === true && daemonState.enabled) {

@@ -58,7 +58,7 @@ export const StrategyRules: React.FC = () => {
                   CRT Strategy — Candle Range Theory & Marking System
                 </h3>
                 <p className="text-xs text-slate-300 mt-1 max-w-3xl leading-relaxed">
-                  Candle Range Theory is based on higher-timeframe candle equilibrium and liquidity distribution. Institutional smart money sweeps the High (Buy-Side Liquidity) or Low (Sell-Side Liquidity) of previous candles across <strong>Monthly, Weekly, Daily, 4-Hour (4H), and 1-Hour (1H)</strong>, seeking mean reversion back to the 50% Equilibrium (EQ) or expansion to the opposite range extreme.
+                  Candle Range Theory is based on higher-timeframe candle ranges, Key Levels (RB, FVG, OB, Breaker, IFVG), and liquidity distribution. Institutional smart money sweeps the High (Buy-Side Liquidity) or Low (Sell-Side Liquidity) of previous candles across <strong>Monthly, Weekly, Daily, 4-Hour (4H), and 1-Hour (1H)</strong>, targeting the opposite CRT High or Low directly.
                 </p>
               </div>
             </div>
@@ -68,27 +68,27 @@ export const StrategyRules: React.FC = () => {
               <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
                 <span className="text-[10px] font-black uppercase text-indigo-400 block">1. Monthly (1M)</span>
                 <div className="text-xs font-bold text-white mt-1">Macro Bias Anchor</div>
-                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: PMH, PML, MO, MEQ</div>
+                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: PMH, PML, MO</div>
               </div>
               <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
                 <span className="text-[10px] font-black uppercase text-indigo-400 block">2. Weekly (1W)</span>
                 <div className="text-xs font-bold text-white mt-1">Swing Trend Driver</div>
-                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: PWH, PWL, WO, WEQ</div>
+                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: PWH, PWL, WO</div>
               </div>
               <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
                 <span className="text-[10px] font-black uppercase text-indigo-400 block">3. Daily (1D)</span>
                 <div className="text-xs font-bold text-white mt-1">Daily Range (PDH/PDL)</div>
-                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: PDH, PDL, DO, DEQ</div>
+                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: PDH, PDL, DO</div>
               </div>
               <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
                 <span className="text-[10px] font-black uppercase text-indigo-400 block">4. 4-Hour (4H)</span>
                 <div className="text-xs font-bold text-white mt-1">Intraday Structure</div>
-                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: P4H_H, P4H_L, 4HO, 4H_EQ</div>
+                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: P4H_H, P4H_L, 4HO</div>
               </div>
               <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800">
                 <span className="text-[10px] font-black uppercase text-indigo-400 block">5. 1-Hour (1H)</span>
                 <div className="text-xs font-bold text-white mt-1">Sniper Entry Trigger</div>
-                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: P1H_H, P1H_L, 1HO, 1H_EQ</div>
+                <div className="text-[10px] font-mono text-slate-400 mt-1">Marks: P1H_H, P1H_L, 1HO</div>
               </div>
             </div>
           </div>
@@ -113,15 +113,15 @@ export const StrategyRules: React.FC = () => {
                   <span className="font-mono text-emerald-400 font-bold">Close BACK INSIDE Range</span>
                 </li>
                 <li className="flex items-center justify-between border-b border-slate-800 pb-2">
-                  <span>Valuation Zone</span>
-                  <span className="font-mono text-emerald-400 font-bold">Discount Zone (&lt; 50% Equilibrium)</span>
+                  <span>Pre-Setup Key Level</span>
+                  <span className="font-mono text-emerald-400 font-bold">RB / FVG / OB / Breaker / IFVG</span>
                 </li>
                 <li className="flex items-center justify-between border-b border-slate-800 pb-2">
                   <span>Confirmation Trigger</span>
-                  <span className="font-mono text-emerald-400 font-bold">1H / 15m MSS (Market Structure Shift)</span>
+                  <span className="font-mono text-emerald-400 font-bold">1H / 15m / 5m MSS + CHoCH</span>
                 </li>
                 <li className="text-slate-400 mt-2 leading-relaxed">
-                  <strong className="text-slate-200">Execution:</strong> Enter long upon closure above swept candle low. Stop loss placed 2-5 points below sweep wick. Target 1 is 50% Equilibrium (EQ), Target 2 is Range High (PDH / P4H_H).
+                  <strong className="text-slate-200">Execution:</strong> Enter long upon closure above swept candle low aligned with a Key Level. Stop loss placed 2-5 points below sweep wick. Target is opposite CRT Range High (PDH / P4H_H).
                 </li>
               </ul>
             </div>
@@ -144,15 +144,15 @@ export const StrategyRules: React.FC = () => {
                   <span className="font-mono text-rose-400 font-bold">Close BACK INSIDE Range</span>
                 </li>
                 <li className="flex items-center justify-between border-b border-slate-800 pb-2">
-                  <span>Valuation Zone</span>
-                  <span className="font-mono text-rose-400 font-bold">Premium Zone (&gt; 50% Equilibrium)</span>
+                  <span>Pre-Setup Key Level</span>
+                  <span className="font-mono text-rose-400 font-bold">RB / FVG / OB / Breaker / IFVG</span>
                 </li>
                 <li className="flex items-center justify-between border-b border-slate-800 pb-2">
                   <span>Confirmation Trigger</span>
-                  <span className="font-mono text-rose-400 font-bold">1H / 15m MSS Bearish Breakdown</span>
+                  <span className="font-mono text-rose-400 font-bold">1H / 15m / 5m MSS Breakdown</span>
                 </li>
                 <li className="text-slate-400 mt-2 leading-relaxed">
-                  <strong className="text-slate-200">Execution:</strong> Enter short upon closure below swept candle high. Stop loss placed 2-5 points above sweep wick. Target 1 is 50% Equilibrium (EQ), Target 2 is Range Low (PDL / P4H_L).
+                  <strong className="text-slate-200">Execution:</strong> Enter short upon closure below swept candle high aligned with a Key Level. Stop loss placed 2-5 points above sweep wick. Target is opposite CRT Range Low (PDL / P4H_L).
                 </li>
               </ul>
             </div>
@@ -163,26 +163,26 @@ export const StrategyRules: React.FC = () => {
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
               <div className="flex items-center gap-2 mb-2 text-indigo-400 font-bold text-sm uppercase">
                 <Compass size={18} />
-                50% Equilibrium Formula
+                5 Key Levels Before Setup
               </div>
               <div className="bg-slate-950 p-3 rounded-xl border border-slate-800 font-mono text-xs text-amber-400 font-bold">
-                EQ = (Candle_High + Candle_Low) / 2
+                RB · FVG · OB · Breaker · IFVG
               </div>
               <p className="text-slate-400 text-xs mt-2 leading-relaxed">
-                Fair-value midpoint. Prices above EQ are Premium (favorable for selling); prices below EQ are Discount (favorable for buying).
+                Wait for Candle 1 to mark High/Low and purge a pre-marked Key Level before Candle 2 sweeps &amp; Candle 3 distributes.
               </p>
             </div>
 
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5">
               <div className="flex items-center gap-2 mb-2 text-emerald-400 font-bold text-sm uppercase">
                 <Target size={18} />
-                Target Hierarchy
+                Direct Opposite Target
               </div>
               <div className="bg-slate-950 p-3 rounded-xl border border-slate-800 font-mono text-xs text-emerald-400 font-bold">
-                TP1: 50% EQ | TP2: Range Opposite
+                TP: Opposite CRT High / Low
               </div>
               <p className="text-slate-400 text-xs mt-2 leading-relaxed">
-                Lock 50% partial profit at Equilibrium, trail stop loss to breakeven, and ride remainder to opposite High or Low.
+                Ride the Candle 3 Distribution expansion directly toward the opposite CRT High or Low liquidity pool.
               </p>
             </div>
 

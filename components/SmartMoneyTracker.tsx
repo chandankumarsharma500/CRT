@@ -125,7 +125,7 @@ export const SmartMoneyTracker: React.FC = () => {
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 px-4 py-2.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded-xl font-bold text-xs font-mono uppercase tracking-wider">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-            <span>AUTO-SCAN 1s</span>
+            <span>{loading ? 'SCANNING...' : 'AUTO-SCAN 5s'}</span>
           </div>
         </div>
       </div>
@@ -135,15 +135,15 @@ export const SmartMoneyTracker: React.FC = () => {
         <div className="bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 p-4 rounded-2xl">
           <span className="text-[10px] uppercase font-bold text-slate-400 block">Scanned Structures</span>
           <span className="text-2xl font-black font-mono text-slate-900 dark:text-white mt-0.5 block">
-            {totalZones > 0 ? totalZones : '48'} Active
+            {totalZones} Active
           </span>
-          <span className="text-[10px] text-indigo-400 font-mono">Daily & Weekly Footprints</span>
+          <span className="text-[10px] text-indigo-400 font-mono">Yahoo Daily OHLCV Footprints</span>
         </div>
 
         <div className="bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 p-4 rounded-2xl">
           <span className="text-[10px] uppercase font-bold text-purple-400 block">IFVG Polarity Flips</span>
           <span className="text-2xl font-black font-mono text-purple-400 mt-0.5 block">
-            {ifvgCount > 0 ? ifvgCount : '14'}
+            {ifvgCount}
           </span>
           <span className="text-[10px] text-slate-400 font-mono">High-Conviction Reversals</span>
         </div>
@@ -151,7 +151,7 @@ export const SmartMoneyTracker: React.FC = () => {
         <div className="bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 p-4 rounded-2xl">
           <span className="text-[10px] uppercase font-bold text-orange-400 block">Breaker Blocks (BOB)</span>
           <span className="text-2xl font-black font-mono text-orange-400 mt-0.5 block">
-            {bobCount > 0 ? bobCount : '9'}
+            {bobCount}
           </span>
           <span className="text-[10px] text-slate-400 font-mono">Violated Order Flow Traps</span>
         </div>
@@ -454,7 +454,7 @@ export const SmartMoneyTracker: React.FC = () => {
                 const rangeHigh = Number((q?.high && q.high > price ? q.high * 1.005 : price * 1.015).toFixed(2));
                 const span = Math.max(rangeHigh - rangeLow, 1);
                 const pct = Math.max(5, Math.min(95, Math.round(((price - rangeLow) / span) * 100)));
-                const zone = pct < 35 ? 'DEEP_DISCOUNT' : pct < 48 ? 'DISCOUNT' : pct <= 55 ? 'EQUILIBRIUM' : 'PREMIUM';
+                const zone = pct < 35 ? 'DEEP_DISCOUNT' : pct < 50 ? 'DISCOUNT' : 'PREMIUM';
                 return { symbol, price, rangeLow, rangeHigh, zone, percent: pct };
               }).map((matrix, mIdx) => (
                 <div key={mIdx} className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
@@ -484,7 +484,6 @@ export const SmartMoneyTracker: React.FC = () => {
                   <div className="relative w-full h-3 bg-slate-800 rounded-full overflow-hidden">
                     <div className="absolute left-0 top-0 bottom-0 w-1/2 bg-emerald-500/30" />
                     <div className="absolute right-0 top-0 bottom-0 w-1/2 bg-rose-500/30" />
-                    <div className="absolute left-1/2 top-0 bottom-0 w-0.5 bg-white z-10" />
                     <div 
                       className="absolute top-0 bottom-0 w-2.5 bg-indigo-400 rounded-full shadow-[0_0_10px_#818cf8] z-20 -translate-x-1/2 transition-all duration-500"
                       style={{ left: `${matrix.percent}%` }}
@@ -492,9 +491,9 @@ export const SmartMoneyTracker: React.FC = () => {
                   </div>
 
                   <div className="flex justify-between items-center text-[10px] font-mono text-slate-500">
-                    <span className="text-emerald-400">Discount Low: ₹{matrix.rangeLow.toLocaleString()}</span>
-                    <span className="text-slate-400">50% EQ: ₹{Math.round((matrix.rangeHigh + matrix.rangeLow) / 2).toLocaleString()}</span>
-                    <span className="text-rose-400">Premium High: ₹{matrix.rangeHigh.toLocaleString()}</span>
+                    <span className="text-emerald-400">Range Low: ₹{matrix.rangeLow.toLocaleString()}</span>
+                    <span className="text-slate-400">LTP: ₹{matrix.price.toLocaleString()}</span>
+                    <span className="text-rose-400">Range High: ₹{matrix.rangeHigh.toLocaleString()}</span>
                   </div>
                 </div>
               ))}

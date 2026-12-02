@@ -2,6 +2,9 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Send, Zap, Bot, RefreshCw, Sparkles, Terminal, Globe, Languages, Copy, Check } from 'lucide-react';
 import { AILogic } from '../services/aiLogic';
+import { yahooFinanceService } from '../services/yahooFinanceService';
+import { dhanService } from '../services/dhanService';
+import { MarketDataPoint } from '../types';
 
 interface Message {
     role: 'ai' | 'user';
@@ -42,17 +45,23 @@ export const AIAgentView: React.FC = () => {
       setMessages(prev => [...prev, { role: 'user', content: userText }]);
       setIsTyping(true);
 
-      const mockData = {
-          time: new Date().toLocaleTimeString(),
-          timestamp: Date.now(),
-          callVega: 250, 
-          putVega: -150,
-          difference: -400,
-          trend: 'Bullish' as const
+      const liveIndices = await dhanService.fetchIndicesMarketData().catch(() => []);
+      const niftyIdx = liveIndices.find((i) => i.definition.id === 'nifty') || liveIndices[0];
+      const niftyQuote = yahooFinanceService.getQuote('nifty');
+      const liveDifference =
+        niftyIdx?.difference ??
+        (niftyQuote ? Number((niftyQuote.changePercent * 100).toFixed(1)) : 0);
+      const liveData: MarketDataPoint = {
+        time: new Date().toLocaleTimeString(),
+        timestamp: Date.now(),
+        callVega: niftyIdx?.callVega ?? 0,
+        putVega: niftyIdx?.putVega ?? 0,
+        difference: liveDifference,
+        trend: niftyIdx?.trend ?? (liveDifference >= 0 ? 'Bullish' : 'Bearish'),
       };
 
       try {
-          const stream = AILogic.chatStream(userText, mockData);
+          const stream = AILogic.chatStream(userText, liveData);
           let fullResponse = "";
           setMessages(prev => [...prev, { role: 'ai', content: "" }]); 
 
@@ -65,7 +74,7 @@ export const AIAgentView: React.FC = () => {
               });
           }
       } catch (e) {
-          const autoAnswer = AILogic.generateAutonomousCRTAnswer(userText, mockData);
+          const autoAnswer = AILogic.generateAutonomousCRTAnswer(userText, liveData);
           setMessages(prev => {
               const newArr = [...prev];
               if (newArr.length > 0 && newArr[newArr.length-1].role === 'ai' && newArr[newArr.length-1].content === "") {

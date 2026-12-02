@@ -80,8 +80,8 @@ export class SmartMoneyLogic {
 
     const percentOfRange = Math.min(100, Math.max(0, ((currentPrice - rangeLow) / rangeSpan) * 100));
 
-    let currentZone: SMCPremiumDiscountMatrix['currentZone'] = 'EQUILIBRIUM';
-    let zoneAction = 'Equilibrium - 50% Mean. Higher probability to wait for range extremes.';
+    let currentZone: SMCPremiumDiscountMatrix['currentZone'] = 'DISCOUNT';
+    let zoneAction = 'Range Consolidation. Higher probability to wait for Key Level sweep at High/Low extremes.';
 
     if (percentOfRange <= 25) {
       currentZone = 'DEEP_DISCOUNT';
@@ -219,7 +219,7 @@ export class SmartMoneyLogic {
     ];
 
     const trapVetoAlert = isBullishPreference 
-      ? 'DO NOT CHASE BREAKOUT ABOVE EQUILIBRIUM: Wait for limit entry at 50% FVG Consequent Encroachment in Discount Zone.'
+      ? 'DO NOT CHASE BREAKOUT: Wait for limit entry at Key Level (RB/FVG/OB/IFVG) retest near Range Low.'
       : 'DO NOT BUY CE IN DEEP PREMIUM: High-volume distribution block active above. Enter PE only on displacement retest.';
 
     const hindiAdvice = isBullishPreference
@@ -303,13 +303,24 @@ export class SmartMoneyLogic {
 
   static async scanAllIndices(): Promise<Record<string, SMCZone[]>> {
     const results: Record<string, SMCZone[]> = {};
-    for (const index of ALL_INDICES) {
-      try {
-        const daily = await twelveDataService.getCandles(index.id, 'DAILY');
-        const dZones = this.detectPatterns(index.symbol, daily.length ? daily : this.generateMockCandles(22000, 40), 'DAILY');
-        results[index.id] = dZones;
-      } catch (e) { console.warn(e); }
-    }
+    await Promise.all(
+      ALL_INDICES.map(async (index) => {
+        try {
+          let daily = await yahooFinanceService.getHistoricalCandles(index.id, 'DAILY');
+          if (!daily.length && twelveDataService.isConfigured()) {
+            daily = await twelveDataService.getCandles(index.id, 'DAILY');
+          }
+          if (daily.length > 0) {
+            results[index.id] = this.detectPatterns(index.symbol, daily, 'DAILY');
+          } else {
+            results[index.id] = [];
+          }
+        } catch (e) {
+          console.warn(e);
+          results[index.id] = [];
+        }
+      })
+    );
     return results;
   }
 }

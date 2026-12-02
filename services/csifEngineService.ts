@@ -424,10 +424,9 @@ function evaluateEntrySignal(
   ];
 
   let score = 90;
-  const equilibrium = (crt.high + crt.low) / 2;
-  if ((direction === 'BULLISH' && entry <= equilibrium) || (direction === 'BEARISH' && entry >= equilibrium)) {
+  if ((direction === 'BULLISH' && entry >= crt.low && entry <= crt.high) || (direction === 'BEARISH' && entry <= crt.high && entry >= crt.low)) {
     score += 10;
-    confirmations.push('Discount/premium alignment');
+    confirmations.push('CRT inside-range reclaim alignment');
   }
 
   const lastRaw = raw[raw.length - 1];

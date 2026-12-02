@@ -45,19 +45,59 @@ export const FinancialAnalyst: React.FC = () => {
     };
 
     const handleOpenInClaude = () => {
+        let realOrders: any[] = [];
+        let algo5Pos: any[] = [];
+        try {
+            const raw = localStorage.getItem('algo_orders_v2');
+            if (raw) realOrders = JSON.parse(raw);
+        } catch {}
+        try {
+            const raw5 = localStorage.getItem('algos5_positions_v1');
+            if (raw5) algo5Pos = JSON.parse(raw5);
+        } catch {}
+
+        const openOrders = [
+            ...realOrders
+                .filter((o) => o.status === 'OPEN')
+                .map((o) => ({
+                    symbol: o.symbol,
+                    side: o.side,
+                    qty: Number(o.quantity) || 0,
+                    pnl: Number(o.pnl) || 0,
+                    entry: Number(o.entryPrice) || 0,
+                    ltp: Number(o.currentPrice ?? o.entryPrice) || 0,
+                })),
+            ...algo5Pos
+                .filter((p) => p.status === 'OPEN')
+                .map((p) => ({
+                    symbol: p.symbol,
+                    side: p.side,
+                    qty: Number(p.quantity) || 0,
+                    pnl: Number(p.realizedPnl) || 0,
+                    entry: Number(p.entry) || 0,
+                    ltp: Number(p.entry) || 0,
+                })),
+        ];
+
+        const totalPnl =
+            realOrders.reduce((s, o) => s + (Number(o.pnl) || 0), 0) +
+            algo5Pos.reduce((s, p) => s + (Number(p.realizedPnl) || 0), 0);
+
+        const savedExecMode = localStorage.getItem('smc_algos_exec_mode_v1') === 'LIVE' ? 'LIVE' : 'PAPER';
+
         const payload = ClaudeService.generateClaudeAiContextPayload({
             activeStrategies: [
-                { name: 'CRT 0.5 Equilibrium Mean-Reversion', active: true, pnl: 8450 },
-                { name: 'Smart Money Liquidity Sweeper', active: true, pnl: 6200 },
-                { name: 'CRT Super-Breakout Momentum', active: true, pnl: 4150 }
+                { name: '1. Ayub Rana CRT Master (CRT + Key Levels)', active: true, pnl: realOrders.filter((o) => o.strategyId === 'crt_05_eq').reduce((s, o) => s + (Number(o.pnl) || 0), 0) },
+                { name: '2. SMC Order Block & FVG Sniper', active: true, pnl: realOrders.filter((o) => o.strategyId === 'smc_orderblock_fvg').reduce((s, o) => s + (Number(o.pnl) || 0), 0) },
+                { name: '3. Intraday VWAP + EMA 9/21 Scalper', active: true, pnl: realOrders.filter((o) => o.strategyId === 'vwap_micro_scalper').reduce((s, o) => s + (Number(o.pnl) || 0), 0) }
             ],
-            openOrders: [],
-            totalPnl: 18800,
-            executionMode: 'LIVE',
+            openOrders,
+            totalPnl,
+            executionMode: savedExecMode,
             quotes: yahooFinanceService.getCachedQuotes()
         });
 
-        ClaudeService.openClaudeAiWithContext(payload);
+        ClaudeService.copyContextToClipboard(payload);
         setCopiedClaudeContext(true);
         setTimeout(() => setCopiedClaudeContext(false), 2500);
     };
@@ -120,13 +160,16 @@ export const FinancialAnalyst: React.FC = () => {
 
                 <div className="flex items-center gap-2.5">
                     {/* Launch Claude.ai Button */}
-                    <button
+                    <a
+                        href={ClaudeService.CLAUDE_AI_URL}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         onClick={handleOpenInClaude}
                         className="px-3.5 py-2 bg-gradient-to-r from-purple-600 to-indigo-600 hover:opacity-95 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md shadow-purple-600/20 transition-all active:scale-95"
                     >
                         <ExternalLink size={13} />
                         {copiedClaudeContext ? 'Copied & Opening...' : 'Open in Claude.ai'}
-                    </button>
+                    </a>
 
                     <div className="px-3 py-2 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded-xl font-mono text-[11px] font-bold flex items-center gap-2">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
@@ -176,7 +219,7 @@ export const FinancialAnalyst: React.FC = () => {
                         '🎯 Ayub Rana CRT PDF Rules',
                         '⚡ NIFTY C1-C2-C3 Trade Setup',
                         '🛡️ Non-Negotiable Close-Back Inside Filter',
-                        '📈 0.5 Equilibrium Target (50% EQ)',
+                        '📈 Opposite CRT High/Low Target & Key Levels',
                         '🕒 Indian Market Killzone Hours (IST)',
                         '📊 Live Yahoo Finance Ticks Scan'
                     ].map((promptText) => (

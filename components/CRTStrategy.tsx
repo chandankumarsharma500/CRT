@@ -159,7 +159,7 @@ export const CRTStrategy: React.FC = () => {
               ) : (
                 <>
                   <Compass size={15} className="text-amber-400" />
-                  <span className="text-xs font-black text-amber-400 tracking-wide">EQUILIBRIUM</span>
+                  <span className="text-xs font-black text-amber-400 tracking-wide">INSIDE RANGE</span>
                 </>
               )}
             </div>
@@ -874,7 +874,7 @@ export const CRTStrategy: React.FC = () => {
               <Crosshair size={36} className="mx-auto mb-3 text-slate-600" />
               <h3 className="text-base font-bold text-white uppercase tracking-tight">No Active Sweep Setup Triggered</h3>
               <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-                Candle ranges are currently in fair-value equilibrium without extreme High/Low liquidity sweeps on monitored timeframes.
+                Candle ranges are currently consolidating inside CRT High/Low bounds without extreme liquidity sweeps on monitored timeframes.
               </p>
             </div>
           ) : (

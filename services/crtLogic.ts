@@ -167,7 +167,7 @@ export class CRTLogic {
         isHighAccuracyWindow: true,
         tradeRecommendation: 'AGGRESSIVE_TRADE',
         timeWindowIST: '14:00 - 15:15 IST',
-        reason: 'High volume macro rebalancing into HTF 50% Equilibrium and target liquidity pools before closing.'
+        reason: 'High volume macro rebalancing into HTF CRT High/Low target liquidity pools before closing.'
       };
     } else {
       // Off-Hours or Pre-Market: provide simulation profile for backtesting/planning
@@ -278,7 +278,7 @@ export class CRTLogic {
         correlatedSymbol,
         status: 'NEUTRAL_SYNCED',
         title: `Indexes Synchronized (${primarySymbol} & ${correlatedSymbol})`,
-        description: `Both indexes are rotating in equilibrium symmetry without divergence cracks. Standard CRT 50% target applies.`,
+        description: `Both indexes are synchronized inside CRT High/Low bounds without divergence cracks. Awaiting clean BSL/SSL sweep into Key Levels.`,
         primaryAction: `${primarySymbol} inside range`,
         correlatedAction: `${correlatedSymbol} inside range`,
         accuracyBoostPercent: 10,
@@ -499,9 +499,9 @@ export class CRTLogic {
       bias = 'BEARISH';
     }
 
-    // Target calculations
-    const target1 = equilibrium;
+    // Direct Opposite CRT Boundary Targets
     const target2 = bias === 'BEARISH' ? low : high;
+    const target1 = target2;
     const invalidationLevel = bias === 'BEARISH' ? Math.round(high * 1.002) : Math.round(low * 0.998);
 
     // Liquidity Pools
@@ -673,8 +673,8 @@ export class CRTLogic {
       const fvgCE = Math.round((fvgTop + fvgBottom) / 2); // 50% Consequent Encroachment
       const stopLoss5M = Math.round(Math.max(high + 4, currentPrice + riskBuf));
       const riskPoints = Math.max(12, Math.abs(stopLoss5M - fvgCE));
-      const rewardPoints1 = Math.abs(fvgCE - equilibrium);
       const rewardPoints2 = Math.abs(fvgCE - low);
+      const rewardPoints1 = rewardPoints2;
       const rr = (rewardPoints2 / riskPoints).toFixed(1);
 
       return {
@@ -696,7 +696,7 @@ export class CRTLogic {
         optimalEntry5M: fvgCE,
         stopLoss5M,
         riskPoints5M: riskPoints,
-        tp1EquilibriumHTF: equilibrium,
+        tp1EquilibriumHTF: low,
         tp2OppositeLiquidityHTF: low,
         rewardPoints1,
         rewardPoints2,
@@ -742,8 +742,8 @@ export class CRTLogic {
       const fvgCE = Math.round((fvgTop + fvgBottom) / 2);
       const stopLoss5M = Math.round(Math.min(low - 4, currentPrice - riskBuf));
       const riskPoints = Math.max(12, Math.abs(fvgCE - stopLoss5M));
-      const rewardPoints1 = Math.abs(equilibrium - fvgCE);
       const rewardPoints2 = Math.abs(high - fvgCE);
+      const rewardPoints1 = rewardPoints2;
       const rr = (rewardPoints2 / riskPoints).toFixed(1);
 
       return {
@@ -765,7 +765,7 @@ export class CRTLogic {
         optimalEntry5M: fvgCE,
         stopLoss5M,
         riskPoints5M: riskPoints,
-        tp1EquilibriumHTF: equilibrium,
+        tp1EquilibriumHTF: high,
         tp2OppositeLiquidityHTF: high,
         rewardPoints1,
         rewardPoints2,
@@ -825,7 +825,7 @@ export class CRTLogic {
         description: `PDH (${d.high}) Buy-Side Liquidity purged by wick. Switch to 5-Minute timeframe to enter on 5M FVG retest.`,
         entry: setup.optimalEntry5M,
         stopLoss: setup.stopLoss5M,
-        tp1: setup.tp1EquilibriumHTF,
+        tp1: setup.tp2OppositeLiquidityHTF,
         tp2: setup.tp2OppositeLiquidityHTF,
         riskReward: Number((setup.rewardPoints2 / Math.max(1, setup.riskPoints5M)).toFixed(2)),
         confidence: 96.5,
@@ -876,26 +876,26 @@ export class CRTLogic {
       });
     }
 
-    // 1H CRT Setup -> 5M Execution
+    // 1H CRT Setup -> 5M Execution (BSL/SSL Liquidity Sweep, no 0.5 Equilibrium)
     const oneH = markings['1H'];
-    if (Math.abs(currentPrice - oneH.equilibrium) <= oneH.rangeSpan * 0.08) {
+    if (oneH.state === 'HIGH_SWEPT' || oneH.state === 'LOW_SWEPT') {
       const setup = oneH.fiveMinSetup;
-      const isBullish = markings['4H'].bias === 'BULLISH';
+      const isBullish = oneH.state === 'LOW_SWEPT';
       signals.push({
         timeframe: '1H',
-        type: isBullish ? 'EQ_RETEST_BUY' : 'EQ_RETEST_SELL',
-        title: `1H Equilibrium Mitigation -> 5M Sniper Trigger`,
-        description: `Price retesting 1H 50% Equilibrium (₹${oneH.equilibrium}). 5M confirmation trigger engaged.`,
+        type: isBullish ? 'BUY_SWEEP' : 'SELL_SWEEP',
+        title: `1H ${isBullish ? 'SSL' : 'BSL'} Sweep -> 5M Sniper Trigger`,
+        description: `Price swept 1H ${isBullish ? 'Low' : 'High'} (₹${isBullish ? oneH.low : oneH.high}) into Key Level and closed back inside. 5M confirmation engaged.`,
         entry: setup.optimalEntry5M,
         stopLoss: setup.stopLoss5M,
         tp1: isBullish ? oneH.high : oneH.low,
         tp2: isBullish ? d.high : d.low,
         riskReward: Number((setup.rewardPoints2 / Math.max(1, setup.riskPoints5M)).toFixed(2)),
-        confidence: 92.5,
-        fiveMinExecutionGuide: `Shift to 5M chart: Enter on 5M mitigation @ ₹${setup.optimalEntry5M}, tight 5M SL @ ₹${setup.stopLoss5M}.`,
+        confidence: 94.0,
+        fiveMinExecutionGuide: `Shift to 5M chart: Enter on Key Level retest @ ₹${setup.optimalEntry5M}, tight 5M SL @ ₹${setup.stopLoss5M}. Target opposite 1H CRT @ ₹${isBullish ? oneH.high : oneH.low}.`,
         grade: 'A',
         killZoneCompliant: killZone.isHighAccuracyWindow,
-        smtConfirmed: false
+        smtConfirmed: smt.isConfirmed
       });
     }
 

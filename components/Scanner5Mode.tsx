@@ -25,6 +25,7 @@ import {
   Terminal,
   Cpu,
   Users,
+  Clock,
 } from 'lucide-react';
 import {
   NSE_UNIVERSE,
@@ -59,6 +60,7 @@ import {
   NSE_DAY_TRADER_SKILLS,
 } from '../services/csifEngineService';
 import { ScannerBar } from '../services/scanner5Service';
+import { marketHoursService, MarketHoursStatus } from '../services/marketHoursService';
 
 type Algos5Tab =
   | 'daily'
@@ -158,22 +160,27 @@ const INITIAL_ALGO_BOTS: AlgoStrategyToggle[] = [
     name: 'RSI < 30 Mean Reversion',
     code: 'ALGO-RSI30',
     rule: 'Extreme RSI14 < 30 exhaustion watch',
-    active: false,
+    active: true,
   },
 ];
 
 const ALGO_POSITIONS_KEY = 'algos5_positions_v1';
 const ALGO_LOGS_KEY = 'algos5_logs_v1';
 const ALGO_RUNNING_KEY = 'algos5_running_v1';
+const ALGO_PERM_AUTO_KEY = 'algos5_perm_auto_v1';
 const ALGO_AUTO_EXEC_KEY = 'algos5_auto_exec_v1';
 const ALGO_CYCLE_SEC_KEY = 'algos5_cycle_sec_v1';
-const ALGO_BOTS_KEY = 'algos5_bots_v1';
+const ALGO_BOTS_KEY = 'algos5_bots_v2';
 const ALGO_CAPITAL_KEY = 'algos5_capital_v1';
 const ALGO_MARKET_KEY = 'algos5_market_v1';
 
 interface DaemonStatus {
   enabled: boolean;
   autoExecute: boolean;
+  permanentAuto?: boolean;
+  lastPausedDate?: string | null;
+  marketOpen?: boolean;
+  marketStatus?: string;
   cycleSeconds: number;
   cycleCount: number;
   lastRunAt: string | null;
@@ -200,23 +207,11 @@ interface DaemonStatus {
 export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
   const [activeTab, setActiveTab] = useState<Algos5Tab>('daily');
 
-  // --- Master Algo Engine Controls (Auto-Start ON & Persisted Across Reloads) ---
-  const [algoRunning, setAlgoRunning] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(ALGO_RUNNING_KEY);
-      return saved === null ? true : saved === 'true';
-    } catch {
-      return true;
-    }
-  });
-  const [autoExecutePaper, setAutoExecutePaper] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(ALGO_AUTO_EXEC_KEY);
-      return saved === null ? true : saved === 'true';
-    } catch {
-      return true;
-    }
-  });
+  // --- Master Algo Engine Controls (Always Auto-Started on Every Load) ---
+  const [permanentAuto, setPermanentAuto] = useState<boolean>(true);
+  const [algoRunning, setAlgoRunning] = useState<boolean>(true);
+  const [autoExecutePaper, setAutoExecutePaper] = useState<boolean>(true);
+  const sessionPausedRef = useRef<boolean>(false);
   const [cycleSeconds, setCycleSeconds] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(ALGO_CYCLE_SEC_KEY));
@@ -252,6 +247,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
     }
   });
   const [daemonStatus, setDaemonStatus] = useState<DaemonStatus | null>(null);
+  const [marketHours, setMarketHours] = useState<MarketHoursStatus>(() => marketHoursService.getStatus());
   const [algoLogs, setAlgoLogs] = useState<Algo5Log[]>(() => {
     try {
       const saved = localStorage.getItem(ALGO_LOGS_KEY);
@@ -394,6 +390,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
 
   useEffect(() => {
     try {
+      localStorage.setItem(ALGO_PERM_AUTO_KEY, String(permanentAuto));
       localStorage.setItem(ALGO_RUNNING_KEY, String(algoRunning));
       localStorage.setItem(ALGO_AUTO_EXEC_KEY, String(autoExecutePaper));
       localStorage.setItem(ALGO_CYCLE_SEC_KEY, String(cycleSeconds));
@@ -406,12 +403,38 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
     } catch {
       // Ignore quota errors
     }
-  }, [algoRunning, autoExecutePaper, cycleSeconds, algoCapital, market, algoBots]);
+  }, [permanentAuto, algoRunning, autoExecutePaper, cycleSeconds, algoCapital, market, algoBots]);
+
+  useEffect(() => {
+    return marketHoursService.subscribe((status) => {
+      setMarketHours(status);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!marketHours.isOpen || marketHours.status === 'AUTO_SQUARE_OFF') {
+      setAlgoPositions((prev) => {
+        if (!prev.some((p) => p.status === 'OPEN')) return prev;
+        return prev.map((p) =>
+          p.status === 'OPEN'
+            ? {
+                ...p,
+                status: 'SQUARED_OFF',
+                exitPrice: p.entry,
+                realizedPnl: 0,
+                closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+              }
+            : p
+        );
+      });
+    }
+  }, [marketHours.isOpen, marketHours.status]);
 
   const syncDaemonConfig = useCallback(
     async (patch: {
       enabled?: boolean;
       autoExecute?: boolean;
+      permanentAuto?: boolean;
       cycleSeconds?: number;
       capital?: number;
       squareOffAll?: boolean;
@@ -442,8 +465,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
         if (!resp.ok) return;
         const data = (await resp.json()) as DaemonStatus;
         if (!active) return;
-        if (algoRunning && !data.enabled) {
-          syncDaemonConfig({ enabled: true, autoExecute: autoExecutePaper, cycleSeconds, runNow: true });
+        const shouldAutoHeal =
+          (algoRunning || (permanentAuto && !sessionPausedRef.current)) && !data.enabled;
+        if (shouldAutoHeal) {
+          if (!algoRunning && permanentAuto && !sessionPausedRef.current) {
+            setAlgoRunning(true);
+            setAutoExecutePaper(true);
+          }
+          syncDaemonConfig({
+            enabled: true,
+            autoExecute: autoExecutePaper,
+            permanentAuto,
+            cycleSeconds,
+            runNow: true,
+          });
         } else {
           setDaemonStatus(data);
         }
@@ -457,7 +492,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
       active = false;
       window.clearInterval(poll);
     };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [algoRunning, permanentAuto, autoExecutePaper, cycleSeconds, syncDaemonConfig]);
 
   const appendLog = useCallback((level: Algo5Log['level'], message: string) => {
     const entry: Algo5Log = {
@@ -650,6 +685,14 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
 
   const executeDailyAlgoSignal = useCallback(
     (row: Scanner5DailyResult, sourceLabel = 'MANUAL') => {
+      const mh = marketHoursService.getStatus();
+      if (!mh.canExecuteLiveOrders) {
+        appendLog(
+          'RISK',
+          `⛔ ${row.shortCode} blocked (${sourceLabel}): Market band hai (${mh.statusText}) — sirf NSE hours (09:15–15:15 IST) me paper trading hogi.`
+        );
+        return false;
+      }
       const alreadyOpen = positionsRef.current.some(
         (p) => p.symbol === row.symbol && p.status === 'OPEN'
       );
@@ -699,6 +742,14 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
 
   const executeOrbAlgoSignal = useCallback(
     (row: Scanner5IntradayORBResult, sourceLabel = 'MANUAL') => {
+      const mh = marketHoursService.getStatus();
+      if (!mh.canExecuteLiveOrders) {
+        appendLog(
+          'RISK',
+          `⛔ ${row.shortCode} ORB blocked (${sourceLabel}): Market band hai (${mh.statusText}) — sirf NSE hours (09:15–15:15 IST) me paper trading hogi.`
+        );
+        return false;
+      }
       if (!row.lastClose || row.rangeHigh === null || row.rangeLow === null) {
         appendLog('RISK', `${row.shortCode} ORB skipped: insufficient price/range.`);
         return false;
@@ -817,7 +868,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
         })
       );
 
-      evaluateOpenTargetsAndStops(rows, orbRows);
+      const mh = marketHoursService.getStatus();
+      if (mh.canExecuteLiveOrders) {
+        evaluateOpenTargetsAndStops(rows, orbRows);
+      }
 
       const activeBotIds = new Set(algoBots.filter((b) => b.active).map((b) => b.id));
       const matched = rows.filter(
@@ -825,10 +879,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
       );
       appendLog(
         'SIGNAL',
-        `${market} Algo cycle finished: ${matched.length} active-bot signals found across ${rows.length} symbols.`
+        `${market} Algo cycle finished: ${matched.length} active-bot signals found across ${rows.length} symbols.${mh.canExecuteLiveOrders ? '' : ' (Market closed — no paper trades placed)'}`
       );
 
-      if (algoRunning && autoExecutePaper && matched.length > 0) {
+      if (algoRunning && autoExecutePaper && mh.canExecuteLiveOrders && matched.length > 0) {
         let executedCount = 0;
         for (const candidate of matched.slice(0, 2)) {
           const ok = executeDailyAlgoSignal(candidate, 'AUTO-ALGO');
@@ -882,15 +936,18 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
           return score(b) - score(a);
         });
       setOrbRows(rows);
-      evaluateOpenTargetsAndStops(dailyRows, rows);
+      const mh = marketHoursService.getStatus();
+      if (mh.canExecuteLiveOrders) {
+        evaluateOpenTargetsAndStops(dailyRows, rows);
+      }
 
       const confirmed = rows.filter((r) => r.paperWatch);
       appendLog(
         'SIGNAL',
-        `15m ORB Algo evaluated ${orbMarket}: ${confirmed.length} volume-confirmed breakouts.`
+        `15m ORB Algo evaluated ${orbMarket}: ${confirmed.length} volume-confirmed breakouts.${mh.canExecuteLiveOrders ? '' : ' (Market closed — no paper trades placed)'}`
       );
 
-      if (algoRunning && autoExecutePaper && confirmed.length > 0) {
+      if (algoRunning && autoExecutePaper && mh.canExecuteLiveOrders && confirmed.length > 0) {
         for (const row of confirmed.slice(0, 2)) {
           executeOrbAlgoSignal(row, 'AUTO-ORB');
         }
@@ -1052,6 +1109,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
   };
 
   const handleAddManualPaperTrade = () => {
+    const mh = marketHoursService.getStatus();
+    if (!mh.canExecuteLiveOrders) {
+      appendLog('RISK', `⛔ Manual Paper Trade blocked: Market band hai (${mh.statusText}). Trading hours (09:15–15:15 IST) me hi trade karein.`);
+      return;
+    }
     if (!paperSizing.valid || paperSizing.quantity <= 0) return;
     const riskPerShare = Math.max(0.05, Number((paperEntry - paperStop).toFixed(2)));
     const target = Number((paperEntry + riskPerShare * 2.0).toFixed(2));
@@ -1078,6 +1140,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
   };
 
   const handleExecuteFromRiskGuard = () => {
+    const mh = marketHoursService.getStatus();
+    if (!mh.canExecuteLiveOrders) {
+      appendLog('RISK', `⛔ Risk-Verified Paper Trade blocked: Market band hai (${mh.statusText}). Trading hours (09:15–15:15 IST) me hi trade karein.`);
+      return;
+    }
     if (riskVerdict.verdict !== 'PASS') return;
     const sym = riskInput.symbol.trim().toUpperCase();
     const pos: Algo5Position = {
@@ -1126,7 +1193,8 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
     );
   };
 
-  const squareOffAll = () => {
+  const squareOffAll = useCallback(() => {
+    sessionPausedRef.current = true;
     setAlgoRunning(false);
     const ltpMap = new Map<string, number>();
     dailyRows.forEach((r) => r.close > 0 && ltpMap.set(r.symbol, r.close));
@@ -1149,7 +1217,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
     );
     syncDaemonConfig({ squareOffAll: true });
     appendLog('RISK', 'KILLSWITCH TRIGGERED: All open Algos 5.0 positions squared off and Auto-Loop paused.');
-  };
+  }, [dailyRows, orbRows, syncDaemonConfig, appendLog]);
+
+  useEffect(() => {
+    const onGlobalKillswitch = () => {
+      squareOffAll();
+    };
+    window.addEventListener('smc-emergency-killswitch', onGlobalKillswitch);
+    return () => window.removeEventListener('smc-emergency-killswitch', onGlobalKillswitch);
+  }, [squareOffAll]);
 
   const handleVerifyDhan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1211,19 +1287,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
           .filter((p) => p.status === 'OPEN')
           .map((p) => ({ symbol: p.symbol, estimatedMaxLoss: p.estimatedMaxLoss }));
 
+        const canTradeNow = marketHoursService.getStatus().canExecuteLiveOrders;
         const report = runCsifMultiAgentScan(bars, cleanSym, csifExchange, modeList, {
           capital: algoCapital,
           dailyRealizedPnl: -realizedLossToday,
-          executePaper: autoExecutePaper,
+          executePaper: autoExecutePaper && canTradeNow,
           existingOpenPositions: openPosSummary,
         });
         setCsifReport(report);
         appendLog(
           'SIGNAL',
-          `CSIF 7-Agent Pilot (${csifExchange}:${cleanSym}): Bias ${report.htfBias}, ${report.candidateCount} setup(s) across ${report.barCount} bars.`
+          `CSIF 7-Agent Pilot (${csifExchange}:${cleanSym}): Bias ${report.htfBias}, ${report.candidateCount} setup(s) across ${report.barCount} bars.${canTradeNow ? '' : ' (Market closed — paper order skipped)'}`
         );
 
-        if (algoRunning && autoExecutePaper && report.results.length > 0) {
+        if (algoRunning && autoExecutePaper && canTradeNow && report.results.length > 0) {
           const approved = report.results.find((r) => r.approved && r.recommendedQty > 0);
           if (approved) {
             const sig = approved.signal;
@@ -1401,6 +1478,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
             <button
               onClick={() => {
                 const next = !algoRunning;
+                sessionPausedRef.current = !next;
                 setAlgoRunning(next);
                 syncDaemonConfig({ enabled: next, runNow: next });
                 appendLog('INFO', `Algos 5.0 Loop ${next ? 'STARTED' : 'PAUSED'}.`);
@@ -1412,7 +1490,45 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
               }`}
             >
               {algoRunning ? <Play size={13} fill="currentColor" /> : <Pause size={13} fill="currentColor" />}
-              <span>{algoRunning ? 'ALGOS ACTIVE' : 'ALGOS PAUSED'}</span>
+              <span>
+                {algoRunning
+                  ? marketHours.canExecuteLiveOrders
+                    ? 'ALGOS ACTIVE (TRADING)'
+                    : 'AUTO ARMED (MARKET @ 09:15)'
+                  : 'ALGOS PAUSED'}
+              </span>
+            </button>
+
+            <button
+              onClick={() => {
+                const next = !permanentAuto;
+                setPermanentAuto(next);
+                if (next) {
+                  sessionPausedRef.current = false;
+                  setAlgoRunning(true);
+                  setAutoExecutePaper(true);
+                  syncDaemonConfig({ permanentAuto: true, enabled: true, autoExecute: true, runNow: true });
+                  runDailyScan();
+                  runIntradayScan();
+                  runCsifPilot(false);
+                } else {
+                  syncDaemonConfig({ permanentAuto: false });
+                }
+                appendLog(
+                  'INFO',
+                  next
+                    ? 'Permanent Auto LOCKED ON: Algos 5.0 will stay active automatically across reloads & restarts.'
+                    : 'Permanent Auto unlocked: Manual pause will persist across reloads.'
+                );
+              }}
+              className={`px-3 py-2 rounded-lg border font-bold transition-colors ${
+                permanentAuto
+                  ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                  : 'bg-black/5 dark:bg-slate-900 border-black/10 dark:border-slate-700 text-slate-400'
+              }`}
+              title="When ON, Algos 5.0 auto-starts on every load, server restart, and new trading day without clicking Start"
+            >
+              PERM AUTO: {permanentAuto ? 'ON' : 'OFF'}
             </button>
 
             <button
@@ -1464,9 +1580,9 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
         {/* Live Algo Metrics Row */}
         <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-mono text-slate-400">
           <span>
-            24x7 Server Daemon:{' '}
+            Server Algo Daemon (09:15–15:15 IST):{' '}
             <strong className={daemonStatus?.enabled !== false ? 'text-emerald-400' : 'text-amber-400'}>
-              {daemonStatus?.enabled !== false ? 'ACTIVE' : 'PAUSED'}
+              {daemonStatus?.enabled !== false ? (daemonStatus?.marketOpen ? 'TRADING' : 'ARMED · MKT CLOSED') : 'PAUSED'}
             </strong>
             {daemonStatus ? ` · Cycle #${daemonStatus.cycleCount}` : ''}
           </span>
@@ -1525,22 +1641,38 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
         <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/40 flex flex-wrap items-center justify-between gap-3 font-mono text-xs">
           <div className="flex items-center gap-2 text-amber-300 font-bold">
             <AlertTriangle size={16} className="text-amber-400 shrink-0" />
-            <span>Algos 5.0 Engine abhi PAUSED hai (Auto-Execution & 24×7 Daemon ruka hua hai).</span>
+            <span>Algos 5.0 Engine abhi PAUSED hai (Auto-Execution & Server Daemon ruka hua hai).</span>
           </div>
           <button
             onClick={() => {
+              sessionPausedRef.current = false;
               setAlgoRunning(true);
               setAutoExecutePaper(true);
-              syncDaemonConfig({ enabled: true, autoExecute: true, runNow: true });
+              syncDaemonConfig({ enabled: true, autoExecute: true, permanentAuto, runNow: true });
               runDailyScan();
               runIntradayScan();
-              appendLog('INFO', 'Algos 5.0 Engine & 24x7 Daemon RESUMED.');
+              appendLog('INFO', 'Algos 5.0 Engine & Server Daemon RESUMED.');
             }}
             className="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold flex items-center gap-1.5"
           >
             <Play size={13} fill="currentColor" />
             <span>Start / Resume Algos 5.0</span>
           </button>
+        </div>
+      )}
+
+      {/* Trading Hours Enforcement Banner */}
+      {!marketHours.canExecuteLiveOrders && (
+        <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 flex flex-wrap items-center justify-between gap-3 font-mono text-xs text-amber-300">
+          <div className="flex items-center gap-2 font-bold">
+            <Clock size={16} className="text-amber-400 shrink-0" />
+            <span>
+              Market Band Hai ({marketHours.statusText}): NSE hours (09:15 AM – 03:15 PM IST) ke bahar koi bhi Paper ya Live trade execute nahi hoga — Algos ARMED hain.
+            </span>
+          </div>
+          <span className="text-[11px] font-extrabold text-amber-400">
+            Next Open: {marketHours.nextOpenString}
+          </span>
         </div>
       )}
 
@@ -1793,15 +1925,19 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
                                 onClick={() => {
                                   if (!isOpen) executeDailyAlgoSignal(row, 'MANUAL');
                                 }}
-                                disabled={isOpen || row.close <= 0}
+                                disabled={isOpen || row.close <= 0 || !marketHours.canExecuteLiveOrders}
                                 className={`px-2.5 py-1 rounded text-[10px] font-extrabold transition-colors ${
                                   isOpen
                                     ? 'bg-emerald-500/20 text-emerald-300 cursor-default'
                                     : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 disabled:opacity-50'
                                 }`}
-                                title="Run Risk Guard + Size 0.5% + Execute Algo Position"
+                                title={
+                                  marketHours.canExecuteLiveOrders
+                                    ? 'Run Risk Guard + Size 0.5% + Execute Algo Position'
+                                    : 'Market Closed: Trading hours (09:15–15:15 IST) me hi paper trade execute hoga'
+                                }
                               >
-                                {isOpen ? 'OPEN' : 'EXECUTE'}
+                                {isOpen ? 'OPEN' : marketHours.canExecuteLiveOrders ? 'EXECUTE' : 'MKT CLOSED'}
                               </button>
                               <button
                                 onClick={() => {
@@ -1941,14 +2077,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
                           {actionable ? (
                             <button
                               onClick={() => !isOpen && executeOrbAlgoSignal(row, 'ORB-MANUAL')}
-                              disabled={isOpen}
-                              className={`px-2.5 py-1 rounded text-[10px] font-extrabold ${
+                              disabled={isOpen || !marketHours.canExecuteLiveOrders}
+                              className={`px-2.5 py-1 rounded text-[10px] font-extrabold disabled:opacity-50 ${
                                 isOpen
                                   ? 'bg-emerald-500/20 text-emerald-300'
                                   : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                               }`}
+                              title={marketHours.canExecuteLiveOrders ? 'Execute ORB Paper Position' : 'Market Closed (09:15–15:15 IST only)'}
                             >
-                              {isOpen ? 'OPEN' : 'EXEC ORB'}
+                              {isOpen ? 'OPEN' : marketHours.canExecuteLiveOrders ? 'EXEC ORB' : 'MKT CLOSED'}
                             </button>
                           ) : (
                             <span className="text-slate-500 text-[10px]">{row.breakoutTime || 'WAIT'}</span>
@@ -2169,10 +2306,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
 
             <button
               onClick={handleExecuteFromRiskGuard}
-              disabled={riskVerdict.verdict !== 'PASS'}
+              disabled={riskVerdict.verdict !== 'PASS' || !marketHours.canExecuteLiveOrders}
               className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs disabled:opacity-40 transition-colors"
             >
-              Execute Verified Order in Algo Ledger
+              {marketHours.canExecuteLiveOrders
+                ? 'Execute Verified Order in Algo Ledger'
+                : 'Market Closed — Trading Only in 09:15–15:15 IST'}
             </button>
 
             {riskVerdict.reasons.length > 0 && (
@@ -2261,10 +2400,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
                 </div>
                 <button
                   onClick={handleAddManualPaperTrade}
-                  disabled={!paperSizing.valid || paperSizing.quantity <= 0}
+                  disabled={!paperSizing.valid || paperSizing.quantity <= 0 || !marketHours.canExecuteLiveOrders}
                   className="px-3 py-1.5 rounded-lg bg-emerald-500 text-slate-950 font-extrabold flex items-center gap-1 disabled:opacity-50"
                 >
-                  <Plus size={13} /> Execute Paper Trade
+                  <Plus size={13} /> {marketHours.canExecuteLiveOrders ? 'Execute Paper Trade' : 'Market Closed'}
                 </button>
               </div>
 
@@ -2391,7 +2530,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = ({ darkMode }) => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-black uppercase flex items-center gap-2">
                   <Bot size={15} className="text-emerald-400" />
-                  24×7 Background Server Daemon ({daemonStatus.enabled ? 'ACTIVE' : 'PAUSED'} · Cycle #{daemonStatus.cycleCount})
+                  Background Server Algo Daemon ({daemonStatus.enabled ? (daemonStatus.marketOpen ? 'TRADING' : 'ARMED · MKT CLOSED') : 'PAUSED'} · Cycle #{daemonStatus.cycleCount})
                 </h2>
                 <button
                   onClick={() => syncDaemonConfig({ enabled: true, autoExecute: autoExecutePaper, runNow: true })}

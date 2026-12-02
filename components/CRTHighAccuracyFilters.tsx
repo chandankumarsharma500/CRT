@@ -66,7 +66,7 @@ export const CRTKillZoneView: React.FC<KillZoneProps> = ({ killZone }) => {
       type: 'PRIME_HIGH_ACCURACY',
       winRate: '85% - 92%',
       riskMultiplier: '100% (Full Size)',
-      description: 'Aggressive institutional rebalancing and delivery into HTF 50% Equilibrium and opposite liquidity extremes before cash market close.'
+      description: 'Aggressive institutional rebalancing and delivery into HTF CRT High/Low opposite liquidity extremes before cash market close.'
     }
   ];
 

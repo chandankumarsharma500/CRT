@@ -431,6 +431,9 @@ class BrokerRegistryService {
   setActiveBrokerId(id: BrokerId) {
     this.activeBrokerId = id;
     localStorage.setItem('smc_active_broker', id);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('smc-broker-change', { detail: id }));
+    }
   }
 
   getBrokerMetadata(id: BrokerId): BrokerMetadata {

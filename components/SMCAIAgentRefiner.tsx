@@ -300,8 +300,6 @@ export const SMCAIAgentRefiner: React.FC<SMCAIAgentRefinerProps> = ({
                 <div className="relative w-full h-3 bg-slate-800 rounded-full overflow-hidden mt-3">
                   <div className="absolute left-0 top-0 bottom-0 w-1/2 bg-emerald-500/30" title="Discount Zone (Buy)" />
                   <div className="absolute right-0 top-0 bottom-0 w-1/2 bg-rose-500/30" title="Premium Zone (Sell)" />
-                  {/* Equilibrium Marker */}
-                  <div className="absolute left-1/2 top-0 bottom-0 w-0.5 bg-white z-10" title="50% Equilibrium" />
                   {/* Price Indicator Pin */}
                   <div 
                     className="absolute top-0 bottom-0 w-2.5 bg-indigo-400 rounded-full shadow-[0_0_10px_#818cf8] z-20 -translate-x-1/2 transition-all duration-500"
@@ -310,9 +308,8 @@ export const SMCAIAgentRefiner: React.FC<SMCAIAgentRefinerProps> = ({
                 </div>
 
                 <div className="flex justify-between items-center text-[10px] font-mono text-slate-500 mt-2">
-                  <span className="text-emerald-400 font-bold">0% Deep Discount (₹{refinedTrade.oteMatrix.rangeLow.toLocaleString()})</span>
-                  <span className="text-slate-400">50% EQ: ₹{refinedTrade.oteMatrix.equilibrium.toLocaleString()}</span>
-                  <span className="text-rose-400 font-bold">100% Deep Premium (₹{refinedTrade.oteMatrix.rangeHigh.toLocaleString()})</span>
+                  <span className="text-emerald-400 font-bold">Range Low (₹{refinedTrade.oteMatrix.rangeLow.toLocaleString()})</span>
+                  <span className="text-rose-400 font-bold">Range High (₹{refinedTrade.oteMatrix.rangeHigh.toLocaleString()})</span>
                 </div>
                 <p className="text-[11px] text-slate-300 mt-2 italic font-sans">
                   📌 {refinedTrade.oteMatrix.zoneAction}
