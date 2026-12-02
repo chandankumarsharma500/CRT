@@ -231,6 +231,8 @@ export interface MonthlyDailyCRTResult {
   zoneLow: number | null;
   zoneHigh: number | null;
   lastCandleDate: string;
+  preSetupKeyLevel?: string;
+  videoModel?: string;
 }
 
 export interface MTFCisdRow {
@@ -246,6 +248,8 @@ export interface MTFCisdRow {
   sl: number | null;
   target3R: number | null;
   alignment: 'A+ ALIGNED' | 'CISD READY' | 'CRT SWEEP' | 'WAIT';
+  preSetupKeyLevel?: string;
+  videoModel?: string;
 }
 
 export interface IntradayStructureResult {
@@ -476,14 +480,14 @@ function confirmedPivots(values: number[], left: number, right: number, isHigh: 
 }
 
 interface EntryZone {
-  type: 'FVG' | 'IFVG' | 'OB' | 'BOB';
+  type: 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'RB';
   low: number;
   high: number;
   originIndex: number;
   availableIndex: number;
 }
 
-const ZONE_PRIORITY: Record<EntryZone['type'], number> = { FVG: 0, IFVG: 1, OB: 2, BOB: 3 };
+const ZONE_PRIORITY: Record<EntryZone['type'], number> = { FVG: 0, IFVG: 1, OB: 2, RB: 3, BOB: 4 };
 
 export function analyzeMonthlyDailyCRT(
   symbol: string,
@@ -696,6 +700,20 @@ export function analyzeMonthlyDailyCRT(
           }
         }
       }
+      // RB (Rejection Block — wick >= 35% of candle range)
+      const rbStart = Math.max(m3StartIdx, chochIndex - 15);
+      for (let j = rbStart; j <= lastIdx; j++) {
+        const b = bars[j];
+        const span = b.high - b.low;
+        if (span <= 0) continue;
+        const bodyTop = Math.max(b.open, b.close);
+        const bodyBot = Math.min(b.open, b.close);
+        if (direction === 1 && (bodyBot - b.low) / span >= 0.35) {
+          zones.push({ type: 'RB', low: b.low, high: bodyBot, originIndex: j, availableIndex: Math.max(chochIndex, j) });
+        } else if (direction === -1 && (b.high - bodyTop) / span >= 0.35) {
+          zones.push({ type: 'RB', low: bodyTop, high: b.high, originIndex: j, availableIndex: Math.max(chochIndex, j) });
+        }
+      }
 
       zones.sort(
         (a, b) =>
@@ -843,6 +861,26 @@ export function analyzeMonthlyDailyCRT(
     zoneLow,
     zoneHigh,
     lastCandleDate: toIstDateKey(bars[lastIdx].timestamp),
+    preSetupKeyLevel:
+      entryZoneType !== '—' && zoneLow !== null && zoneHigh !== null
+        ? `${entryZoneType} · ${zoneLow.toFixed(2)}–${zoneHigh.toFixed(2)}`
+        : availableZones.length > 0
+          ? availableZones.join(' / ')
+          : undefined,
+    videoModel:
+      entryZoneType === 'RB'
+        ? 'CRT + Rejection Block'
+        : entryZoneType === 'FVG'
+          ? 'CRT + Fair Value Gap'
+          : entryZoneType === 'OB'
+            ? 'CRT + Order Block'
+            : entryZoneType === 'IFVG'
+              ? 'CRT + Inversion FVG'
+              : entryZoneType === 'BOB'
+                ? 'CRT + Breaker Block'
+                : direction !== 0
+                  ? 'CRT Range Sweep'
+                  : undefined,
   };
 }
 
@@ -1040,6 +1078,20 @@ export function analyzeMTFCisdConfluence(
         ? 'CISD READY'
         : 'CRT SWEEP';
 
+    // Check Pre-Setup Key Level PD Array tapped by c2 sweep wick
+    const preArrays = detectPreSetupPDArrays(closed.slice(0, -2));
+    const targetPool = direction === 1 ? preArrays.discountArrays : preArrays.premiumArrays;
+    const sweepLow = direction === 1 ? c2.low : c1.high;
+    const sweepHigh = direction === 1 ? c1.low : c2.high;
+    const tappedArray = targetPool.find((z) => z.low <= sweepHigh && z.high >= sweepLow) || null;
+    const modelLabelMap: Record<PDArrayType, string> = {
+      RB: 'CRT + Rejection Block',
+      FVG: 'CRT + Fair Value Gap',
+      OB: 'CRT + Order Block',
+      BOB: 'CRT + Breaker Block',
+      IFVG: 'CRT + Inversion FVG',
+    };
+
     return {
       timeframe: tf,
       crtSweep,
@@ -1053,6 +1105,8 @@ export function analyzeMTFCisdConfluence(
       sl,
       target3R,
       alignment,
+      preSetupKeyLevel: tappedArray ? `${tappedArray.label} (${tappedArray.low}–${tappedArray.high})` : undefined,
+      videoModel: tappedArray ? modelLabelMap[tappedArray.type] : 'CRT Range Sweep',
     };
   });
 }
@@ -2380,4 +2434,490 @@ export function buildScanner5Alerts(
   }
   return alerts;
 }
+
+// ============================================================================
+// 12. VIDEO CRT 5-MODEL + PRE-SETUP KEY LEVELS (RB, FVG, OB, BOB, IFVG) ENGINE
+// ============================================================================
+export type PDArrayType = 'RB' | 'FVG' | 'OB' | 'BOB' | 'IFVG';
+
+export interface PDArrayZone {
+  id: string;
+  type: PDArrayType;
+  polarity: 'PREMIUM' | 'DISCOUNT';
+  label: string;
+  low: number;
+  high: number;
+  originIndex: number;
+  formedAt: string;
+  mitigated: boolean;
+}
+
+export type VideoCRTModelType =
+  | 'CRT + REJECTION BLOCK'
+  | 'CRT + FAIR VALUE GAP'
+  | 'CRT + ORDER BLOCK'
+  | 'CRT + INVERSION FVG'
+  | 'CRT + BREAKER BLOCK'
+  | 'KEY LEVELS WATCH';
+
+export interface VideoCRTAnalysisResult {
+  symbol: string;
+  name: string;
+  timeframe: '15m' | '1h' | '4h' | '1d';
+  ltp: number;
+  matchedModel: VideoCRTModelType;
+  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  phase: 'DISTRIBUTION_PHASE' | 'SWEEP_CONFIRMED' | 'KEY_LEVEL_WAIT';
+  crtHigh: number;
+  crtLow: number;
+  crtEq: number;
+  sweepPrice: number | null;
+  keyLevelZone: PDArrayZone | null;
+  premiumArrays: PDArrayZone[];
+  discountArrays: PDArrayZone[];
+  entry: number | null;
+  sl: number | null;
+  tp1Eq: number | null;
+  tp2Opposite: number | null;
+  rrRatio: string | null;
+  summary: string;
+  candles: ScannerBar[];
+  c1Idx: number | null;
+  c2Idx: number | null;
+  c3Idx: number | null;
+}
+
+export function detectPreSetupPDArrays(bars: ScannerBar[]): {
+  premiumArrays: PDArrayZone[];
+  discountArrays: PDArrayZone[];
+} {
+  const premiumArrays: PDArrayZone[] = [];
+  const discountArrays: PDArrayZone[] = [];
+  if (bars.length < 4) return { premiumArrays, discountArrays };
+
+  const lastClose = bars[bars.length - 1].close;
+  const start = Math.max(0, bars.length - 45);
+
+  for (let i = start; i < bars.length; i++) {
+    const b = bars[i];
+    const span = b.high - b.low;
+    const bodyTop = Math.max(b.open, b.close);
+    const bodyBot = Math.min(b.open, b.close);
+    const ts = `${toIstDateKey(b.timestamp)} ${toIstTimeHHMM(b.timestamp)}`;
+
+    // 1. Rejection Block (RB): significant upper/lower wick rejection >= 38% of bar range
+    if (span > 0) {
+      if ((b.high - bodyTop) / span >= 0.38) {
+        let broken = false;
+        for (let k = i + 1; k < bars.length; k++) {
+          if (bars[k].close > b.high) {
+            broken = true;
+            break;
+          }
+        }
+        if (!broken && b.high >= lastClose * 0.96) {
+          premiumArrays.push({
+            id: `RB-PREM-${i}`,
+            type: 'RB',
+            polarity: 'PREMIUM',
+            label: 'Bearish Rejection Block',
+            low: Number(bodyTop.toFixed(2)),
+            high: Number(b.high.toFixed(2)),
+            originIndex: i,
+            formedAt: ts,
+            mitigated: bars.slice(i + 1).some((x) => x.high >= bodyTop && x.close <= b.high),
+          });
+        }
+      }
+      if ((bodyBot - b.low) / span >= 0.38) {
+        let broken = false;
+        for (let k = i + 1; k < bars.length; k++) {
+          if (bars[k].close < b.low) {
+            broken = true;
+            break;
+          }
+        }
+        if (!broken && b.low <= lastClose * 1.04) {
+          discountArrays.push({
+            id: `RB-DISC-${i}`,
+            type: 'RB',
+            polarity: 'DISCOUNT',
+            label: 'Bullish Rejection Block',
+            low: Number(b.low.toFixed(2)),
+            high: Number(bodyBot.toFixed(2)),
+            originIndex: i,
+            formedAt: ts,
+            mitigated: bars.slice(i + 1).some((x) => x.low <= bodyBot && x.close >= b.low),
+          });
+        }
+      }
+    }
+
+    // 2. Fair Value Gap (FVG) & Inversion FVG (IFVG)
+    if (i >= start + 2) {
+      const a = bars[i - 2];
+      // Bullish FVG: c.low > a.high
+      if (b.low > a.high) {
+        const zLow = Number(a.high.toFixed(2));
+        const zHigh = Number(b.low.toFixed(2));
+        let invertedAt = -1;
+        for (let k = i + 1; k < bars.length; k++) {
+          if (bars[k].close < zLow) {
+            invertedAt = k;
+            break;
+          }
+        }
+        if (invertedAt === -1) {
+          discountArrays.push({
+            id: `FVG-DISC-${i}`,
+            type: 'FVG',
+            polarity: 'DISCOUNT',
+            label: 'Bullish FVG',
+            low: zLow,
+            high: zHigh,
+            originIndex: i,
+            formedAt: ts,
+            mitigated: bars.slice(i + 1).some((x) => x.low <= zHigh),
+          });
+        } else {
+          // Failed Bullish FVG flips into Bearish IFVG (Premium)
+          const stillValid = !bars.slice(invertedAt + 1).some((x) => x.close > zHigh);
+          if (stillValid) {
+            premiumArrays.push({
+              id: `IFVG-PREM-${i}`,
+              type: 'IFVG',
+              polarity: 'PREMIUM',
+              label: 'Bearish IFVG',
+              low: zLow,
+              high: zHigh,
+              originIndex: invertedAt,
+              formedAt: ts,
+              mitigated: bars.slice(invertedAt + 1).some((x) => x.high >= zLow),
+            });
+          }
+        }
+      }
+      // Bearish FVG: c.high < a.low
+      if (b.high < a.low) {
+        const zLow = Number(b.high.toFixed(2));
+        const zHigh = Number(a.low.toFixed(2));
+        let invertedAt = -1;
+        for (let k = i + 1; k < bars.length; k++) {
+          if (bars[k].close > zHigh) {
+            invertedAt = k;
+            break;
+          }
+        }
+        if (invertedAt === -1) {
+          premiumArrays.push({
+            id: `FVG-PREM-${i}`,
+            type: 'FVG',
+            polarity: 'PREMIUM',
+            label: 'Bearish FVG',
+            low: zLow,
+            high: zHigh,
+            originIndex: i,
+            formedAt: ts,
+            mitigated: bars.slice(i + 1).some((x) => x.high >= zLow),
+          });
+        } else {
+          // Failed Bearish FVG flips into Bullish IFVG (Discount)
+          const stillValid = !bars.slice(invertedAt + 1).some((x) => x.close < zLow);
+          if (stillValid) {
+            discountArrays.push({
+              id: `IFVG-DISC-${i}`,
+              type: 'IFVG',
+              polarity: 'DISCOUNT',
+              label: 'Bullish IFVG',
+              low: zLow,
+              high: zHigh,
+              originIndex: invertedAt,
+              formedAt: ts,
+              mitigated: bars.slice(invertedAt + 1).some((x) => x.low <= zHigh),
+            });
+          }
+        }
+      }
+    }
+
+    // 3. Order Block (OB) & Breaker Block (BOB)
+    if (i >= start + 1) {
+      const prev = bars[i - 1];
+      // Bullish OB: down candle followed by impulsive up move closing above prev.high
+      if (prev.close < prev.open && b.close > b.open && b.close > prev.high) {
+        const zLow = Number(prev.low.toFixed(2));
+        const zHigh = Number(prev.high.toFixed(2));
+        let brokenAt = -1;
+        for (let k = i + 1; k < bars.length; k++) {
+          if (bars[k].close < zLow) {
+            brokenAt = k;
+            break;
+          }
+        }
+        if (brokenAt === -1) {
+          discountArrays.push({
+            id: `OB-DISC-${i - 1}`,
+            type: 'OB',
+            polarity: 'DISCOUNT',
+            label: 'Bullish Order Block',
+            low: zLow,
+            high: zHigh,
+            originIndex: i - 1,
+            formedAt: ts,
+            mitigated: bars.slice(i + 1).some((x) => x.low <= zHigh),
+          });
+        } else if (!bars.slice(brokenAt + 1).some((x) => x.close > zHigh)) {
+          premiumArrays.push({
+            id: `BOB-PREM-${i - 1}`,
+            type: 'BOB',
+            polarity: 'PREMIUM',
+            label: 'Bearish Breaker Block',
+            low: zLow,
+            high: zHigh,
+            originIndex: brokenAt,
+            formedAt: ts,
+            mitigated: bars.slice(brokenAt + 1).some((x) => x.high >= zLow),
+          });
+        }
+      }
+      // Bearish OB: up candle followed by impulsive down move closing below prev.low
+      if (prev.close > prev.open && b.close < b.open && b.close < prev.low) {
+        const zLow = Number(prev.low.toFixed(2));
+        const zHigh = Number(prev.high.toFixed(2));
+        let brokenAt = -1;
+        for (let k = i + 1; k < bars.length; k++) {
+          if (bars[k].close > zHigh) {
+            brokenAt = k;
+            break;
+          }
+        }
+        if (brokenAt === -1) {
+          premiumArrays.push({
+            id: `OB-PREM-${i - 1}`,
+            type: 'OB',
+            polarity: 'PREMIUM',
+            label: 'Bearish Order Block',
+            low: zLow,
+            high: zHigh,
+            originIndex: i - 1,
+            formedAt: ts,
+            mitigated: bars.slice(i + 1).some((x) => x.high >= zLow),
+          });
+        } else if (!bars.slice(brokenAt + 1).some((x) => x.close < zLow)) {
+          discountArrays.push({
+            id: `BOB-DISC-${i - 1}`,
+            type: 'BOB',
+            polarity: 'DISCOUNT',
+            label: 'Bullish Breaker Block',
+            low: zLow,
+            high: zHigh,
+            originIndex: brokenAt,
+            formedAt: ts,
+            mitigated: bars.slice(brokenAt + 1).some((x) => x.low <= zHigh),
+          });
+        }
+      }
+    }
+  }
+
+  // Keep freshest zones per PD type
+  const dedupFresh = (list: PDArrayZone[]) =>
+    list.sort((a, b) => b.originIndex - a.originIndex).slice(0, 8);
+
+  return {
+    premiumArrays: dedupFresh(premiumArrays),
+    discountArrays: dedupFresh(discountArrays),
+  };
+}
+
+export function analyzeVideoCRTSetup(
+  symbol: string,
+  name: string,
+  timeframe: '15m' | '1h' | '4h' | '1d',
+  rawBars: ScannerBar[]
+): VideoCRTAnalysisResult {
+  const sorted = [...rawBars].sort((a, b) => a.timestamp - b.timestamp);
+  const bars = timeframe === '4h' ? resampleBars(sorted, 4 * 3600 * 1000) : sorted;
+  const closed = bars.length > 2 ? bars.slice(0, -1) : bars;
+  const ltp = Number((bars[bars.length - 1]?.close ?? 0).toFixed(2));
+
+  if (closed.length < 6) {
+    return {
+      symbol,
+      name,
+      timeframe,
+      ltp,
+      matchedModel: 'KEY LEVELS WATCH',
+      direction: 'NEUTRAL',
+      phase: 'KEY_LEVEL_WAIT',
+      crtHigh: ltp,
+      crtLow: ltp,
+      crtEq: ltp,
+      sweepPrice: null,
+      keyLevelZone: null,
+      premiumArrays: [],
+      discountArrays: [],
+      entry: null,
+      sl: null,
+      tp1Eq: null,
+      tp2Opposite: null,
+      rrRatio: null,
+      summary: 'Insufficient closed candles for CRT Key-Level inspection.',
+      candles: bars.slice(-16),
+      c1Idx: null,
+      c2Idx: null,
+      c3Idx: null,
+    };
+  }
+
+  const modelMap: Record<PDArrayType, VideoCRTModelType> = {
+    RB: 'CRT + REJECTION BLOCK',
+    FVG: 'CRT + FAIR VALUE GAP',
+    OB: 'CRT + ORDER BLOCK',
+    IFVG: 'CRT + INVERSION FVG',
+    BOB: 'CRT + BREAKER BLOCK',
+  };
+
+  // Search most recent 6 closed candle pairs for an active CRT Sweep into a Pre-Setup Key Level
+  let bestMatch: {
+    c1Pos: number;
+    c2Pos: number;
+    c3Pos: number | null;
+    dir: 'BULLISH' | 'BEARISH';
+    zone: PDArrayZone | null;
+    prems: PDArrayZone[];
+    discs: PDArrayZone[];
+  } | null = null;
+
+  for (let c2Pos = closed.length - 1; c2Pos >= Math.max(4, closed.length - 6); c2Pos--) {
+    const c1Pos = c2Pos - 1;
+    const c1 = closed[c1Pos];
+    const c2 = closed[c2Pos];
+    const bullSweep = c2.low < c1.low && c2.close > c1.low && c2.close < c1.high;
+    const bearSweep = c2.high > c1.high && c2.close < c1.high && c2.close > c1.low;
+    if (!bullSweep && !bearSweep) continue;
+
+    const dir: 'BULLISH' | 'BEARISH' = bullSweep ? 'BULLISH' : 'BEARISH';
+    const pre = detectPreSetupPDArrays(closed.slice(0, c1Pos));
+    const pool = dir === 'BULLISH' ? pre.discountArrays : pre.premiumArrays;
+    const sweepLow = dir === 'BULLISH' ? c2.low : c1.high;
+    const sweepHigh = dir === 'BULLISH' ? c1.low : c2.high;
+    const tapped =
+      pool.find((z) => z.low <= sweepHigh && z.high >= sweepLow) ||
+      pool.find((z) => Math.abs((z.low + z.high) / 2 - (dir === 'BULLISH' ? c2.low : c2.high)) / Math.max(1, ltp) <= 0.008) ||
+      null;
+    const c3Pos = c2Pos + 1 < closed.length ? c2Pos + 1 : null;
+
+    bestMatch = {
+      c1Pos,
+      c2Pos,
+      c3Pos,
+      dir,
+      zone: tapped,
+      prems: pre.premiumArrays,
+      discs: pre.discountArrays,
+    };
+    if (tapped) break;
+  }
+
+  const displaySliceStart = Math.max(0, bars.length - 16);
+  const candles = bars.slice(displaySliceStart);
+
+  if (!bestMatch) {
+    const latestC1 = closed[closed.length - 1];
+    const preAll = detectPreSetupPDArrays(closed.slice(0, -1));
+    const crtHigh = Number(latestC1.high.toFixed(2));
+    const crtLow = Number(latestC1.low.toFixed(2));
+    const crtEq = Number(((crtHigh + crtLow) / 2).toFixed(2));
+    return {
+      symbol,
+      name,
+      timeframe,
+      ltp,
+      matchedModel: 'KEY LEVELS WATCH',
+      direction: 'NEUTRAL',
+      phase: 'KEY_LEVEL_WAIT',
+      crtHigh,
+      crtLow,
+      crtEq,
+      sweepPrice: null,
+      keyLevelZone: preAll.premiumArrays[0] || preAll.discountArrays[0] || null,
+      premiumArrays: preAll.premiumArrays,
+      discountArrays: preAll.discountArrays,
+      entry: null,
+      sl: null,
+      tp1Eq: crtEq,
+      tp2Opposite: null,
+      rrRatio: null,
+      summary: `Pre-setup PD Arrays mapped (${preAll.premiumArrays.length} Premium / ${preAll.discountArrays.length} Discount). Watching CRT High ${crtHigh} or Low ${crtLow} sweep.`,
+      candles,
+      c1Idx: closed.length - 1 >= displaySliceStart ? closed.length - 1 - displaySliceStart : null,
+      c2Idx: null,
+      c3Idx: null,
+    };
+  }
+
+  const c1 = closed[bestMatch.c1Pos];
+  const c2 = closed[bestMatch.c2Pos];
+  const c3 = bestMatch.c3Pos !== null ? closed[bestMatch.c3Pos] : null;
+  const crtHigh = Number(c1.high.toFixed(2));
+  const crtLow = Number(c1.low.toFixed(2));
+  const crtEq = Number(((crtHigh + crtLow) / 2).toFixed(2));
+  const isBull = bestMatch.dir === 'BULLISH';
+
+  const sweepPrice = Number((isBull ? c2.low : c2.high).toFixed(2));
+  const entry = Number(c2.close.toFixed(2));
+  const sl = sweepPrice;
+  const tp2Opposite = isBull ? crtHigh : crtLow;
+  const risk = Math.abs(entry - sl);
+  const reward = Math.abs(tp2Opposite - entry);
+  const rrRatio = risk > 0 ? `1:${(reward / risk).toFixed(2)}` : null;
+
+  const isDistributing =
+    c3 !== null
+      ? isBull
+        ? c3.close > c2.close || ltp > crtEq
+        : c3.close < c2.close || ltp < crtEq
+      : isBull
+        ? ltp > c2.close
+        : ltp < c2.close;
+
+  const matchedModel: VideoCRTModelType = bestMatch.zone
+    ? modelMap[bestMatch.zone.type]
+    : 'KEY LEVELS WATCH';
+
+  const zoneText = bestMatch.zone
+    ? `${bestMatch.zone.label} (${bestMatch.zone.low}–${bestMatch.zone.high})`
+    : `${isBull ? 'Discount' : 'Premium'} Key Zone`;
+
+  return {
+    symbol,
+    name,
+    timeframe,
+    ltp,
+    matchedModel,
+    direction: bestMatch.dir,
+    phase: isDistributing ? 'DISTRIBUTION_PHASE' : 'SWEEP_CONFIRMED',
+    crtHigh,
+    crtLow,
+    crtEq,
+    sweepPrice,
+    keyLevelZone: bestMatch.zone,
+    premiumArrays: bestMatch.prems,
+    discountArrays: bestMatch.discs,
+    entry,
+    sl,
+    tp1Eq: crtEq,
+    tp2Opposite,
+    rrRatio,
+    summary: isBull
+      ? `CRT Low (${crtLow}) swept to ${sweepPrice} into ${zoneText} & closed inside → Distribution toward CRT High (${crtHigh}).`
+      : `CRT High (${crtHigh}) swept to ${sweepPrice} into ${zoneText} & closed inside → Distribution toward CRT Low (${crtLow}).`,
+    candles,
+    c1Idx: bestMatch.c1Pos >= displaySliceStart ? bestMatch.c1Pos - displaySliceStart : null,
+    c2Idx: bestMatch.c2Pos >= displaySliceStart ? bestMatch.c2Pos - displaySliceStart : null,
+    c3Idx: bestMatch.c3Pos !== null && bestMatch.c3Pos >= displaySliceStart ? bestMatch.c3Pos - displaySliceStart : null,
+  };
+}
+
 

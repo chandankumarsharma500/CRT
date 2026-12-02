@@ -76,13 +76,14 @@ export class CRTLogic {
     const killZone = this.computeKillZoneStatus();
     const smtDivergence = this.computeSMTDivergence(profile.symbol, confluentBias, typedMarkings);
     
-    // Quantum Core Structures (IFVG, FVG, OB, BOB)
+    // Quantum Core Structures (IFVG, FVG, OB, BOB, RB)
     const assetQuantumStructure = QuantumCoreLogic.getAssetQuantumStructures(profile.symbol, currentPrice);
     const quantumCore = {
       fvgCount: assetQuantumStructure.fvg.length,
       ifvgCount: assetQuantumStructure.ifvg.length,
       obCount: assetQuantumStructure.ob.length,
       bobCount: assetQuantumStructure.bob.length,
+      rbCount: assetQuantumStructure.rb.length,
       accuracyBoost: assetQuantumStructure.quantumAccuracyBoost,
       highestConfluenceZone: assetQuantumStructure.highestConfluenceZone,
       confluenceDescription: assetQuantumStructure.confluenceDescription
@@ -332,19 +333,21 @@ export class CRTLogic {
     // 5. 5M Displacement & FVG (max 15 pts)
     const displacementPoints = marking.displacementMetrics?.displacementQuality === 'INSTITUTIONAL_URGENCY' ? 15 : 10;
 
-    // 6. Quantum Core Confluence: IFVG, FVG, OB, BOB (max 15 pts)
+    // 6. Quantum Core Confluence: IFVG, FVG, OB, BOB, RB (max 15 pts)
     let quantumCorePoints = 8; // base baseline
     if (quantumStructure) {
-      let qp = 4;
-      if (quantumStructure.ifvg.length > 0) qp += 4; // Inversion FVG confirms structural polarity
+      let qp = 3;
+      if (quantumStructure.ifvg.length > 0) qp += 3; // Inversion FVG confirms structural polarity
       if (quantumStructure.bob.length > 0) qp += 3;  // Breaker Order Block confirmed
+      if (quantumStructure.rb.length > 0) qp += 2;   // Rejection Block wick reaction
       if (quantumStructure.ob.length > 0) qp += 2;   // Standard OB
       if (quantumStructure.fvg.length > 0) qp += 2;  // Imbalance FVG
       quantumCorePoints = Math.min(15, qp);
     } else if (marking.quantumStructures) {
-      let qp = 4;
-      if (marking.quantumStructures.ifvgCount > 0) qp += 4;
+      let qp = 3;
+      if (marking.quantumStructures.ifvgCount > 0) qp += 3;
       if (marking.quantumStructures.bobCount > 0) qp += 3;
+      if ((marking.quantumStructures.rbCount ?? 0) > 0) qp += 2;
       if (marking.quantumStructures.obCount > 0) qp += 2;
       if (marking.quantumStructures.fvgCount > 0) qp += 2;
       quantumCorePoints = Math.min(15, qp);
@@ -557,13 +560,14 @@ export class CRTLogic {
       isConfirmed: state === 'HIGH_SWEPT' || state === 'LOW_SWEPT'
     };
 
-    // Calculate Quantum Core Structural Confluence (IFVG, FVG, OB, BOB)
+    // Calculate Quantum Core Structural Confluence (IFVG, FVG, OB, BOB, RB)
     const quantumStructure = QuantumCoreLogic.getAssetQuantumStructures(profile.symbol, currentPrice);
     const quantumStructures = {
       fvgCount: quantumStructure.fvg.length,
       ifvgCount: quantumStructure.ifvg.length,
       obCount: quantumStructure.ob.length,
       bobCount: quantumStructure.bob.length,
+      rbCount: quantumStructure.rb.length,
       accuracyBoost: quantumStructure.quantumAccuracyBoost,
       highestConfluencePattern: quantumStructure.highestConfluenceZone?.pattern as any
     };
@@ -718,14 +722,14 @@ export class CRTLogic {
           },
           {
             step: 4,
-            title: '5M Sniper Entry at 50% CE',
-            description: `Place Limit Sell at ₹${fvgCE.toLocaleString()} (FVG Consequent Encroachment) with tight SL ₹${stopLoss5M.toLocaleString()}.`,
+            title: '5M Sniper Entry on Reclaim',
+            description: `Place Limit Sell at ₹${fvgCE.toLocaleString()} with tight SL ₹${stopLoss5M.toLocaleString()}.`,
             completed: false
           },
           {
             step: 5,
-            title: 'HTF Equilibrium Target (50% EQ)',
-            description: `Book 50% partial profit at ₹${equilibrium.toLocaleString()} and trail SL to breakeven for final run to ₹${low.toLocaleString()}.`,
+            title: 'Opposite CRT Low Target',
+            description: `Ride Distribution Phase directly to opposite CRT Low at ₹${low.toLocaleString()}.`,
             completed: false
           }
         ]
@@ -787,14 +791,14 @@ export class CRTLogic {
           },
           {
             step: 4,
-            title: '5M Sniper Entry at 50% CE',
-            description: `Place Limit Buy at ₹${fvgCE.toLocaleString()} (FVG Consequent Encroachment) with tight SL ₹${stopLoss5M.toLocaleString()}.`,
+            title: '5M Sniper Entry on Reclaim',
+            description: `Place Limit Buy at ₹${fvgCE.toLocaleString()} with tight SL ₹${stopLoss5M.toLocaleString()}.`,
             completed: false
           },
           {
             step: 5,
-            title: 'HTF Equilibrium Target (50% EQ)',
-            description: `Book 50% partial profit at ₹${equilibrium.toLocaleString()} and trail SL to breakeven for final run to ₹${high.toLocaleString()}.`,
+            title: 'Opposite CRT High Target',
+            description: `Ride Distribution Phase directly to opposite CRT High at ₹${high.toLocaleString()}.`,
             completed: false
           }
         ]
@@ -825,7 +829,7 @@ export class CRTLogic {
         tp2: setup.tp2OppositeLiquidityHTF,
         riskReward: Number((setup.rewardPoints2 / Math.max(1, setup.riskPoints5M)).toFixed(2)),
         confidence: 96.5,
-        fiveMinExecutionGuide: `Shift to 5M chart: Wait for 5M MSS break below ₹${setup.fiveMinMSSLevel}. Enter Limit Short on 5M FVG CE @ ₹${setup.optimalEntry5M}, Stop Loss @ ₹${setup.stopLoss5M} (Risk: ${setup.riskPoints5M} pts). Book TP1 @ ₹${setup.tp1EquilibriumHTF} (50% DEQ).`,
+        fiveMinExecutionGuide: `Shift to 5M chart: Wait for 5M MSS break below ₹${setup.fiveMinMSSLevel}. Enter Limit Short @ ₹${setup.optimalEntry5M}, Stop Loss @ ₹${setup.stopLoss5M} (Risk: ${setup.riskPoints5M} pts). Target opposite CRT Low @ ₹${setup.tp2OppositeLiquidityHTF}.`,
         grade: d.qualityScore?.grade === 'A+' ? 'A+' : 'A',
         killZoneCompliant: killZone.isHighAccuracyWindow,
         smtConfirmed: smt.isConfirmed
@@ -839,11 +843,11 @@ export class CRTLogic {
         description: `PDL (${d.low}) Sell-Side Liquidity purged. 5-Minute timeframe triggered for precision spring long entry.`,
         entry: setup.optimalEntry5M,
         stopLoss: setup.stopLoss5M,
-        tp1: setup.tp1EquilibriumHTF,
+        tp1: setup.tp2OppositeLiquidityHTF,
         tp2: setup.tp2OppositeLiquidityHTF,
         riskReward: Number((setup.rewardPoints2 / Math.max(1, setup.riskPoints5M)).toFixed(2)),
         confidence: 97.0,
-        fiveMinExecutionGuide: `Shift to 5M chart: Wait for 5M MSS break above ₹${setup.fiveMinMSSLevel}. Enter Limit Long on 5M FVG CE @ ₹${setup.optimalEntry5M}, Stop Loss @ ₹${setup.stopLoss5M} (Risk: ${setup.riskPoints5M} pts). Book TP1 @ ₹${setup.tp1EquilibriumHTF} (50% DEQ).`,
+        fiveMinExecutionGuide: `Shift to 5M chart: Wait for 5M MSS break above ₹${setup.fiveMinMSSLevel}. Enter Limit Long @ ₹${setup.optimalEntry5M}, Stop Loss @ ₹${setup.stopLoss5M} (Risk: ${setup.riskPoints5M} pts). Target opposite CRT High @ ₹${setup.tp2OppositeLiquidityHTF}.`,
         grade: d.qualityScore?.grade === 'A+' ? 'A+' : 'A',
         killZoneCompliant: killZone.isHighAccuracyWindow,
         smtConfirmed: smt.isConfirmed
@@ -861,11 +865,11 @@ export class CRTLogic {
         description: `Previous 4H Low (${fourH.low}) Sell-Side Liquidity swept into Discount. 5M sniper execution active.`,
         entry: setup.optimalEntry5M,
         stopLoss: setup.stopLoss5M,
-        tp1: setup.tp1EquilibriumHTF,
+        tp1: setup.tp2OppositeLiquidityHTF,
         tp2: setup.tp2OppositeLiquidityHTF,
         riskReward: Number((setup.rewardPoints2 / Math.max(1, setup.riskPoints5M)).toFixed(2)),
         confidence: 96.8,
-        fiveMinExecutionGuide: `Shift to 5M chart: Enter at 5M FVG @ ₹${setup.optimalEntry5M}, Stop Loss @ ₹${setup.stopLoss5M}. Target 4H EQ @ ₹${setup.tp1EquilibriumHTF}.`,
+        fiveMinExecutionGuide: `Shift to 5M chart: Enter on 5M FVG @ ₹${setup.optimalEntry5M}, Stop Loss @ ₹${setup.stopLoss5M}. Target opposite 4H CRT High @ ₹${setup.tp2OppositeLiquidityHTF}.`,
         grade: fourH.qualityScore?.grade === 'A+' ? 'A+' : 'A',
         killZoneCompliant: killZone.isHighAccuracyWindow,
         smtConfirmed: smt.isConfirmed

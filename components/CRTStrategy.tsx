@@ -104,7 +104,7 @@ export const CRTStrategy: React.FC = () => {
                 </h1>
               </div>
               <p className="text-xs lg:text-sm text-slate-400 mt-1 max-w-2xl leading-relaxed">
-                Institutional Multi-Timeframe Liquidity Sweeps (Monthly, Weekly, Daily, 4H, 1H) with <strong className="text-emerald-400 font-bold">5-Minute (5M) Precision Execution</strong>, MSS confirmation, 5M FVG mitigation, and 50% Equilibrium scaling.
+                Pre-Setup Key Levels (<strong className="text-indigo-300">RB, FVG, OB, Breaker, IFVG</strong>) + Candle Range Sweeps across Monthly, Weekly, Daily, 4H, 1H with <strong className="text-emerald-400 font-bold">5-Minute Distribution Execution</strong>.
               </p>
             </div>
           </div>
@@ -219,7 +219,7 @@ export const CRTStrategy: React.FC = () => {
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            <BookOpen size={14} className="text-amber-300 animate-pulse" /> 📖 CRT PDF Master Strategy (9-Step Model)
+            <BookOpen size={14} className="text-amber-300" /> CRT 5-Model &amp; Key Levels
           </button>
           <button
             onClick={() => setActiveTab('FIVE_MIN_SNIPER')}
@@ -239,7 +239,7 @@ export const CRTStrategy: React.FC = () => {
                 : 'text-slate-400 hover:text-white'
             }`}
           >
-            <Cpu size={14} className="text-indigo-400" /> Quantum Core (IFVG/OB)
+            <Cpu size={14} className="text-indigo-400" /> Key Levels (5 PD Arrays)
           </button>
           <button
             onClick={() => setActiveTab('QUALITY_GRADER')}
@@ -419,13 +419,13 @@ export const CRTStrategy: React.FC = () => {
                 </div>
 
                 {/* 5M Sniper Order Box */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mt-6">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-6">
                   <div className="bg-slate-950/80 border border-indigo-500/30 p-4 rounded-2xl">
                     <span className="text-[10px] uppercase font-bold text-indigo-400 block mb-1">5M Limit Entry</span>
                     <div className="text-lg font-black font-mono text-white">
                       ₹{active5MSetup.optimalEntry5M.toLocaleString()}
                     </div>
-                    <span className="text-[9px] text-slate-500 block mt-0.5">5M FVG 50% CE</span>
+                    <span className="text-[9px] text-slate-500 block mt-0.5">5M FVG Entry Zone</span>
                   </div>
 
                   <div className="bg-slate-950/80 border border-rose-500/30 p-4 rounded-2xl">
@@ -436,16 +436,8 @@ export const CRTStrategy: React.FC = () => {
                     <span className="text-[9px] text-slate-500 block mt-0.5">Risk: {active5MSetup.riskPoints5M} pts</span>
                   </div>
 
-                  <div className="bg-slate-950/80 border border-amber-500/30 p-4 rounded-2xl">
-                    <span className="text-[10px] uppercase font-bold text-amber-400 block mb-1">TP1: HTF 50% EQ</span>
-                    <div className="text-lg font-black font-mono text-amber-400">
-                      ₹{active5MSetup.tp1EquilibriumHTF.toLocaleString()}
-                    </div>
-                    <span className="text-[9px] text-emerald-400 font-mono block mt-0.5">+{active5MSetup.rewardPoints1} pts (Book 50%)</span>
-                  </div>
-
                   <div className="bg-slate-950/80 border border-emerald-500/30 p-4 rounded-2xl">
-                    <span className="text-[10px] uppercase font-bold text-emerald-400 block mb-1">TP2: Opposite Liquidity</span>
+                    <span className="text-[10px] uppercase font-bold text-emerald-400 block mb-1">Target: Opposite CRT Extreme</span>
                     <div className="text-lg font-black font-mono text-emerald-400">
                       ₹{active5MSetup.tp2OppositeLiquidityHTF.toLocaleString()}
                     </div>
@@ -497,7 +489,7 @@ export const CRTStrategy: React.FC = () => {
                         HTF EXPANSION
                       </div>
                       <p className="text-[11px] text-slate-400 leading-tight">
-                        Aggressive run towards HTF 50% Equilibrium and opposite liquidity pool.
+                        Aggressive distribution directly toward opposite CRT High/Low liquidity pool.
                       </p>
                     </div>
                   </div>
@@ -515,7 +507,7 @@ export const CRTStrategy: React.FC = () => {
                     </div>
                   </div>
                   <div className="text-slate-400 text-[11px] font-mono">
-                    Consequent Encroachment (50% CE): <strong className="text-emerald-400">₹{active5MSetup.fiveMinFVG.consequentEncroachment.toLocaleString()}</strong>
+                    Refined Entry Zone: <strong className="text-emerald-400">₹{active5MSetup.fiveMinFVG.consequentEncroachment.toLocaleString()}</strong>
                   </div>
                 </div>
               </div>
@@ -924,7 +916,7 @@ export const CRTStrategy: React.FC = () => {
 
                   {/* Level Metrics */}
                   <div className="flex flex-col items-end gap-3">
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-slate-950/80 p-4 rounded-2xl border border-slate-800">
+                    <div className="grid grid-cols-3 gap-3 bg-slate-950/80 p-4 rounded-2xl border border-slate-800">
                       <div>
                         <span className="text-[9px] uppercase font-bold text-slate-500 block">5M Limit Entry</span>
                         <span className="font-mono text-sm font-bold text-white">₹{signal.entry.toLocaleString()}</span>
@@ -934,12 +926,8 @@ export const CRTStrategy: React.FC = () => {
                         <span className="font-mono text-sm font-bold text-rose-400">₹{signal.stopLoss.toLocaleString()}</span>
                       </div>
                       <div>
-                        <span className="text-[9px] uppercase font-bold text-emerald-400 block">TP1 (50% EQ)</span>
-                        <span className="font-mono text-sm font-bold text-emerald-400">₹{signal.tp1.toLocaleString()}</span>
-                      </div>
-                      <div>
-                        <span className="text-[9px] uppercase font-bold text-indigo-400 block">TP2 (Range Ext.)</span>
-                        <span className="font-mono text-sm font-bold text-indigo-400">₹{signal.tp2.toLocaleString()}</span>
+                        <span className="text-[9px] uppercase font-bold text-emerald-400 block">CRT Target</span>
+                        <span className="font-mono text-sm font-bold text-emerald-400">₹{signal.tp2.toLocaleString()}</span>
                       </div>
                     </div>
 
@@ -979,7 +967,6 @@ export const CRTStrategy: React.FC = () => {
                 <tr>
                   <th className="px-6 py-4">Timeframe</th>
                   <th className="px-6 py-4">Candle Range (High - Low)</th>
-                  <th className="px-6 py-4">50% Equilibrium (EQ)</th>
                   <th className="px-6 py-4">Current Zone</th>
                   <th className="px-6 py-4">Sweep Status</th>
                   <th className="px-6 py-4">CRT Bias</th>
@@ -1001,9 +988,6 @@ export const CRTStrategy: React.FC = () => {
                       <td className="px-6 py-4 text-slate-300">
                         {m.high.toLocaleString()} - {m.low.toLocaleString()}
                         <span className="text-[10px] text-slate-500 ml-1">({m.rangeSpan} pts)</span>
-                      </td>
-                      <td className="px-6 py-4 text-amber-400 font-bold">
-                        {m.equilibrium.toLocaleString()}
                       </td>
                       <td className="px-6 py-4">
                         <span className={`px-2 py-1 rounded text-[10px] font-bold ${
@@ -1079,7 +1063,7 @@ export const CRTStrategy: React.FC = () => {
               </li>
               <li className="bg-slate-950/60 p-3 rounded-xl border border-slate-800">
                 <strong className="text-amber-400 block mb-1">3. Sniper Risk-to-Reward:</strong>
-                Enter limit order on 5M FVG Consequent Encroachment (50% CE) with tight 5M SL. Scale 50% partials at HTF 50% Equilibrium (EQ) and ride runner to opposite extreme!
+                Enter limit order after Key Level sweep &amp; 5M MSS with tight wick SL and target opposite CRT High/Low directly!
               </li>
             </ul>
           </div>
@@ -1143,14 +1127,6 @@ const CRTCandleCard: React.FC<CRTCandleCardProps> = ({ marking, currentPrice, on
             <div className="absolute top-0 inset-x-0 h-1/2 bg-rose-500/5" title="Premium Zone" />
             <div className="absolute bottom-0 inset-x-0 h-1/2 bg-emerald-500/5" title="Discount Zone" />
 
-            {/* 50% Equilibrium Line */}
-            <div className="absolute top-1/2 inset-x-0 border-b border-dashed border-amber-500/80 z-10 flex items-center justify-between px-3">
-              <span className="text-[9px] font-bold font-mono text-amber-400 bg-slate-950/90 px-1.5 py-0.5 rounded">
-                50% EQ: ₹{marking.equilibrium.toLocaleString()}
-              </span>
-              <span className="text-[8px] uppercase tracking-widest text-amber-500/80">Equilibrium</span>
-            </div>
-
             {/* Candle Open Marker */}
             <div 
               className="absolute inset-x-0 border-b border-slate-500/50 z-10" 
@@ -1210,9 +1186,9 @@ const CRTCandleCard: React.FC<CRTCandleCardProps> = ({ marking, currentPrice, on
       {/* Target Preview & 5M Button */}
       <div className="mt-4 pt-4 border-t border-slate-800 flex items-center justify-between text-[11px]">
         <div>
-          <span className="text-slate-500 block text-[9px]">50% EQ Target:</span>
+          <span className="text-slate-500 block text-[9px]">CRT Opposite Target:</span>
           <span className="font-mono font-bold text-indigo-400">
-            ₹{marking.target1.toLocaleString()}
+            ₹{marking.target2.toLocaleString()}
           </span>
         </div>
         {onSelect5M && (

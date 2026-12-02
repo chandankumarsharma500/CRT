@@ -46,7 +46,7 @@ export interface IndexMarketData {
 export interface SMCZone {
     id: string;
     symbol: string;
-    pattern: 'FVG' | 'IFVG' | 'OB' | 'BOB';
+    pattern: 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'RB';
     trend: Trend;
     timeframe: 'DAILY' | 'WEEKLY' | 'INTRADAY';
     top: number;
@@ -267,7 +267,7 @@ export interface MobileBackendConfig {
 
 export type TimeFrame = 'DAILY' | 'WEEKLY' | 'INTRADAY';
 
-export type SMCPatternType = 'FVG' | 'IFVG' | 'OB' | 'BOB';
+export type SMCPatternType = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'RB';
 
 // CRT (Candle Range Theory) Strategy Types
 export type CRTTimeframe = 'MONTHLY' | 'WEEKLY' | 'DAILY' | '4H' | '1H';
@@ -424,14 +424,15 @@ export interface CRTCandleMarking {
   sweepValidation: SweepValidation;
   qualityScore: InstitutionalQualityScore;
   displacementMetrics: FiveMinDisplacementMetrics;
-  // Quantum Core Structural Confluence (IFVG, FVG, OB, BOB)
+  // Quantum Core Structural Confluence (IFVG, FVG, OB, BOB, RB)
   quantumStructures?: {
     fvgCount: number;
     ifvgCount: number;
     obCount: number;
     bobCount: number;
+    rbCount?: number;
     accuracyBoost: number;
-    highestConfluencePattern?: 'IFVG' | 'FVG' | 'OB' | 'BOB';
+    highestConfluencePattern?: 'IFVG' | 'FVG' | 'OB' | 'BOB' | 'RB';
   };
   // 5-Minute Sniper Entry Plan for this timeframe
   fiveMinSetup: FiveMinExecutionModel;
@@ -451,6 +452,7 @@ export interface CRTMultiTFAnalysis {
     ifvgCount: number;
     obCount: number;
     bobCount: number;
+    rbCount?: number;
     accuracyBoost: number;
     highestConfluenceZone?: SMCZone;
     confluenceDescription: string;

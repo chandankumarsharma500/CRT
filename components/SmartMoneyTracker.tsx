@@ -27,6 +27,7 @@ import { yahooFinanceService, YahooQuote } from '../services/yahooFinanceService
 const getBadgeColor = (pattern: SMCPatternType, trend: Trend) => {
   if (pattern === 'IFVG') return 'bg-purple-500/20 text-purple-400 border-purple-500/40';
   if (pattern === 'BOB') return 'bg-orange-500/20 text-orange-400 border-orange-500/40';
+  if (pattern === 'RB') return 'bg-amber-500/20 text-amber-400 border-amber-500/40';
   
   if (trend === 'Bullish') return 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40';
   return 'bg-rose-500/20 text-rose-400 border-rose-500/40';
@@ -50,6 +51,7 @@ const PatternBadge: React.FC<{ zone: SMCZone }> = ({ zone }) => (
     </div>
     {zone.pattern === 'IFVG' && <span className="text-[10px] mt-1 font-semibold italic opacity-90 text-purple-300">Inversion Flip</span>}
     {zone.pattern === 'BOB' && <span className="text-[10px] mt-1 font-semibold italic opacity-90 text-orange-300">Breaker Block</span>}
+    {zone.pattern === 'RB' && <span className="text-[10px] mt-1 font-semibold italic opacity-90 text-amber-300">Rejection Block</span>}
   </div>
 );
 

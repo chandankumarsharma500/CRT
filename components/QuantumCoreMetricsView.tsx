@@ -23,6 +23,7 @@ interface QuantumCoreMetricsViewProps {
     ifvgCount: number;
     obCount: number;
     bobCount: number;
+    rbCount?: number;
     accuracyBoost: number;
     highestConfluenceZone?: SMCZone;
     confluenceDescription: string;
@@ -43,6 +44,7 @@ export const QuantumCoreMetricsView: React.FC<QuantumCoreMetricsViewProps> = ({
   const ifvgCount = quantumCore?.ifvgCount ?? structures.ifvg.length;
   const obCount = quantumCore?.obCount ?? structures.ob.length;
   const bobCount = quantumCore?.bobCount ?? structures.bob.length;
+  const rbCount = quantumCore?.rbCount ?? structures.rb.length;
   const accuracyBoost = quantumCore?.accuracyBoost ?? structures.quantumAccuracyBoost;
   const highestZone = quantumCore?.highestConfluenceZone ?? structures.highestConfluenceZone;
   const description = quantumCore?.confluenceDescription ?? structures.confluenceDescription;
@@ -73,7 +75,7 @@ export const QuantumCoreMetricsView: React.FC<QuantumCoreMetricsViewProps> = ({
                 Quantum Core SMC Structure Detection
               </h2>
               <p className="text-xs text-slate-400 mt-1 max-w-2xl leading-relaxed">
-                Scans 4 proprietary structural pillars: Inversion Fair Value Gaps (<strong>IFVG</strong>), Standard Imbalance Gaps (<strong>FVG</strong>), Order Blocks (<strong>OB</strong>), and Breaker Order Blocks (<strong>BOB</strong>) for unmatched 5M confluence accuracy.
+                Scans all 5 CRT Key-Level PD Arrays: Inversion Fair Value Gaps (<strong>IFVG</strong>), Standard Gaps (<strong>FVG</strong>), Order Blocks (<strong>OB</strong>), Breaker Blocks (<strong>BOB</strong>), and Wick Rejection Blocks (<strong>RB</strong>).
               </p>
             </div>
           </div>
@@ -82,13 +84,13 @@ export const QuantumCoreMetricsView: React.FC<QuantumCoreMetricsViewProps> = ({
             <span className="text-[10px] uppercase font-bold text-slate-500 block">Current Asset</span>
             <span className="text-lg font-black font-mono text-white mt-0.5 block">{symbol} ₹{currentPrice.toLocaleString('en-IN')}</span>
             <span className="text-[10px] text-indigo-400 font-mono flex items-center justify-end gap-1">
-              <Sparkles size={11} /> 4-Factor Core Aligned
+              <Sparkles size={11} /> 5 PD Arrays Aligned
             </span>
           </div>
         </div>
 
-        {/* 4 Pillars Grid Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mt-6">
+        {/* 5 Pillars Grid Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mt-6">
           {/* 1. IFVG */}
           <div className="p-4 rounded-2xl bg-slate-950/70 border border-indigo-500/30 shadow-lg shadow-indigo-500/5 relative overflow-hidden">
             <div className="flex items-center justify-between mb-2">
@@ -165,6 +167,26 @@ export const QuantumCoreMetricsView: React.FC<QuantumCoreMetricsViewProps> = ({
               <span className="text-slate-500">Detected:</span>
               <span className="font-bold text-white px-2 py-0.5 rounded bg-amber-600/30 border border-amber-500/30">
                 {bobCount} Active
+              </span>
+            </div>
+          </div>
+
+          {/* 5. RB */}
+          <div className="p-4 rounded-2xl bg-slate-950/70 border border-rose-500/30 shadow-lg shadow-rose-500/5 relative overflow-hidden">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                RB
+              </span>
+              <span className="text-xs font-bold font-mono text-emerald-400">+{structures.rb.length > 0 ? '6%' : '0%'} Accuracy</span>
+            </div>
+            <h4 className="text-xs font-black text-white uppercase">Rejection Block</h4>
+            <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+              Significant wick rejection zone where CRT High/Low sweeps reverse on institutional absorption.
+            </p>
+            <div className="mt-4 pt-3 border-t border-slate-800 flex items-center justify-between text-xs font-mono">
+              <span className="text-slate-500">Detected:</span>
+              <span className="font-bold text-white px-2 py-0.5 rounded bg-rose-600/30 border border-rose-500/30">
+                {rbCount} Active
               </span>
             </div>
           </div>

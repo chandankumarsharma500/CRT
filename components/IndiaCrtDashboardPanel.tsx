@@ -426,7 +426,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
             🇮🇳 India CRT Strategy Scanner &amp; Multi-Timeframe Radar
           </h2>
           <p className="text-xs text-slate-400 font-mono mt-0.5">
-            Complete integration of Monthly M1/M2/M3 CRT sweeps, Daily CHoCH, FVG/IFVG/OB/BOB retests, 15M CISD, Gold/FX Futures &amp; 11-Algo Research.
+            Complete integration of Monthly M1/M2/M3 CRT sweeps, Daily CHoCH, FVG/IFVG/OB/BOB/RB Key Levels, 15M CISD, Gold/FX Futures &amp; 11-Algo Research.
           </p>
         </div>
 
@@ -677,7 +677,10 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                           {row.target !== null ? row.target.toLocaleString('en-IN') : '—'}
                         </td>
                         <td className="py-2.5 px-3 text-slate-300">
-                          {row.entryZoneType !== '—' ? row.entryZoneType : row.availableZones.join('/') || '—'}
+                          <div>{row.entryZoneType !== '—' ? row.entryZoneType : row.availableZones.join('/') || '—'}</div>
+                          {row.videoModel && (
+                            <div className="text-[10px] text-cyan-400">{row.videoModel}</div>
+                          )}
                         </td>
                         <td className="py-2.5 px-3 text-[10px] text-slate-400">
                           {row.m1High > 0 ? `${row.m1High.toLocaleString('en-IN')} / ${row.m1Low.toLocaleString('en-IN')}` : '—'}
@@ -789,6 +792,9 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                           </span>
                         </div>
                         <div className="text-[10px] text-slate-400">Sweep: <strong className="text-slate-200">{row.crtSweep}</strong></div>
+                        {row.preSetupKeyLevel && (
+                          <div className="text-[10px] text-amber-300">Key Level: <strong>{row.preSetupKeyLevel}</strong></div>
+                        )}
                         <div className="text-[10px] text-slate-400">15M CISD: <strong className="text-cyan-300">{row.cisdStatus}</strong></div>
                         <div className="text-[10px] text-slate-400">5M FVG: <strong className="text-emerald-300">{row.fvgRetestStatus}</strong></div>
                       </div>
@@ -868,7 +874,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
               <thead className="bg-white/[0.04] text-[10px] text-slate-400 uppercase">
                 <tr>
                   <th className="py-2.5 px-3">HTF Timeframe</th>
-                  <th className="py-2.5 px-3">CRT Sweep</th>
+                  <th className="py-2.5 px-3">CRT Sweep &amp; Key Level</th>
                   <th className="py-2.5 px-3">15M CISD Status</th>
                   <th className="py-2.5 px-3 text-right">CISD Line</th>
                   <th className="py-2.5 px-3">5M FVG Retest</th>
@@ -882,7 +888,12 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                 {mtfRows.map((row) => (
                   <tr key={row.timeframe} className="hover:bg-white/[0.03]">
                     <td className="py-2.5 px-3 font-extrabold text-white">{row.timeframe}</td>
-                    <td className="py-2.5 px-3 text-slate-300">{row.crtSweep}</td>
+                    <td className="py-2.5 px-3 text-slate-300">
+                      <div>{row.crtSweep}</div>
+                      {row.preSetupKeyLevel && (
+                        <div className="text-[10px] text-amber-300">{row.videoModel} · {row.preSetupKeyLevel}</div>
+                      )}
+                    </td>
                     <td className="py-2.5 px-3 text-cyan-300 font-bold">{row.cisdStatus}</td>
                     <td className="py-2.5 px-3 text-right text-slate-300">{row.cisdLine ?? '—'}</td>
                     <td className="py-2.5 px-3 text-emerald-300">{row.fvgRetestStatus}</td>

@@ -72,10 +72,10 @@ interface ChatMessage {
 const INITIAL_STRATEGIES: AlgoStrategy[] = [
   {
     id: 'crt_05_eq',
-    name: '1. Ayub Rana CRT Master (0.5 EQ + Breakout)',
+    name: '1. Ayub Rana CRT Master (CRT + Key Levels)',
     code: 'CRT-MASTER',
     category: 'CRT_REVERSION',
-    description: 'Unified Candle Range Theory engine: Monthly/Daily M1-M2-M3 CRT sweep + CHoCH + range breakout/0.5 Equilibrium targets on real Yahoo OHLCV.',
+    description: 'Unified Candle Range Theory engine: Monthly/Daily M1-M2-M3 CRT sweep into Key Levels (RB, FVG, OB, Breaker, IFVG) + CHoCH on real Yahoo OHLCV.',
     targetSymbols: ['NIFTY 50', 'BANK NIFTY'],
     winRate: 0,
     profitFactor: 0,

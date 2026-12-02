@@ -7,6 +7,7 @@ export interface QuantumCoreStructure {
   ifvg: SMCZone[];     // Inversion Fair Value Gaps (failed FVGs flipped into S/R)
   ob: SMCZone[];       // Order Blocks (last opposing candle before displacement)
   bob: SMCZone[];      // Breaker Order Blocks (broken Order Block flipped into momentum breaker)
+  rb: SMCZone[];       // Rejection Blocks (significant wick rejection zone)
   highestConfluenceZone?: SMCZone;
   quantumAccuracyBoost: number; // e.g. +18% to +28%
   confluenceDescription: string;
@@ -55,6 +56,7 @@ export class QuantumCoreLogic {
     const ifvgList: SMCZone[] = [];
     const obList: SMCZone[] = [];
     const bobList: SMCZone[] = [];
+    const rbList: SMCZone[] = [];
 
     if (len < 6) {
       return {
@@ -62,6 +64,7 @@ export class QuantumCoreLogic {
         ifvg: [],
         ob: [],
         bob: [],
+        rb: [],
         quantumAccuracyBoost: 0,
         confluenceDescription: 'Insufficient candle data for structural scanning.'
       };
@@ -180,6 +183,40 @@ export class QuantumCoreLogic {
           obList.push(zone);
         }
       }
+      // 5. Rejection Block (RB): Significant wick rejection (>= 35% of candle range)
+      const candleRange = curr.high - curr.low;
+      if (candleRange > 0) {
+        const bodyTop = Math.max(curr.open, curr.close);
+        const bodyBottom = Math.min(curr.open, curr.close);
+        const upperWick = curr.high - bodyTop;
+        const lowerWick = bodyBottom - curr.low;
+        if (upperWick / candleRange >= 0.35 && latestPrice <= curr.high) {
+          rbList.push({
+            id: `${symbol}-RB-BEAR-${i}`,
+            symbol,
+            timeframe,
+            candleTime: curr.time,
+            pattern: 'RB',
+            trend: 'Bearish',
+            top: curr.high,
+            bottom: bodyTop,
+            isMitigated: latestPrice >= bodyTop && latestPrice <= curr.high
+          });
+        }
+        if (lowerWick / candleRange >= 0.35 && latestPrice >= curr.low) {
+          rbList.push({
+            id: `${symbol}-RB-BULL-${i}`,
+            symbol,
+            timeframe,
+            candleTime: curr.time,
+            pattern: 'RB',
+            trend: 'Bullish',
+            top: bodyBottom,
+            bottom: curr.low,
+            isMitigated: latestPrice >= curr.low && latestPrice <= bodyBottom
+          });
+        }
+      }
     }
 
     // Sort recent zones first
@@ -190,26 +227,29 @@ export class QuantumCoreLogic {
     const sortedIFVG = ifvgList.sort(sortByRecency).slice(0, 10);
     const sortedOB = obList.sort(sortByRecency).slice(0, 10);
     const sortedBOB = bobList.sort(sortByRecency).slice(0, 10);
+    const sortedRB = rbList.sort(sortByRecency).slice(0, 10);
 
     // Calculate Highest Confluence Zone
-    const all = [...sortedFVG, ...sortedIFVG, ...sortedOB, ...sortedBOB];
+    const all = [...sortedFVG, ...sortedIFVG, ...sortedOB, ...sortedBOB, ...sortedRB];
     const highestConfluenceZone = all.find(z => !z.isMitigated) || all[0];
 
     // Compute Quantum Accuracy Boost
     let boost = 0;
-    if (sortedIFVG.length > 0) boost += 8;
-    if (sortedBOB.length > 0) boost += 8;
+    if (sortedIFVG.length > 0) boost += 7;
+    if (sortedBOB.length > 0) boost += 7;
+    if (sortedRB.length > 0) boost += 6;
     if (sortedOB.length > 0) boost += 5;
     if (sortedFVG.length > 0) boost += 5;
-    const quantumAccuracyBoost = Math.min(26, boost);
+    const quantumAccuracyBoost = Math.min(30, boost);
 
-    const confluenceDescription = `Quantum Core detected ${sortedFVG.length} FVGs, ${sortedIFVG.length} Inversions (IFVG), ${sortedOB.length} Order Blocks, and ${sortedBOB.length} Breakers (BOB). Multi-layer institutional alignment grants +${quantumAccuracyBoost}% accuracy calibration.`;
+    const confluenceDescription = `Quantum Core detected ${sortedFVG.length} FVGs, ${sortedIFVG.length} Inversions (IFVG), ${sortedOB.length} Order Blocks, ${sortedBOB.length} Breakers (BOB), and ${sortedRB.length} Rejection Blocks (RB). Multi-layer alignment grants +${quantumAccuracyBoost}% accuracy calibration.`;
 
     return {
       fvg: sortedFVG,
       ifvg: sortedIFVG,
       ob: sortedOB,
       bob: sortedBOB,
+      rb: sortedRB,
       highestConfluenceZone,
       quantumAccuracyBoost,
       confluenceDescription
