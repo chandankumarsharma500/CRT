@@ -149,7 +149,7 @@ export const EXTENDED_NSE_STOCKS: UniverseItem[] = [
 
 export type FusionUniverseKey = 'STOCKS_NSE' | 'STOCKS_BSE' | 'ALL_INDEX';
 export type FusionDirectionFilter = 'BOTH' | 'BULLISH' | 'BEARISH';
-export type FusionEntryModel = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'BOTH_FVG_IFVG';
+export type FusionEntryModel = 'AUTO' | 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'BOTH_FVG_IFVG';
 export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB';
 export type SetupTier = 'A+ Setup' | 'A Setup' | 'Watchlist' | 'Reject / Wait';
 
@@ -260,6 +260,7 @@ export interface FusionScanConfig {
   entryValidCandles: number;
   dailyHistoryRange: '1y' | '6mo' | '3mo';
   showOnlyActiveOrConfirmed: boolean;
+  highAccuracyFilter?: boolean;
 }
 
 export interface MtfPairPerformance {
@@ -819,16 +820,22 @@ function evaluateEntryTimeframe(
 
   if (!cisdConfirmed) return empty;
 
-  // 2. BOS (Structure Continuation beyond CISD swing structure) & Displacement (Momentum Check)
+  // 2. CHoCH (First Swing Reversal Break after Sweep), BOS (Continuation Structure Break), & Displacement
   const atrEntry = Math.max(0.0001, calcAtr(entryBars, 14));
   let bosConfirmed = false;
   let displacementConfirmed = false;
   let maxDispScore = 0;
 
-  const cisdSwingExtreme =
-    direction === 'BULLISH'
-      ? Math.max(...entryBars.slice(Math.max(sweepIdx, cisdIndex - 2), cisdIndex + 1).map((b) => b.high))
-      : Math.min(...entryBars.slice(Math.max(sweepIdx, cisdIndex - 2), cisdIndex + 1).map((b) => b.low));
+  // Identify pre-CISD opposing swing extreme around the sweep
+  const preSweepSlice = entryBars.slice(Math.max(0, sweepIdx - 6), Math.max(sweepIdx + 1, cisdIndex));
+  const preSweepSwingHigh =
+    preSweepSlice.length > 0 ? Math.max(...preSweepSlice.map((b) => b.high)) : entryBars[cisdIndex].high;
+  const preSweepSwingLow =
+    preSweepSlice.length > 0 ? Math.min(...preSweepSlice.map((b) => b.low)) : entryBars[cisdIndex].low;
+
+  let chochIdx = -1;
+  let postChochSwing =
+    direction === 'BULLISH' ? preSweepSwingHigh : preSweepSwingLow;
 
   for (let i = cisdIndex; i < entryBars.length; i++) {
     const b = entryBars[i];
@@ -842,11 +849,28 @@ function evaluateEntryTimeframe(
       displacementConfirmed = true;
       maxDispScore = Math.max(maxDispScore, Number(atrMult.toFixed(2)));
     }
-    if (i > cisdIndex) {
-      if (direction === 'BULLISH' && b.close > cisdSwingExtreme) {
-        bosConfirmed = true;
-      } else if (direction === 'BEARISH' && b.close < cisdSwingExtreme) {
-        bosConfirmed = true;
+
+    if (direction === 'BULLISH') {
+      if (!chochConfirmed && b.close > preSweepSwingHigh) {
+        chochConfirmed = true;
+        chochIdx = i;
+        postChochSwing = b.high;
+      } else if (chochConfirmed && i > chochIdx) {
+        if (b.close > postChochSwing) {
+          bosConfirmed = true;
+        }
+        postChochSwing = Math.max(postChochSwing, b.high);
+      }
+    } else {
+      if (!chochConfirmed && b.close < preSweepSwingLow) {
+        chochConfirmed = true;
+        chochIdx = i;
+        postChochSwing = b.low;
+      } else if (chochConfirmed && i > chochIdx) {
+        if (b.close < postChochSwing) {
+          bosConfirmed = true;
+        }
+        postChochSwing = Math.min(postChochSwing, b.low);
       }
     }
   }
@@ -1059,7 +1083,45 @@ function evaluateEntryTimeframe(
   let chosenModel: CoreEntryZoneModel | 'NONE' = 'NONE';
   let chosenZone: ZoneCandidate | null = null;
 
-  if (entryModel === 'FVG') {
+  if (entryModel === 'AUTO') {
+    // Automatic Smart Fusion: Pick highest-reliability confirmed zone (OB > FVG > BOB > IFVG),
+    // else highest-probability active un-invalidated zone waiting for retest.
+    const rankedConfirmed: Array<{ model: CoreEntryZoneModel; zone: ZoneCandidate | null }> = [
+      { model: 'OB', zone: bestOb },
+      { model: 'FVG', zone: bestFvg },
+      { model: 'BOB', zone: bestBob },
+      { model: 'IFVG', zone: bestIfvg },
+    ];
+    for (const item of rankedConfirmed) {
+      if (item.zone && !item.zone.evalResult.invalidated && item.zone.evalResult.retestConfirmed) {
+        chosenModel = item.model;
+        chosenZone = item.zone;
+        break;
+      }
+    }
+    if (!chosenZone) {
+      const rankedActive: Array<{ model: CoreEntryZoneModel; zone: ZoneCandidate | null }> = [
+        { model: 'FVG', zone: bestFvg },
+        { model: 'OB', zone: bestOb },
+        { model: 'BOB', zone: bestBob },
+        { model: 'IFVG', zone: bestIfvg },
+      ];
+      for (const item of rankedActive) {
+        if (item.zone && !item.zone.evalResult.invalidated) {
+          chosenModel = item.model;
+          chosenZone = item.zone;
+          break;
+        }
+      }
+    }
+    if (!chosenZone) {
+      const fallback = bestFvg ?? bestOb ?? bestBob ?? bestIfvg;
+      if (fallback) {
+        chosenModel = fallback === bestFvg ? 'FVG' : fallback === bestOb ? 'OB' : fallback === bestBob ? 'BOB' : 'IFVG';
+        chosenZone = fallback;
+      }
+    }
+  } else if (entryModel === 'FVG') {
     if (bestFvg) {
       chosenModel = 'FVG';
       chosenZone = bestFvg;
@@ -1533,6 +1595,22 @@ export function analyzeSingleSymbolPair(
     return enriched;
   }
 
+  // Optional High-Accuracy Confluence Gate (filters out weak chop setups)
+  if (
+    config.highAccuracyFilter &&
+    (enriched.setupScore < 85 ||
+      (!entryEval.chochConfirmed && !entryEval.bosConfirmed) ||
+      !entryEval.displacementConfirmed ||
+      !premiumDiscountAligned)
+  ) {
+    enriched.status = 'REJECTED';
+    enriched.rejectionReason = `Low Confluence (${enriched.setupScore}/100)`;
+    enriched.notes.push(
+      `High-Accuracy Filter active: requires Score >= 85 + CHoCH/BOS + Displacement + Premium/Discount alignment.`
+    );
+    return enriched;
+  }
+
   enriched.confirmedEntry = confirmedPrice ?? midpoint;
   enriched.status = dir === 'BULLISH' ? 'BUY' : 'SELL';
   enriched.notes.push(
@@ -1759,7 +1837,31 @@ export async function runFusionBacktest(
           m3EndTs
         );
 
-        if (evalRes.cisdConfirmed && evalRes.matchedModel !== 'NONE' && !evalRes.fvgInvalidated && evalRes.retestConfirmed) {
+        const midZone =
+          evalRes.activeZoneLow !== null && evalRes.activeZoneHigh !== null
+            ? (evalRes.activeZoneLow + evalRes.activeZoneHigh) / 2
+            : m2.close;
+        const m1m2Mid = (Math.max(m1.high, m2.high) + Math.min(m1.low, m2.low)) / 2;
+        const pdOk = dir === 'BULLISH' ? midZone <= m1m2Mid : midZone >= m1m2Mid;
+        const passesHighAccuracy =
+          !config.highAccuracyFilter ||
+          ((evalRes.chochConfirmed || evalRes.bosConfirmed) &&
+            evalRes.displacementConfirmed &&
+            pdOk &&
+            computeScoreBreakdown({
+              reclaimed: true,
+              doubleSweep: false,
+              cisdConfirmed: evalRes.cisdConfirmed,
+              chochConfirmed: evalRes.chochConfirmed,
+              bosConfirmed: evalRes.bosConfirmed,
+              displacementConfirmed: evalRes.displacementConfirmed,
+              activeZoneFormed: evalRes.matchedModel !== 'NONE',
+              retestConfirmed: evalRes.retestConfirmed,
+              premiumDiscountAligned: pdOk,
+              sdAligned: false,
+            }).setupScore >= 85);
+
+        if (evalRes.cisdConfirmed && evalRes.matchedModel !== 'NONE' && !evalRes.fvgInvalidated && evalRes.retestConfirmed && passesHighAccuracy) {
           const sim = simulateOutcome(entryBars, evalRes, m2, dir, tickSize, atrBuffer);
           if (sim) {
             perf.confirmedTrades += 1;

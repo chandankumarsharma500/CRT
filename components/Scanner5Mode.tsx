@@ -49,18 +49,19 @@ type FusionTab = 'scanner' | 'watchlist' | 'backtest' | 'paper' | 'alerts';
 const WATCHLIST_STORAGE_KEY = 'csif_fusion_watchlist_v1';
 const PAPER_TRADES_STORAGE_KEY = 'csif_fusion_paper_v1';
 const TELEGRAM_CFG_STORAGE_KEY = 'csif_fusion_telegram_v1';
-const SCAN_CFG_STORAGE_KEY = 'csif_fusion_config_v3';
+const SCAN_CFG_STORAGE_KEY = 'csif_fusion_config_v4';
 
 const DEFAULT_CONFIG: FusionScanConfig = {
   universe: 'ALL_INDEX',
   pairIds: ['MONTHLY_DAILY', 'WEEKLY_4H', 'DAILY_30M', '4H_5M', '1H_5M'],
   directionFilter: 'BOTH',
-  entryModel: 'FVG',
+  entryModel: 'AUTO',
   pivotLeft: 3,
   pivotRight: 3,
   entryValidCandles: 3,
   dailyHistoryRange: '1y',
   showOnlyActiveOrConfirmed: false,
+  highAccuracyFilter: false,
 };
 
 function statusTone(status: FusionSetupStatus): string {
@@ -456,7 +457,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     allSetups.sort((a, b) => priority[a.status] - priority[b.status] || b.setupScore - a.setupScore);
     setResults(allSetups);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.entryModel, config.directionFilter, config.pivotLeft, config.pivotRight, config.entryValidCandles, config.pairIds]);
+  }, [config.entryModel, config.directionFilter, config.pivotLeft, config.pivotRight, config.entryValidCandles, config.pairIds, config.highAccuracyFilter]);
 
   const handleRunBacktest = async () => {
     if (isBacktesting) return;
@@ -772,6 +773,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               }
               className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 text-xs font-medium"
             >
+              <option value="AUTO">Automatic (Smart Fusion)</option>
               <option value="FVG">FVG (Primary)</option>
               <option value="IFVG">IFVG (Alternative)</option>
               <option value="OB">Order Block (OB)</option>
@@ -843,6 +845,18 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               className="rounded border-slate-400"
             />
             <span>Show Only Active / Confirmed Entries</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-300 cursor-pointer select-none font-medium">
+            <input
+              type="checkbox"
+              checked={Boolean(config.highAccuracyFilter)}
+              onChange={(e) =>
+                setConfig((c) => ({ ...c, highAccuracyFilter: e.target.checked }))
+              }
+              className="rounded border-slate-400"
+            />
+            <span>High-Accuracy Gate (Score 80+ &amp; Structure/Disp)</span>
           </label>
         </div>
 
