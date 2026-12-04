@@ -1,0 +1,1845 @@
+import { ScannerBar, UniverseItem, NSE_UNIVERSE, BSE_UNIVERSE } from './scanner5Service';
+
+export type MtfPairId =
+  | 'MONTHLY_DAILY'
+  | 'WEEKLY_4H'
+  | 'DAILY_30M'
+  | '4H_5M'
+  | '1H_5M';
+
+export interface MtfPairConfig {
+  id: MtfPairId;
+  order: number;
+  label: string;
+  crtTimeframeLabel: string;
+  entryTimeframeLabel: string;
+  crtInterval: '1mo' | '1wk' | '1d' | '4h' | '1h';
+  crtRange: string;
+  entryInterval: '1d' | '4h' | '30m' | '5m';
+  entryRange: string;
+  validBars: number;
+}
+
+export const APPROVED_MTF_PAIRS: MtfPairConfig[] = [
+  {
+    id: 'MONTHLY_DAILY',
+    order: 1,
+    label: 'Monthly CRT → Daily Entry',
+    crtTimeframeLabel: 'Monthly',
+    entryTimeframeLabel: 'Daily',
+    crtInterval: '1mo',
+    crtRange: '2y',
+    entryInterval: '1d',
+    entryRange: '1y',
+    validBars: 3,
+  },
+  {
+    id: 'WEEKLY_4H',
+    order: 2,
+    label: 'Weekly CRT → 4H Entry',
+    crtTimeframeLabel: 'Weekly',
+    entryTimeframeLabel: '4H',
+    crtInterval: '1wk',
+    crtRange: '1y',
+    entryInterval: '4h',
+    entryRange: '3mo',
+    validBars: 4,
+  },
+  {
+    id: 'DAILY_30M',
+    order: 3,
+    label: 'Daily CRT → 30 Min Entry',
+    crtTimeframeLabel: 'Daily',
+    entryTimeframeLabel: '30 Min',
+    crtInterval: '1d',
+    crtRange: '1y',
+    entryInterval: '30m',
+    entryRange: '1mo',
+    validBars: 6,
+  },
+  {
+    id: '4H_5M',
+    order: 4,
+    label: '4H CRT → 5 Min Entry',
+    crtTimeframeLabel: '4H',
+    entryTimeframeLabel: '5 Min',
+    crtInterval: '4h',
+    crtRange: '3mo',
+    entryInterval: '5m',
+    entryRange: '5d',
+    validBars: 8,
+  },
+  {
+    id: '1H_5M',
+    order: 5,
+    label: '1H CRT → 5 Min Entry',
+    crtTimeframeLabel: '1H',
+    entryTimeframeLabel: '5 Min',
+    crtInterval: '1h',
+    crtRange: '1mo',
+    entryInterval: '5m',
+    entryRange: '5d',
+    validBars: 8,
+  },
+];
+
+// Full 41 Indian Index Universe (Yahoo Finance Live Symbols)
+export const ALL_41_INDIA_INDICES: UniverseItem[] = [
+  { symbol: '^NSEI', shortCode: 'NIFTY 50', name: 'Nifty 50', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^NSMIDCP', shortCode: 'NIFTY NEXT 50', name: 'Nifty Next 50', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^CNX100', shortCode: 'NIFTY 100', name: 'Nifty 100', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^CNX200', shortCode: 'NIFTY 200', name: 'Nifty 200', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^CRSLDX', shortCode: 'NIFTY 500', name: 'Nifty 500', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^NSEMDCP50', shortCode: 'MIDCAP 50', name: 'Nifty Midcap 50', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: 'NIFTY_MIDCAP_100.NS', shortCode: 'MIDCAP 100', name: 'Nifty Midcap 100', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^CNXMIDCAP', shortCode: 'MIDCAP 150', name: 'Nifty Midcap Select', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^CNXSC', shortCode: 'SMLCAP 100', name: 'Nifty Smallcap 100', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: 'NIFTYSMLCAP250.NS', shortCode: 'SMLCAP 250', name: 'Nifty Smallcap 250', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: 'NIFTY_LARGEMID250.NS', shortCode: 'LARGEMID 250', name: 'Nifty LargeMidcap 250', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: 'NIFTY_TOTAL_MKT.NS', shortCode: 'TOTAL MKT', name: 'Nifty Total Market', sector: 'Broad Market', exchange: 'INDEX' },
+  { symbol: '^NSEBANK', shortCode: 'NIFTY BANK', name: 'Nifty Bank', sector: 'Banking', exchange: 'INDEX' },
+  { symbol: 'NIFTY_FIN_SERVICE.NS', shortCode: 'FINNIFTY', name: 'Nifty Financial Services', sector: 'Financials', exchange: 'INDEX' },
+  { symbol: '^CNXFIN', shortCode: 'FIN 25/50', name: 'Nifty Fin Services 25/50', sector: 'Financials', exchange: 'INDEX' },
+  { symbol: '^CNXPSUBANK', shortCode: 'PSU BANK', name: 'Nifty PSU Bank', sector: 'Banking', exchange: 'INDEX' },
+  { symbol: 'NIFTY_PVT_BANK.NS', shortCode: 'PVT BANK', name: 'Nifty Private Bank', sector: 'Banking', exchange: 'INDEX' },
+  { symbol: '^CNXIT', shortCode: 'NIFTY IT', name: 'Nifty IT', sector: 'Technology', exchange: 'INDEX' },
+  { symbol: '^CNXAUTO', shortCode: 'NIFTY AUTO', name: 'Nifty Auto', sector: 'Auto', exchange: 'INDEX' },
+  { symbol: '^CNXFMCG', shortCode: 'NIFTY FMCG', name: 'Nifty FMCG', sector: 'FMCG', exchange: 'INDEX' },
+  { symbol: '^CNXPHARMA', shortCode: 'NIFTY PHARMA', name: 'Nifty Pharma', sector: 'Healthcare', exchange: 'INDEX' },
+  { symbol: 'NIFTY_HEALTHCARE.NS', shortCode: 'HEALTHCARE', name: 'Nifty Healthcare', sector: 'Healthcare', exchange: 'INDEX' },
+  { symbol: '^CNXMETAL', shortCode: 'NIFTY METAL', name: 'Nifty Metal', sector: 'Metals', exchange: 'INDEX' },
+  { symbol: '^CNXREALTY', shortCode: 'NIFTY REALTY', name: 'Nifty Realty', sector: 'Realty', exchange: 'INDEX' },
+  { symbol: '^CNXENERGY', shortCode: 'NIFTY ENERGY', name: 'Nifty Energy', sector: 'Energy', exchange: 'INDEX' },
+  { symbol: 'NIFTY_OIL_AND_GAS.NS', shortCode: 'OIL & GAS', name: 'Nifty Oil & Gas', sector: 'Energy', exchange: 'INDEX' },
+  { symbol: '^CNXMEDIA', shortCode: 'NIFTY MEDIA', name: 'Nifty Media', sector: 'Media', exchange: 'INDEX' },
+  { symbol: '^CNXINFRA', shortCode: 'NIFTY INFRA', name: 'Nifty Infrastructure', sector: 'Infrastructure', exchange: 'INDEX' },
+  { symbol: '^CNXPSE', shortCode: 'NIFTY PSE', name: 'Nifty PSE', sector: 'PSU', exchange: 'INDEX' },
+  { symbol: '^CNXMNC', shortCode: 'NIFTY MNC', name: 'Nifty MNC', sector: 'Thematic', exchange: 'INDEX' },
+  { symbol: '^CNXCONSUM', shortCode: 'CONSUMPTION', name: 'Nifty India Consumption', sector: 'Thematic', exchange: 'INDEX' },
+  { symbol: 'NIFTY_COMMODITIES.NS', shortCode: 'COMMODITIES', name: 'Nifty Commodities', sector: 'Thematic', exchange: 'INDEX' },
+  { symbol: 'NIFTY_SERV_SECTOR.NS', shortCode: 'SERVICES', name: 'Nifty Services Sector', sector: 'Thematic', exchange: 'INDEX' },
+  { symbol: 'NIFTY_CPSE.NS', shortCode: 'NIFTY CPSE', name: 'Nifty CPSE', sector: 'PSU', exchange: 'INDEX' },
+  { symbol: 'NIFTY_GROWSECT_15.NS', shortCode: 'GROWTH 15', name: 'Nifty Growth Sectors 15', sector: 'Strategy', exchange: 'INDEX' },
+  { symbol: 'NIFTY_ALPHA_50.NS', shortCode: 'ALPHA 50', name: 'Nifty Alpha 50', sector: 'Strategy', exchange: 'INDEX' },
+  { symbol: 'NIFTY_IND_DIGITAL.NS', shortCode: 'INDIA DIGITAL', name: 'Nifty India Digital', sector: 'Thematic', exchange: 'INDEX' },
+  { symbol: 'NIFTY_CONSR_DURBL.NS', shortCode: 'CONS DURABLES', name: 'Nifty Consumer Durables', sector: 'Consumer', exchange: 'INDEX' },
+  { symbol: '^INDIAVIX', shortCode: 'INDIA VIX', name: 'India VIX Volatility', sector: 'Volatility', exchange: 'INDEX' },
+  { symbol: '^BSESN', shortCode: 'BSE SENSEX', name: 'S&P BSE Sensex 30', sector: 'BSE Index', exchange: 'INDEX' },
+  { symbol: 'BSE-BANK.BO', shortCode: 'BSE BANKEX', name: 'S&P BSE Bankex', sector: 'BSE Index', exchange: 'INDEX' },
+];
+
+export const EXTENDED_NSE_STOCKS: UniverseItem[] = [
+  ...NSE_UNIVERSE,
+  { symbol: 'INDUSINDBK.NS', shortCode: 'INDUSINDBK', name: 'IndusInd Bank', sector: 'Banks', exchange: 'NSE' },
+  { symbol: 'TECHM.NS', shortCode: 'TECHM', name: 'Tech Mahindra', sector: 'IT', exchange: 'NSE' },
+  { symbol: 'CIPLA.NS', shortCode: 'CIPLA', name: 'Cipla Ltd', sector: 'Pharma', exchange: 'NSE' },
+  { symbol: 'DRREDDY.NS', shortCode: 'DRREDDY', name: "Dr. Reddy's Labs", sector: 'Pharma', exchange: 'NSE' },
+  { symbol: 'TATAMOTORS.NS', shortCode: 'TATAMOTORS', name: 'Tata Motors', sector: 'Auto', exchange: 'NSE' },
+  { symbol: 'M&M.NS', shortCode: 'M&M', name: 'Mahindra & Mahindra', sector: 'Auto', exchange: 'NSE' },
+  { symbol: 'BAJAJ-AUTO.NS', shortCode: 'BAJAJ-AUTO', name: 'Bajaj Auto', sector: 'Auto', exchange: 'NSE' },
+  { symbol: 'HEROMOTOCO.NS', shortCode: 'HEROMOTOCO', name: 'Hero MotoCorp', sector: 'Auto', exchange: 'NSE' },
+  { symbol: 'JSWSTEEL.NS', shortCode: 'JSWSTEEL', name: 'JSW Steel', sector: 'Materials', exchange: 'NSE' },
+  { symbol: 'HINDALCO.NS', shortCode: 'HINDALCO', name: 'Hindalco Industries', sector: 'Materials', exchange: 'NSE' },
+  { symbol: 'NESTLEIND.NS', shortCode: 'NESTLEIND', name: 'Nestle India', sector: 'FMCG', exchange: 'NSE' },
+  { symbol: 'BRITANNIA.NS', shortCode: 'BRITANNIA', name: 'Britannia Industries', sector: 'FMCG', exchange: 'NSE' },
+  { symbol: 'BEL.NS', shortCode: 'BEL', name: 'Bharat Electronics', sector: 'Defence', exchange: 'NSE' },
+  { symbol: 'HAL.NS', shortCode: 'HAL', name: 'Hindustan Aeronautics', sector: 'Defence', exchange: 'NSE' },
+  { symbol: 'SBILIFE.NS', shortCode: 'SBILIFE', name: 'SBI Life Insurance', sector: 'Financials', exchange: 'NSE' },
+];
+
+export type FusionUniverseKey = 'STOCKS_NSE' | 'STOCKS_BSE' | 'ALL_INDEX';
+export type FusionDirectionFilter = 'BOTH' | 'BULLISH' | 'BEARISH';
+export type FusionEntryModel = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'BOTH_FVG_IFVG';
+export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB';
+export type SetupTier = 'A+ Setup' | 'A Setup' | 'Watchlist' | 'Reject / Wait';
+
+export type FusionSetupStatus =
+  | 'WAIT – CRT HISTORY'
+  | 'WAIT – SWEEP'
+  | 'WAIT – RECLAIM'
+  | 'WAIT – CISD PENDING'
+  | 'WAIT – FVG NOT FORMED'
+  | 'FVG FORMED – RETEST PENDING'
+  | 'BUY'
+  | 'SELL'
+  | 'REJECTED';
+
+export interface ZoneBox {
+  type: 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'DEMAND' | 'SUPPLY';
+  direction: 'BULLISH' | 'BEARISH';
+  low: number;
+  high: number;
+  midpoint: number;
+  formedAt: string;
+}
+
+export interface SetupScoreBreakdown {
+  crtReclaim: number; // max 20
+  cisd: number; // max 15
+  structureShift: number; // max 15 (CHoCH + BOS)
+  displacement: number; // max 10
+  zoneFormed: number; // max 15
+  retestConfirmed: number; // max 15
+  premiumDiscount: number; // max 5
+  supplyDemand: number; // max 5
+}
+
+export interface FusionScannerResult {
+  id: string;
+  symbol: string;
+  shortCode: string;
+  name: string;
+  sector: string;
+  exchange: string;
+  pairId: MtfPairId;
+  pairLabel: string;
+  crtTimeframe: string;
+  entryTimeframe: string;
+  ltp: number;
+  tickSize: number;
+  atr: number;
+  atrBuffer: number;
+  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  status: FusionSetupStatus;
+  rejectionReason?: string;
+  entryModelMatched: CoreEntryZoneModel | 'NONE';
+  // Layer 1 – CRT M1, M2, M3 Engine
+  m1High: number | null;
+  m1Low: number | null;
+  m1Date: string;
+  m2High: number | null;
+  m2Low: number | null;
+  m2Close: number | null;
+  m2Date: string;
+  sweepType: 'SSL_SWEEP' | 'BSL_SWEEP' | 'DOUBLE_SWEEP' | 'NONE';
+  reclaimed: boolean;
+  // Layer 2 – 11 SMC + ICT Modules
+  cisdConfirmed: boolean;
+  cisdLevel: number | null;
+  cisdTime: string | null;
+  chochConfirmed: boolean;
+  bosConfirmed: boolean;
+  displacementConfirmed: boolean;
+  displacementRatio: number;
+  premiumDiscountAligned: boolean;
+  locationZone: 'DISCOUNT' | 'PREMIUM' | 'NEUTRAL';
+  sdAligned: boolean;
+  // Active FVG / IFVG / OB / BOB / S&D zones
+  fvgLow: number | null;
+  fvgHigh: number | null;
+  ifvgLow: number | null;
+  ifvgHigh: number | null;
+  obZone: ZoneBox | null;
+  bobZone: ZoneBox | null;
+  demandZone: ZoneBox | null;
+  supplyZone: ZoneBox | null;
+  // Layer 3 – Trade Planning & 100-Point Scoring
+  setupScore: number;
+  setupTier: SetupTier;
+  scoreBreakdown: SetupScoreBreakdown;
+  plannedEntry: number | null;
+  confirmedEntry: number | null;
+  stopLoss: number | null;
+  riskPerUnit: number | null;
+  target1_2R: number | null;
+  target2_3R: number | null;
+  riskRewardLabel: string;
+  retestConfirmed: boolean;
+  confirmCandleTime: string | null;
+  notes: string[];
+  scannedAt: string;
+}
+
+export interface FusionScanConfig {
+  universe: FusionUniverseKey;
+  pairIds: MtfPairId[];
+  directionFilter: FusionDirectionFilter;
+  entryModel: FusionEntryModel;
+  pivotLeft: number;
+  pivotRight: number;
+  entryValidCandles: number;
+  dailyHistoryRange: '1y' | '6mo' | '3mo';
+  showOnlyActiveOrConfirmed: boolean;
+}
+
+export interface MtfPairPerformance {
+  pairId: MtfPairId;
+  pairLabel: string;
+  totalSetups: number;
+  confirmedTrades: number;
+  wins2R: number;
+  wins3R: number;
+  losses: number;
+  winRatePct: number;
+  netR: number;
+  profitFactor: number;
+  avgRiskPct: number;
+}
+
+export interface EntryModelPerformance {
+  entryModel: CoreEntryZoneModel;
+  label: string;
+  totalSetups: number;
+  confirmedTrades: number;
+  wins2R: number;
+  wins3R: number;
+  losses: number;
+  winRatePct: number;
+  netR: number;
+  profitFactor: number;
+}
+
+export interface FusionBacktestTrade {
+  id: string;
+  symbol: string;
+  shortCode: string;
+  pairId: MtfPairId;
+  pairLabel: string;
+  direction: 'BULLISH' | 'BEARISH';
+  entryModel: CoreEntryZoneModel;
+  signalDate: string;
+  entry: number;
+  stopLoss: number;
+  target1_2R: number;
+  target2_3R: number;
+  exitPrice: number;
+  exitDate: string;
+  outcome: 'WIN_3R' | 'WIN_2R' | 'LOSS';
+  rMultiple: number;
+}
+
+export interface FusionPaperTrade {
+  id: string;
+  symbol: string;
+  shortCode: string;
+  pairId: MtfPairId;
+  pairLabel: string;
+  side: 'BUY' | 'SELL';
+  entryModel: CoreEntryZoneModel;
+  entry: number;
+  stopLoss: number;
+  target1_2R: number;
+  target2_3R: number;
+  quantity: number;
+  ltp: number;
+  status: 'OPEN' | 'T1_2R_HIT' | 'T2_3R_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+  realizedPnl: number;
+  rMultiple: number;
+  openedAt: string;
+  closedAt?: string;
+}
+
+export function getInstrumentTickSize(price: number, exchange: string): number {
+  if (!Number.isFinite(price) || price <= 0) return 0.05;
+  if (exchange === 'INDEX') return 0.05;
+  if (price < 100) return 0.01;
+  if (price < 250) return 0.05;
+  if (price < 1000) return 0.1;
+  if (price < 5000) return 0.5;
+  return 1.0;
+}
+
+export function roundToTick(value: number, tickSize: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const step = tickSize > 0 ? tickSize : 0.05;
+  const rounded = Math.round(value / step) * step;
+  const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+  return Number(rounded.toFixed(decimals));
+}
+
+export function getUniverseItems(universe: FusionUniverseKey): UniverseItem[] {
+  if (universe === 'ALL_INDEX') return ALL_41_INDIA_INDICES;
+  if (universe === 'STOCKS_BSE') return BSE_UNIVERSE;
+  return EXTENDED_NSE_STOCKS;
+}
+
+export function getSetupTier(score: number): SetupTier {
+  if (score >= 80) return 'A+ Setup';
+  if (score >= 70) return 'A Setup';
+  if (score >= 60) return 'Watchlist';
+  return 'Reject / Wait';
+}
+
+export function aggregate1hTo4h(bars1h: ScannerBar[]): ScannerBar[] {
+  if (!bars1h || bars1h.length === 0) return [];
+  const buckets = new Map<string, ScannerBar[]>();
+
+  for (const b of bars1h) {
+    const dt = new Date(b.timestamp);
+    const istParts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hour12: false,
+    }).formatToParts(dt);
+    const getP = (t: string) => istParts.find((p) => p.type === t)?.value ?? '00';
+    const dayKey = `${getP('year')}-${getP('month')}-${getP('day')}`;
+    const hr = Number(getP('hour')) % 24;
+    const block = hr < 13 ? 'AM' : 'PM';
+    const key = `${dayKey}_${block}`;
+    const arr = buckets.get(key) ?? [];
+    arr.push(b);
+    buckets.set(key, arr);
+  }
+
+  const out: ScannerBar[] = [];
+  for (const list of buckets.values()) {
+    if (list.length === 0) continue;
+    list.sort((a, b) => a.timestamp - b.timestamp);
+    out.push({
+      time: list[list.length - 1].time,
+      timestamp: list[0].timestamp,
+      open: list[0].open,
+      high: Math.max(...list.map((x) => x.high)),
+      low: Math.min(...list.map((x) => x.low)),
+      close: list[list.length - 1].close,
+      volume: list.reduce((s, x) => s + x.volume, 0),
+    });
+  }
+  return out.sort((a, b) => a.timestamp - b.timestamp);
+}
+
+export async function fetchFusionCandlesBatch(
+  symbols: string[],
+  interval: '1mo' | '1wk' | '1d' | '4h' | '1h' | '30m' | '5m',
+  range: string
+): Promise<Record<string, ScannerBar[]>> {
+  const apiInterval = interval === '4h' ? '1h' : interval;
+  const apiRange = interval === '4h' ? '3mo' : range;
+  const out: Record<string, ScannerBar[]> = {};
+
+  for (let i = 0; i < symbols.length; i += 42) {
+    const chunk = symbols.slice(i, i + 42);
+    const resp = await fetch('/api/scanner/candles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ symbols: chunk, interval: apiInterval, range: apiRange }),
+    });
+    if (!resp.ok) {
+      throw new Error(`Scanner candle fetch failed (${resp.status})`);
+    }
+    const data = await resp.json();
+    const map = (data?.candlesBySymbol ?? {}) as Record<string, ScannerBar[]>;
+    for (const sym of chunk) {
+      const raw = Array.isArray(map[sym]) ? map[sym] : [];
+      out[sym] = interval === '4h' ? aggregate1hTo4h(raw) : raw;
+    }
+  }
+  return out;
+}
+
+function calcAtr(bars: ScannerBar[], period = 14): number {
+  if (bars.length < 2) return 0;
+  const start = Math.max(1, bars.length - period);
+  let sum = 0;
+  let count = 0;
+  for (let i = start; i < bars.length; i++) {
+    const cur = bars[i];
+    const prev = bars[i - 1];
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prev.close),
+      Math.abs(cur.low - prev.close)
+    );
+    sum += tr;
+    count++;
+  }
+  return count > 0 ? sum / count : 0;
+}
+
+/**
+ * Pivot-based Supply & Demand zones + Order Blocks / Breaker Blocks for HTF/Entry context.
+ */
+function detectSupplyDemandAndOB(
+  bars: ScannerBar[],
+  pivotLeft: number,
+  pivotRight: number
+): {
+  obBull: ZoneBox | null;
+  obBear: ZoneBox | null;
+  bobBull: ZoneBox | null;
+  bobBear: ZoneBox | null;
+  demandZone: ZoneBox | null;
+  supplyZone: ZoneBox | null;
+} {
+  let obBull: ZoneBox | null = null;
+  let obBear: ZoneBox | null = null;
+  let bobBull: ZoneBox | null = null;
+  let bobBear: ZoneBox | null = null;
+  let demandZone: ZoneBox | null = null;
+  let supplyZone: ZoneBox | null = null;
+
+  if (bars.length < pivotLeft + pivotRight + 5) {
+    return { obBull, obBear, bobBull, bobBear, demandZone, supplyZone };
+  }
+
+  const latestClose = bars[bars.length - 1].close;
+
+  for (let i = bars.length - 2; i >= Math.max(2, bars.length - 40); i--) {
+    const cur = bars[i];
+    const next = bars[i + 1];
+    if (!obBull && cur.close < cur.open && next.close > next.open && next.close > cur.high) {
+      if (latestClose < cur.low) {
+        if (!bobBear) {
+          bobBear = {
+            type: 'BOB',
+            direction: 'BEARISH',
+            low: cur.low,
+            high: cur.high,
+            midpoint: (cur.low + cur.high) / 2,
+            formedAt: cur.time,
+          };
+        }
+      } else {
+        obBull = {
+          type: 'OB',
+          direction: 'BULLISH',
+          low: cur.low,
+          high: cur.high,
+          midpoint: (cur.low + cur.high) / 2,
+          formedAt: cur.time,
+        };
+      }
+    }
+    if (!obBear && cur.close > cur.open && next.close < next.open && next.close < cur.low) {
+      if (latestClose > cur.high) {
+        if (!bobBull) {
+          bobBull = {
+            type: 'BOB',
+            direction: 'BULLISH',
+            low: cur.low,
+            high: cur.high,
+            midpoint: (cur.low + cur.high) / 2,
+            formedAt: cur.time,
+          };
+        }
+      } else {
+        obBear = {
+          type: 'OB',
+          direction: 'BEARISH',
+          low: cur.low,
+          high: cur.high,
+          midpoint: (cur.low + cur.high) / 2,
+          formedAt: cur.time,
+        };
+      }
+    }
+  }
+
+  for (let i = bars.length - 1 - pivotRight; i >= pivotLeft; i--) {
+    const c = bars[i];
+    let isPivotLow = true;
+    let isPivotHigh = true;
+    for (let k = i - pivotLeft; k <= i + pivotRight; k++) {
+      if (k === i) continue;
+      if (bars[k].low < c.low) isPivotLow = false;
+      if (bars[k].high > c.high) isPivotHigh = false;
+    }
+    if (isPivotLow && !demandZone) {
+      demandZone = {
+        type: 'DEMAND',
+        direction: 'BULLISH',
+        low: c.low,
+        high: Math.min(c.open, c.close),
+        midpoint: (c.low + Math.min(c.open, c.close)) / 2,
+        formedAt: c.time,
+      };
+    }
+    if (isPivotHigh && !supplyZone) {
+      supplyZone = {
+        type: 'SUPPLY',
+        direction: 'BEARISH',
+        low: Math.max(c.open, c.close),
+        high: c.high,
+        midpoint: (Math.max(c.open, c.close) + c.high) / 2,
+        formedAt: c.time,
+      };
+    }
+    if (demandZone && supplyZone) break;
+  }
+
+  return { obBull, obBear, bobBull, bobBear, demandZone, supplyZone };
+}
+
+interface CrtLayer1Result {
+  hasEnoughHistory: boolean;
+  chosenM1: ScannerBar | null;
+  chosenM2: ScannerBar | null;
+  sweepType: 'SSL_SWEEP' | 'BSL_SWEEP' | 'DOUBLE_SWEEP' | 'NONE';
+  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  reclaimed: boolean;
+  isLiveFormingM2: boolean;
+}
+
+/**
+ * LAYER 1 – CRT ENGINE:
+ * M1 Reference Range -> M2 Liquidity Sweep & Reclaim -> Double Sweep Reject -> M3 Window.
+ */
+function runLayer1CrtEngine(crtBars: ScannerBar[]): CrtLayer1Result {
+  if (crtBars.length < 3) {
+    return {
+      hasEnoughHistory: false,
+      chosenM1: null,
+      chosenM2: null,
+      sweepType: 'NONE',
+      direction: 'NEUTRAL',
+      reclaimed: false,
+      isLiveFormingM2: false,
+    };
+  }
+
+  const checkPair = (m1: ScannerBar, m2: ScannerBar) => {
+    const sweptLow = m2.low < m1.low;
+    const sweptHigh = m2.high > m1.high;
+    if (sweptHigh && sweptLow) return { type: 'DOUBLE_SWEEP' as const, dir: 'NEUTRAL' as const, reclaimed: false };
+    if (sweptLow) {
+      const reclaimed = m2.close >= m1.low && m2.close <= m1.high;
+      return { type: 'SSL_SWEEP' as const, dir: 'BULLISH' as const, reclaimed };
+    }
+    if (sweptHigh) {
+      const reclaimed = m2.close >= m1.low && m2.close <= m1.high;
+      return { type: 'BSL_SWEEP' as const, dir: 'BEARISH' as const, reclaimed };
+    }
+    return { type: 'NONE' as const, dir: 'NEUTRAL' as const, reclaimed: false };
+  };
+
+  const completedM1 = crtBars[crtBars.length - 3];
+  const completedM2 = crtBars[crtBars.length - 2];
+  const completedInfo = checkPair(completedM1, completedM2);
+
+  const liveM1 = crtBars[crtBars.length - 2];
+  const liveM2 = crtBars[crtBars.length - 1];
+  const liveInfo = checkPair(liveM1, liveM2);
+
+  const priorM1 = crtBars.length >= 4 ? crtBars[crtBars.length - 4] : null;
+  const priorM2 = crtBars.length >= 4 ? crtBars[crtBars.length - 3] : null;
+  const priorInfo = priorM1 && priorM2 ? checkPair(priorM1, priorM2) : null;
+  const priorStillValid =
+    Boolean(priorInfo?.reclaimed) &&
+    priorM2 !== null &&
+    (priorInfo!.dir === 'BULLISH'
+      ? completedM2.low >= priorM2.low && liveM2.low >= priorM2.low
+      : completedM2.high <= priorM2.high && liveM2.high <= priorM2.high);
+
+  let chosenM1 = liveM1;
+  let chosenM2 = liveM2;
+  let sweepInfo: {
+    type: 'SSL_SWEEP' | 'BSL_SWEEP' | 'DOUBLE_SWEEP' | 'NONE';
+    dir: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+    reclaimed: boolean;
+  } = liveInfo;
+  let isLiveFormingM2 = false;
+
+  if (completedInfo.reclaimed) {
+    chosenM1 = completedM1;
+    chosenM2 = completedM2;
+    sweepInfo = completedInfo;
+  } else if (liveInfo.type !== 'NONE') {
+    chosenM1 = liveM1;
+    chosenM2 = liveM2;
+    sweepInfo = liveInfo;
+    isLiveFormingM2 = true;
+  } else if (completedInfo.type === 'DOUBLE_SWEEP') {
+    chosenM1 = completedM1;
+    chosenM2 = completedM2;
+    sweepInfo = completedInfo;
+  } else if (priorStillValid && priorM1 && priorM2 && priorInfo) {
+    chosenM1 = priorM1;
+    chosenM2 = priorM2;
+    sweepInfo = priorInfo;
+  } else {
+    chosenM1 = liveM1;
+    chosenM2 = liveM2;
+    sweepInfo = { type: 'NONE', dir: 'NEUTRAL', reclaimed: false };
+  }
+
+  return {
+    hasEnoughHistory: true,
+    chosenM1,
+    chosenM2,
+    sweepType: sweepInfo.type,
+    direction: sweepInfo.dir,
+    reclaimed: sweepInfo.reclaimed,
+    isLiveFormingM2,
+  };
+}
+
+interface EntryEvalResult {
+  cisdConfirmed: boolean;
+  cisdIndex: number;
+  cisdLevel: number | null;
+  cisdTime: string | null;
+  chochConfirmed: boolean;
+  bosConfirmed: boolean;
+  displacementConfirmed: boolean;
+  displacementRatio: number;
+  fvgLow: number | null;
+  fvgHigh: number | null;
+  fvgFormedIndex: number;
+  ifvgLow: number | null;
+  ifvgHigh: number | null;
+  ifvgFormedIndex: number;
+  obZone: ZoneBox | null;
+  bobZone: ZoneBox | null;
+  activeZoneLow: number | null;
+  activeZoneHigh: number | null;
+  fvgInvalidated: boolean;
+  expiredReason?: string;
+  matchedModel: CoreEntryZoneModel | 'NONE';
+  retestConfirmed: boolean;
+  confirmPrice: number | null;
+  confirmCandleTime: string | null;
+}
+
+/**
+ * LAYER 2 – SMC/ICT CONFIRMATION ENGINE:
+ * Evaluates CISD, CHoCH, BOS, Displacement, FVG, IFVG, OB, BOB, Invalidation,
+ * Entry Valid Window, and Retest Confirmation strictly anchored from M2 sweep extreme.
+ */
+function evaluateEntryTimeframe(
+  entryBars: ScannerBar[],
+  direction: 'BULLISH' | 'BEARISH',
+  m2Timestamp: number,
+  m2Extreme: number,
+  entryValidCandles: number,
+  entryModel: FusionEntryModel,
+  enforceFreshness = true,
+  m3WindowEndTimestamp?: number
+): EntryEvalResult {
+  const empty: EntryEvalResult = {
+    cisdConfirmed: false,
+    cisdIndex: -1,
+    cisdLevel: null,
+    cisdTime: null,
+    chochConfirmed: false,
+    bosConfirmed: false,
+    displacementConfirmed: false,
+    displacementRatio: 0,
+    fvgLow: null,
+    fvgHigh: null,
+    fvgFormedIndex: -1,
+    ifvgLow: null,
+    ifvgHigh: null,
+    ifvgFormedIndex: -1,
+    obZone: null,
+    bobZone: null,
+    activeZoneLow: null,
+    activeZoneHigh: null,
+    fvgInvalidated: false,
+    expiredReason: undefined,
+    matchedModel: 'NONE',
+    retestConfirmed: false,
+    confirmPrice: null,
+    confirmCandleTime: null,
+  };
+
+  if (entryBars.length < 8) return empty;
+
+  const rawStart = entryBars.findIndex((b) => b.timestamp >= m2Timestamp);
+  if (rawStart === -1) return empty;
+  const windowStart = Math.max(2, rawStart);
+  if (entryBars.length - windowStart < 3) return empty;
+
+  const rawEnd =
+    m3WindowEndTimestamp !== undefined
+      ? entryBars.findIndex((b) => b.timestamp >= m3WindowEndTimestamp)
+      : -1;
+  const sweepSearchEnd =
+    rawEnd > windowStart ? Math.min(entryBars.length, rawEnd) : entryBars.length;
+
+  // Locate M2/M3 Liquidity Sweep Extreme inside the M2->M3 Entry TF window
+  let sweepIdx = windowStart;
+  if (direction === 'BULLISH') {
+    let minLow = entryBars[windowStart].low;
+    for (let i = windowStart + 1; i < sweepSearchEnd; i++) {
+      if (entryBars[i].low <= minLow) {
+        minLow = entryBars[i].low;
+        sweepIdx = i;
+      }
+    }
+  } else {
+    let maxHigh = entryBars[windowStart].high;
+    for (let i = windowStart + 1; i < sweepSearchEnd; i++) {
+      if (entryBars[i].high >= maxHigh) {
+        maxHigh = entryBars[i].high;
+        sweepIdx = i;
+      }
+    }
+  }
+
+  // 1. CISD + CHoCH
+  let cisdConfirmed = false;
+  let cisdIndex = -1;
+  let cisdLevel: number | null = null;
+  let cisdTime: string | null = null;
+  let chochConfirmed = false;
+
+  for (let i = Math.max(3, sweepIdx); i < entryBars.length; i++) {
+    const cur = entryBars[i];
+    if (direction === 'BULLISH') {
+      let seqStart = -1;
+      for (let k = i - 1; k >= Math.max(0, i - 6); k--) {
+        if (entryBars[k].close < entryBars[k].open) {
+          seqStart = k;
+        } else if (seqStart !== -1) {
+          break;
+        }
+      }
+      if (seqStart !== -1 && cur.close > cur.open && cur.close > entryBars[seqStart].open) {
+        cisdConfirmed = true;
+        cisdIndex = i;
+        cisdLevel = entryBars[seqStart].open;
+        cisdTime = cur.time;
+        const prevHigh = Math.max(...entryBars.slice(Math.max(0, i - 5), i).map((b) => b.high));
+        chochConfirmed = cur.close > prevHigh;
+        break;
+      }
+    } else {
+      let seqStart = -1;
+      for (let k = i - 1; k >= Math.max(0, i - 6); k--) {
+        if (entryBars[k].close > entryBars[k].open) {
+          seqStart = k;
+        } else if (seqStart !== -1) {
+          break;
+        }
+      }
+      if (seqStart !== -1 && cur.close < cur.open && cur.close < entryBars[seqStart].open) {
+        cisdConfirmed = true;
+        cisdIndex = i;
+        cisdLevel = entryBars[seqStart].open;
+        cisdTime = cur.time;
+        const prevLow = Math.min(...entryBars.slice(Math.max(0, i - 5), i).map((b) => b.low));
+        chochConfirmed = cur.close < prevLow;
+        break;
+      }
+    }
+  }
+
+  if (!cisdConfirmed) return empty;
+
+  // 2. BOS (Structure Continuation beyond CISD swing structure) & Displacement (Momentum Check)
+  const atrEntry = Math.max(0.0001, calcAtr(entryBars, 14));
+  let bosConfirmed = false;
+  let displacementConfirmed = false;
+  let maxDispScore = 0;
+
+  const cisdSwingExtreme =
+    direction === 'BULLISH'
+      ? Math.max(...entryBars.slice(Math.max(sweepIdx, cisdIndex - 2), cisdIndex + 1).map((b) => b.high))
+      : Math.min(...entryBars.slice(Math.max(sweepIdx, cisdIndex - 2), cisdIndex + 1).map((b) => b.low));
+
+  for (let i = cisdIndex; i < entryBars.length; i++) {
+    const b = entryBars[i];
+    const range = Math.max(0.0001, b.high - b.low);
+    const body = Math.abs(b.close - b.open);
+    const bodyPct = body / range;
+    const atrMult = range / atrEntry;
+    const isDirCandle = direction === 'BULLISH' ? b.close > b.open : b.close < b.open;
+
+    if (isDirCandle && bodyPct >= 0.55 && atrMult >= 1.15) {
+      displacementConfirmed = true;
+      maxDispScore = Math.max(maxDispScore, Number(atrMult.toFixed(2)));
+    }
+    if (i > cisdIndex) {
+      if (direction === 'BULLISH' && b.close > cisdSwingExtreme) {
+        bosConfirmed = true;
+      } else if (direction === 'BEARISH' && b.close < cisdSwingExtreme) {
+        bosConfirmed = true;
+      }
+    }
+  }
+
+  // Helper to evaluate Retest Confirmation & Post-Confirmation Invalidation on any zone
+  const evalZoneCandidate = (zLow: number, zHigh: number, formedIdx: number) => {
+    let invalidated = false;
+    let retestConfirmed = false;
+    let confirmPrice: number | null = null;
+    let confirmIdx = -1;
+    let confirmCandleTime: string | null = null;
+    let touchedZone = false;
+    const midpoint = (zLow + zHigh) / 2;
+
+    for (let i = formedIdx + 1; i < entryBars.length; i++) {
+      const b = entryBars[i];
+      if (direction === 'BULLISH') {
+        if (b.close < zLow || b.low < m2Extreme) {
+          invalidated = true;
+          retestConfirmed = false;
+          break;
+        }
+        if (b.low <= zHigh) {
+          touchedZone = true;
+        }
+        if (!retestConfirmed && touchedZone && b.close > b.open && b.close >= midpoint) {
+          retestConfirmed = true;
+          confirmPrice = b.close;
+          confirmIdx = i;
+          confirmCandleTime = b.time;
+          if (!enforceFreshness) break;
+        }
+      } else {
+        if (b.close > zHigh || b.high > m2Extreme) {
+          invalidated = true;
+          retestConfirmed = false;
+          break;
+        }
+        if (b.high >= zLow) {
+          touchedZone = true;
+        }
+        if (!retestConfirmed && touchedZone && b.close < b.open && b.close <= midpoint) {
+          retestConfirmed = true;
+          confirmPrice = b.close;
+          confirmIdx = i;
+          confirmCandleTime = b.time;
+          if (!enforceFreshness) break;
+        }
+      }
+    }
+
+    return { invalidated, retestConfirmed, confirmPrice, confirmIdx, confirmCandleTime };
+  };
+
+  interface ZoneCandidate {
+    low: number;
+    high: number;
+    formedIdx: number;
+    formedAt: string;
+    evalResult: ReturnType<typeof evalZoneCandidate>;
+  }
+
+  // 3A. FVG Candidates (Primary Entry)
+  const fvgCandidates: ZoneCandidate[] = [];
+  const fvgSearchStart = Math.max(2, sweepIdx + 1, cisdIndex - 1);
+  for (let i = fvgSearchStart; i < entryBars.length - 1; i++) {
+    const prev = entryBars[i - 1];
+    const next = entryBars[i + 1];
+    if (direction === 'BULLISH' && prev.high < next.low) {
+      fvgCandidates.push({
+        low: prev.high,
+        high: next.low,
+        formedIdx: i + 1,
+        formedAt: next.time,
+        evalResult: evalZoneCandidate(prev.high, next.low, i + 1),
+      });
+    } else if (direction === 'BEARISH' && prev.low > next.high) {
+      fvgCandidates.push({
+        low: next.high,
+        high: prev.low,
+        formedIdx: i + 1,
+        formedAt: next.time,
+        evalResult: evalZoneCandidate(next.high, prev.low, i + 1),
+      });
+    }
+  }
+
+  // 3B. IFVG Candidates (Alternative Entry)
+  const ifvgCandidates: ZoneCandidate[] = [];
+  for (let i = Math.max(2, sweepIdx); i < entryBars.length - 1; i++) {
+    const prev = entryBars[i - 1];
+    const next = entryBars[i + 1];
+    if (direction === 'BULLISH' && prev.low > next.high) {
+      const zoneHigh = prev.low;
+      const zoneLow = next.high;
+      for (let j = Math.max(i + 2, cisdIndex); j < entryBars.length; j++) {
+        if (entryBars[j].close > zoneHigh) {
+          ifvgCandidates.push({
+            low: zoneLow,
+            high: zoneHigh,
+            formedIdx: j,
+            formedAt: entryBars[j].time,
+            evalResult: evalZoneCandidate(zoneLow, zoneHigh, j),
+          });
+          break;
+        }
+      }
+    } else if (direction === 'BEARISH' && prev.high < next.low) {
+      const zoneLow = prev.high;
+      const zoneHigh = next.low;
+      for (let j = Math.max(i + 2, cisdIndex); j < entryBars.length; j++) {
+        if (entryBars[j].close < zoneLow) {
+          ifvgCandidates.push({
+            low: zoneLow,
+            high: zoneHigh,
+            formedIdx: j,
+            formedAt: entryBars[j].time,
+            evalResult: evalZoneCandidate(zoneLow, zoneHigh, j),
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  // 3C. Order Block (OB) Candidates anchored around sweep -> CISD
+  const obCandidates: ZoneCandidate[] = [];
+  for (let i = Math.max(1, sweepIdx); i <= Math.min(entryBars.length - 2, cisdIndex + 3); i++) {
+    const obBar = entryBars[i];
+    const next = entryBars[i + 1];
+    if (direction === 'BULLISH' && obBar.close < obBar.open && next.close > obBar.high) {
+      obCandidates.push({
+        low: obBar.low,
+        high: obBar.high,
+        formedIdx: i + 1,
+        formedAt: obBar.time,
+        evalResult: evalZoneCandidate(obBar.low, obBar.high, i + 1),
+      });
+    } else if (direction === 'BEARISH' && obBar.close > obBar.open && next.close < obBar.low) {
+      obCandidates.push({
+        low: obBar.low,
+        high: obBar.high,
+        formedIdx: i + 1,
+        formedAt: obBar.time,
+        evalResult: evalZoneCandidate(obBar.low, obBar.high, i + 1),
+      });
+    }
+  }
+
+  // 3D. Breaker Block (BOB) Candidates: broken opposing OB flipped into setup direction
+  const bobCandidates: ZoneCandidate[] = [];
+  for (let i = Math.max(1, sweepIdx - 4); i < entryBars.length - 2; i++) {
+    const cand = entryBars[i];
+    const next = entryBars[i + 1];
+    if (direction === 'BULLISH' && cand.close > cand.open && next.close < cand.low) {
+      for (let j = Math.max(i + 2, cisdIndex); j < entryBars.length; j++) {
+        if (entryBars[j].close > cand.high) {
+          bobCandidates.push({
+            low: cand.low,
+            high: cand.high,
+            formedIdx: j,
+            formedAt: cand.time,
+            evalResult: evalZoneCandidate(cand.low, cand.high, j),
+          });
+          break;
+        }
+      }
+    } else if (direction === 'BEARISH' && cand.close < cand.open && next.close > cand.high) {
+      for (let j = Math.max(i + 2, cisdIndex); j < entryBars.length; j++) {
+        if (entryBars[j].close < cand.low) {
+          bobCandidates.push({
+            low: cand.low,
+            high: cand.high,
+            formedIdx: j,
+            formedAt: cand.time,
+            evalResult: evalZoneCandidate(cand.low, cand.high, j),
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  const pickBestZone = (list: ZoneCandidate[]): ZoneCandidate | null => {
+    if (list.length === 0) return null;
+    if (!enforceFreshness) {
+      // Historical backtest: pick earliest confirmed setup inside this M2->M3 swing
+      for (let i = 0; i < list.length; i++) {
+        if (!list[i].evalResult.invalidated && list[i].evalResult.retestConfirmed) return list[i];
+      }
+      for (let i = 0; i < list.length; i++) {
+        if (!list[i].evalResult.invalidated) return list[i];
+      }
+      return list[0];
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (!list[i].evalResult.invalidated && list[i].evalResult.retestConfirmed) return list[i];
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (!list[i].evalResult.invalidated) return list[i];
+    }
+    return list[list.length - 1];
+  };
+
+  const bestFvg = pickBestZone(fvgCandidates);
+  const bestIfvg = pickBestZone(ifvgCandidates);
+  const bestOb = pickBestZone(obCandidates);
+  const bestBob = pickBestZone(bobCandidates);
+
+  let chosenModel: CoreEntryZoneModel | 'NONE' = 'NONE';
+  let chosenZone: ZoneCandidate | null = null;
+
+  if (entryModel === 'FVG') {
+    if (bestFvg) {
+      chosenModel = 'FVG';
+      chosenZone = bestFvg;
+    }
+  } else if (entryModel === 'IFVG') {
+    if (bestIfvg) {
+      chosenModel = 'IFVG';
+      chosenZone = bestIfvg;
+    }
+  } else if (entryModel === 'OB') {
+    if (bestOb) {
+      chosenModel = 'OB';
+      chosenZone = bestOb;
+    }
+  } else if (entryModel === 'BOB') {
+    if (bestBob) {
+      chosenModel = 'BOB';
+      chosenZone = bestBob;
+    }
+  } else {
+    // BOTH_FVG_IFVG: Prefer active FVG first, else active IFVG
+    if (bestFvg && !bestFvg.evalResult.invalidated) {
+      chosenModel = 'FVG';
+      chosenZone = bestFvg;
+    } else if (bestIfvg && !bestIfvg.evalResult.invalidated) {
+      chosenModel = 'IFVG';
+      chosenZone = bestIfvg;
+    } else if (bestFvg) {
+      chosenModel = 'FVG';
+      chosenZone = bestFvg;
+    } else if (bestIfvg) {
+      chosenModel = 'IFVG';
+      chosenZone = bestIfvg;
+    }
+  }
+
+  const toZoneBox = (type: 'OB' | 'BOB', cand: ZoneCandidate | null): ZoneBox | null =>
+    cand
+      ? {
+          type,
+          direction,
+          low: cand.low,
+          high: cand.high,
+          midpoint: (cand.low + cand.high) / 2,
+          formedAt: cand.formedAt,
+        }
+      : null;
+
+  if (!chosenZone || chosenModel === 'NONE') {
+    return {
+      ...empty,
+      cisdConfirmed,
+      cisdIndex,
+      cisdLevel,
+      cisdTime,
+      chochConfirmed,
+      bosConfirmed,
+      displacementConfirmed,
+      displacementRatio: maxDispScore,
+      fvgLow: bestFvg?.low ?? null,
+      fvgHigh: bestFvg?.high ?? null,
+      fvgFormedIndex: bestFvg?.formedIdx ?? -1,
+      ifvgLow: bestIfvg?.low ?? null,
+      ifvgHigh: bestIfvg?.high ?? null,
+      ifvgFormedIndex: bestIfvg?.formedIdx ?? -1,
+      obZone: toZoneBox('OB', bestOb),
+      bobZone: toZoneBox('BOB', bestBob),
+    };
+  }
+
+  const validBarsWindow = Math.max(1, entryValidCandles);
+  const lastIdx = entryBars.length - 1;
+  let fvgInvalidated = chosenZone.evalResult.invalidated;
+  let retestConfirmed = chosenZone.evalResult.retestConfirmed;
+  let expiredReason: string | undefined;
+
+  if (enforceFreshness && retestConfirmed && chosenZone.evalResult.confirmIdx >= 0) {
+    const barsSinceConfirm = lastIdx - chosenZone.evalResult.confirmIdx;
+    if (barsSinceConfirm > validBarsWindow) {
+      fvgInvalidated = true;
+      retestConfirmed = false;
+      expiredReason = `Entry Window Expired (${barsSinceConfirm} > ${validBarsWindow} bars)`;
+    }
+  }
+
+  return {
+    cisdConfirmed,
+    cisdIndex,
+    cisdLevel,
+    cisdTime,
+    chochConfirmed,
+    bosConfirmed,
+    displacementConfirmed,
+    displacementRatio: maxDispScore,
+    fvgLow: bestFvg?.low ?? null,
+    fvgHigh: bestFvg?.high ?? null,
+    fvgFormedIndex: bestFvg?.formedIdx ?? -1,
+    ifvgLow: bestIfvg?.low ?? null,
+    ifvgHigh: bestIfvg?.high ?? null,
+    ifvgFormedIndex: bestIfvg?.formedIdx ?? -1,
+    obZone: toZoneBox('OB', bestOb),
+    bobZone: toZoneBox('BOB', bestBob),
+    activeZoneLow: chosenZone.low,
+    activeZoneHigh: chosenZone.high,
+    fvgInvalidated,
+    expiredReason,
+    matchedModel: chosenModel,
+    retestConfirmed,
+    confirmPrice: chosenZone.evalResult.confirmPrice,
+    confirmCandleTime: chosenZone.evalResult.confirmCandleTime,
+  };
+}
+
+function computeScoreBreakdown(params: {
+  reclaimed: boolean;
+  doubleSweep: boolean;
+  cisdConfirmed: boolean;
+  chochConfirmed: boolean;
+  bosConfirmed: boolean;
+  displacementConfirmed: boolean;
+  activeZoneFormed: boolean;
+  retestConfirmed: boolean;
+  premiumDiscountAligned: boolean;
+  sdAligned: boolean;
+}): { setupScore: number; setupTier: SetupTier; scoreBreakdown: SetupScoreBreakdown } {
+  const crtReclaim = params.reclaimed && !params.doubleSweep ? 20 : 0;
+  const cisd = params.cisdConfirmed ? 15 : 0;
+  const structureShift =
+    params.chochConfirmed && params.bosConfirmed
+      ? 15
+      : params.chochConfirmed || params.bosConfirmed
+      ? 10
+      : 0;
+  const displacement = params.displacementConfirmed ? 10 : 0;
+  const zoneFormed = params.activeZoneFormed ? 15 : 0;
+  const retestConfirmed = params.retestConfirmed ? 15 : 0;
+  const premiumDiscount = params.premiumDiscountAligned ? 5 : 0;
+  const supplyDemand = params.sdAligned ? 5 : 0;
+
+  const setupScore =
+    crtReclaim +
+    cisd +
+    structureShift +
+    displacement +
+    zoneFormed +
+    retestConfirmed +
+    premiumDiscount +
+    supplyDemand;
+
+  return {
+    setupScore,
+    setupTier: getSetupTier(setupScore),
+    scoreBreakdown: {
+      crtReclaim,
+      cisd,
+      structureShift,
+      displacement,
+      zoneFormed,
+      retestConfirmed,
+      premiumDiscount,
+      supplyDemand,
+    },
+  };
+}
+
+/**
+ * Full 3-Layer CSIF CRT–SMC–ICT Fusion Engine for one symbol & one Approved MTF Pair:
+ * Layer 1 (CRT) -> Layer 2 (SMC/ICT 11 Modules) -> Layer 3 (Trade Planning + 100-Pt Score).
+ */
+export function analyzeSingleSymbolPair(
+  item: UniverseItem,
+  pair: MtfPairConfig,
+  crtBars: ScannerBar[],
+  entryBars: ScannerBar[],
+  config: FusionScanConfig
+): FusionScannerResult {
+  const ltp =
+    entryBars.length > 0
+      ? entryBars[entryBars.length - 1].close
+      : crtBars.length > 0
+      ? crtBars[crtBars.length - 1].close
+      : 0;
+  const tickSize = getInstrumentTickSize(ltp, item.exchange);
+  const atrRaw = calcAtr(entryBars.length >= 14 ? entryBars : crtBars, 14);
+  const atr = roundToTick(atrRaw, tickSize);
+  const atrBuffer = Math.max(tickSize * 2, roundToTick(atrRaw * 0.25, tickSize));
+  const scannedAt = new Date().toLocaleTimeString('en-IN', { hour12: false });
+
+  const zeroScore = computeScoreBreakdown({
+    reclaimed: false,
+    doubleSweep: false,
+    cisdConfirmed: false,
+    chochConfirmed: false,
+    bosConfirmed: false,
+    displacementConfirmed: false,
+    activeZoneFormed: false,
+    retestConfirmed: false,
+    premiumDiscountAligned: false,
+    sdAligned: false,
+  });
+
+  const baseResult: FusionScannerResult = {
+    id: `${item.symbol}__${pair.id}`,
+    symbol: item.symbol,
+    shortCode: item.shortCode,
+    name: item.name,
+    sector: item.sector,
+    exchange: item.exchange,
+    pairId: pair.id,
+    pairLabel: pair.label,
+    crtTimeframe: pair.crtTimeframeLabel,
+    entryTimeframe: pair.entryTimeframeLabel,
+    ltp: roundToTick(ltp, tickSize),
+    tickSize,
+    atr,
+    atrBuffer,
+    direction: 'NEUTRAL',
+    status: 'WAIT – CRT HISTORY',
+    entryModelMatched: 'NONE',
+    m1High: null,
+    m1Low: null,
+    m1Date: '--',
+    m2High: null,
+    m2Low: null,
+    m2Close: null,
+    m2Date: '--',
+    sweepType: 'NONE',
+    reclaimed: false,
+    cisdConfirmed: false,
+    cisdLevel: null,
+    cisdTime: null,
+    chochConfirmed: false,
+    bosConfirmed: false,
+    displacementConfirmed: false,
+    displacementRatio: 0,
+    premiumDiscountAligned: false,
+    locationZone: 'NEUTRAL',
+    sdAligned: false,
+    fvgLow: null,
+    fvgHigh: null,
+    ifvgLow: null,
+    ifvgHigh: null,
+    obZone: null,
+    bobZone: null,
+    demandZone: null,
+    supplyZone: null,
+    ...zeroScore,
+    plannedEntry: null,
+    confirmedEntry: null,
+    stopLoss: null,
+    riskPerUnit: null,
+    target1_2R: null,
+    target2_3R: null,
+    riskRewardLabel: '1:2 / 1:3',
+    retestConfirmed: false,
+    confirmCandleTime: null,
+    notes: [],
+    scannedAt,
+  };
+
+  // LAYER 1 – CRT Engine
+  const layer1 = runLayer1CrtEngine(crtBars);
+  if (!layer1.hasEnoughHistory || entryBars.length < 8 || !layer1.chosenM1 || !layer1.chosenM2) {
+    baseResult.notes.push('Insufficient historical bars for M1/M2/M3 CRT structure.');
+    return baseResult;
+  }
+
+  const sdZones = detectSupplyDemandAndOB(entryBars, config.pivotLeft, config.pivotRight);
+
+  const enriched: FusionScannerResult = {
+    ...baseResult,
+    m1High: roundToTick(layer1.chosenM1.high, tickSize),
+    m1Low: roundToTick(layer1.chosenM1.low, tickSize),
+    m1Date: layer1.chosenM1.time.slice(0, 10),
+    m2High: roundToTick(layer1.chosenM2.high, tickSize),
+    m2Low: roundToTick(layer1.chosenM2.low, tickSize),
+    m2Close: roundToTick(layer1.chosenM2.close, tickSize),
+    m2Date: layer1.chosenM2.time.slice(0, 10),
+    sweepType: layer1.sweepType,
+    reclaimed: layer1.reclaimed,
+    direction: layer1.direction,
+    demandZone: sdZones.demandZone,
+    supplyZone: sdZones.supplyZone,
+  };
+
+  if (layer1.sweepType === 'DOUBLE_SWEEP') {
+    enriched.status = 'REJECTED';
+    enriched.rejectionReason = 'Double Sweep';
+    enriched.notes.push('Double Sweep Rule: M2 swept both M1 High and M1 Low -> Setup Rejected.');
+    return enriched;
+  }
+
+  if (layer1.sweepType === 'NONE') {
+    enriched.status = 'WAIT – SWEEP';
+    enriched.notes.push('M1 Reference Range marked. Waiting for M2 Liquidity Sweep.');
+    return enriched;
+  }
+
+  if (!layer1.reclaimed) {
+    enriched.status = 'WAIT – RECLAIM';
+    enriched.notes.push(
+      `M2 swept ${layer1.direction === 'BULLISH' ? 'M1 Low (SSL)' : 'M1 High (BSL)'}, waiting for close back inside M1 range.`
+    );
+    return enriched;
+  }
+
+  if (layer1.isLiveFormingM2) {
+    enriched.notes.push(`Live ${pair.crtTimeframeLabel} M2 currently inside M1 reclaim range (forming).`);
+  }
+
+  // LAYER 2 – SMC/ICT Confirmation Engine
+  const dir = layer1.direction as 'BULLISH' | 'BEARISH';
+  const m2Extreme = dir === 'BULLISH' ? layer1.chosenM2.low : layer1.chosenM2.high;
+
+  const entryEval = evaluateEntryTimeframe(
+    entryBars,
+    dir,
+    layer1.chosenM2.timestamp,
+    m2Extreme,
+    config.entryValidCandles,
+    config.entryModel
+  );
+
+  // Supply/Demand Context & Premium/Discount Entry Location Filter
+  const dealingHigh = Math.max(layer1.chosenM1.high, layer1.chosenM2.high);
+  const dealingLow = Math.min(layer1.chosenM1.low, layer1.chosenM2.low);
+  const rangeSplit = (dealingHigh + dealingLow) / 2;
+  const activeReferencePrice =
+    entryEval.activeZoneLow !== null && entryEval.activeZoneHigh !== null
+      ? (entryEval.activeZoneLow + entryEval.activeZoneHigh) / 2
+      : ltp;
+
+  const locationZone: 'DISCOUNT' | 'PREMIUM' =
+    activeReferencePrice <= rangeSplit ? 'DISCOUNT' : 'PREMIUM';
+  const premiumDiscountAligned =
+    (dir === 'BULLISH' && locationZone === 'DISCOUNT') ||
+    (dir === 'BEARISH' && locationZone === 'PREMIUM');
+
+  const sdAligned =
+    dir === 'BULLISH'
+      ? Boolean(
+          sdZones.demandZone &&
+            activeReferencePrice >= sdZones.demandZone.low - atrRaw &&
+            (!sdZones.supplyZone || activeReferencePrice < sdZones.supplyZone.low)
+        )
+      : Boolean(
+          sdZones.supplyZone &&
+            activeReferencePrice <= sdZones.supplyZone.high + atrRaw &&
+            (!sdZones.demandZone || activeReferencePrice > sdZones.demandZone.high)
+        );
+
+  enriched.cisdConfirmed = entryEval.cisdConfirmed;
+  enriched.cisdLevel = entryEval.cisdLevel ? roundToTick(entryEval.cisdLevel, tickSize) : null;
+  enriched.cisdTime = entryEval.cisdTime;
+  enriched.chochConfirmed = entryEval.chochConfirmed;
+  enriched.bosConfirmed = entryEval.bosConfirmed;
+  enriched.displacementConfirmed = entryEval.displacementConfirmed;
+  enriched.displacementRatio = entryEval.displacementRatio;
+  enriched.premiumDiscountAligned = premiumDiscountAligned;
+  enriched.locationZone = locationZone;
+  enriched.sdAligned = sdAligned;
+
+  enriched.fvgLow = entryEval.fvgLow !== null ? roundToTick(entryEval.fvgLow, tickSize) : null;
+  enriched.fvgHigh = entryEval.fvgHigh !== null ? roundToTick(entryEval.fvgHigh, tickSize) : null;
+  enriched.ifvgLow = entryEval.ifvgLow !== null ? roundToTick(entryEval.ifvgLow, tickSize) : null;
+  enriched.ifvgHigh = entryEval.ifvgHigh !== null ? roundToTick(entryEval.ifvgHigh, tickSize) : null;
+  enriched.obZone = entryEval.obZone ?? (dir === 'BULLISH' ? sdZones.obBull : sdZones.obBear);
+  enriched.bobZone = entryEval.bobZone ?? (dir === 'BULLISH' ? sdZones.bobBull : sdZones.bobBear);
+  enriched.entryModelMatched = entryEval.matchedModel;
+  enriched.retestConfirmed = entryEval.retestConfirmed;
+  enriched.confirmCandleTime = entryEval.confirmCandleTime;
+
+  const applyScore = (activeZoneFormed: boolean, retestFlag: boolean) => {
+    const scored = computeScoreBreakdown({
+      reclaimed: true,
+      doubleSweep: false,
+      cisdConfirmed: entryEval.cisdConfirmed,
+      chochConfirmed: entryEval.chochConfirmed,
+      bosConfirmed: entryEval.bosConfirmed,
+      displacementConfirmed: entryEval.displacementConfirmed,
+      activeZoneFormed,
+      retestConfirmed: retestFlag,
+      premiumDiscountAligned,
+      sdAligned,
+    });
+    enriched.setupScore = scored.setupScore;
+    enriched.setupTier = scored.setupTier;
+    enriched.scoreBreakdown = scored.scoreBreakdown;
+  };
+
+  if (!entryEval.cisdConfirmed) {
+    applyScore(false, false);
+    enriched.status = 'WAIT – CISD PENDING';
+    enriched.notes.push(
+      `M2 Reclaim confirmed on ${pair.crtTimeframeLabel}. Waiting for ${dir} CISD on ${pair.entryTimeframeLabel}.`
+    );
+    return enriched;
+  }
+
+  if (entryEval.matchedModel === 'NONE' || entryEval.activeZoneLow === null || entryEval.activeZoneHigh === null) {
+    applyScore(false, false);
+    enriched.status = 'WAIT – FVG NOT FORMED';
+    enriched.notes.push(
+      `${dir} CISD confirmed at ₹${enriched.cisdLevel}. Waiting for ${config.entryModel} zone formation.`
+    );
+    return enriched;
+  }
+
+  // LAYER 3 – Trade Planning & Scoring Engine (Strict Mandatory Gate)
+  const activeLow = entryEval.activeZoneLow;
+  const activeHigh = entryEval.activeZoneHigh;
+  const midpoint = roundToTick((activeLow + activeHigh) / 2, tickSize);
+  const stopLoss =
+    dir === 'BULLISH'
+      ? roundToTick(layer1.chosenM2.low - atrBuffer, tickSize)
+      : roundToTick(layer1.chosenM2.high + atrBuffer, tickSize);
+
+  const confirmedPrice =
+    entryEval.retestConfirmed && entryEval.confirmPrice !== null
+      ? roundToTick(entryEval.confirmPrice, tickSize)
+      : null;
+  const activeEntry = confirmedPrice ?? midpoint;
+
+  const validGeometry = dir === 'BULLISH' ? activeEntry > stopLoss : activeEntry < stopLoss;
+  if (!validGeometry) {
+    applyScore(false, false);
+    enriched.plannedEntry = midpoint;
+    enriched.stopLoss = stopLoss;
+    enriched.status = 'REJECTED';
+    enriched.rejectionReason = 'Invalid SL Geometry';
+    enriched.notes.push('Entry level sits beyond M2 Sweep SL extreme -> Setup Rejected.');
+    return enriched;
+  }
+
+  const risk = Math.max(tickSize, Math.abs(activeEntry - stopLoss));
+  const t1 =
+    dir === 'BULLISH'
+      ? roundToTick(activeEntry + risk * 2, tickSize)
+      : roundToTick(activeEntry - risk * 2, tickSize);
+  const t2 =
+    dir === 'BULLISH'
+      ? roundToTick(activeEntry + risk * 3, tickSize)
+      : roundToTick(activeEntry - risk * 3, tickSize);
+
+  enriched.plannedEntry = midpoint;
+  enriched.stopLoss = stopLoss;
+  enriched.riskPerUnit = roundToTick(risk, tickSize);
+  enriched.target1_2R = t1;
+  enriched.target2_3R = t2;
+
+  if (entryEval.fvgInvalidated) {
+    applyScore(false, false);
+    enriched.status = 'REJECTED';
+    enriched.rejectionReason = entryEval.expiredReason || `${entryEval.matchedModel} Invalidated`;
+    enriched.notes.push(
+      entryEval.expiredReason
+        ? `${entryEval.matchedModel} ${entryEval.expiredReason}.`
+        : `${entryEval.matchedModel} Zone invalidated (price closed beyond zone/SL against setup direction).`
+    );
+    return enriched;
+  }
+
+  applyScore(true, entryEval.retestConfirmed);
+
+  // Mandatory Gate: Score alone NEVER triggers BUY/SELL without Retest Confirmation
+  if (!entryEval.retestConfirmed) {
+    enriched.status = 'FVG FORMED – RETEST PENDING';
+    enriched.notes.push(
+      `${entryEval.matchedModel} Zone ₹${roundToTick(activeLow, tickSize)}–₹${roundToTick(activeHigh, tickSize)} formed (Score ${enriched.setupScore}/100 · ${enriched.setupTier}). Waiting for retest confirmation.`
+    );
+    return enriched;
+  }
+
+  enriched.confirmedEntry = confirmedPrice ?? midpoint;
+  enriched.status = dir === 'BULLISH' ? 'BUY' : 'SELL';
+  enriched.notes.push(
+    `Retest Confirmed (${enriched.setupScore}/100 · ${enriched.setupTier}): ${enriched.status} @ ₹${enriched.confirmedEntry} · SL ₹${stopLoss} · T1(2R) ₹${t1} · T2(3R) ₹${t2}.`
+  );
+  return enriched;
+}
+
+const ENTRY_MODELS_FOR_COMPARISON: { id: CoreEntryZoneModel; label: string }[] = [
+  { id: 'FVG', label: 'FVG (Primary)' },
+  { id: 'IFVG', label: 'IFVG (Inversion FVG)' },
+  { id: 'OB', label: 'Order Block (OB)' },
+  { id: 'BOB', label: 'Breaker Block (BOB)' },
+];
+
+/**
+ * Runs historical Multi-Timeframe Backtest across ALL 5 Approved Pairs AND
+ * independently compares all 4 SMC Entry Models (FVG vs IFVG vs OB vs BOB).
+ */
+export async function runFusionBacktest(
+  items: UniverseItem[],
+  config: FusionScanConfig
+): Promise<{
+  pairPerformance: MtfPairPerformance[];
+  modelPerformance: EntryModelPerformance[];
+  trades: FusionBacktestTrade[];
+}> {
+  const sampleItems = items.slice(0, 15);
+  const symbols = sampleItems.map((u) => u.symbol);
+
+  const [bars1mo, bars1wk, bars1d, bars4h, bars1h, bars30m, bars5m] = await Promise.all([
+    fetchFusionCandlesBatch(symbols, '1mo', '2y'),
+    fetchFusionCandlesBatch(symbols, '1wk', '1y'),
+    fetchFusionCandlesBatch(symbols, '1d', config.dailyHistoryRange),
+    fetchFusionCandlesBatch(symbols, '4h', '3mo'),
+    fetchFusionCandlesBatch(symbols, '1h', '1mo'),
+    fetchFusionCandlesBatch(symbols, '30m', '1mo'),
+    fetchFusionCandlesBatch(symbols, '5m', '5d'),
+  ]);
+
+  const intervalDataMap: Record<string, Record<string, ScannerBar[]>> = {
+    '1mo': bars1mo,
+    '1wk': bars1wk,
+    '1d': bars1d,
+    '4h': bars4h,
+    '1h': bars1h,
+    '30m': bars30m,
+    '5m': bars5m,
+  };
+
+  const trades: FusionBacktestTrade[] = [];
+  const pairPerfMap = new Map<MtfPairId, MtfPairPerformance>();
+  const modelPerfMap = new Map<CoreEntryZoneModel, EntryModelPerformance>();
+
+  for (const pair of APPROVED_MTF_PAIRS) {
+    pairPerfMap.set(pair.id, {
+      pairId: pair.id,
+      pairLabel: pair.label,
+      totalSetups: 0,
+      confirmedTrades: 0,
+      wins2R: 0,
+      wins3R: 0,
+      losses: 0,
+      winRatePct: 0,
+      netR: 0,
+      profitFactor: 0,
+      avgRiskPct: 0,
+    });
+  }
+
+  for (const em of ENTRY_MODELS_FOR_COMPARISON) {
+    modelPerfMap.set(em.id, {
+      entryModel: em.id,
+      label: em.label,
+      totalSetups: 0,
+      confirmedTrades: 0,
+      wins2R: 0,
+      wins3R: 0,
+      losses: 0,
+      winRatePct: 0,
+      netR: 0,
+      profitFactor: 0,
+    });
+  }
+
+  const simulateOutcome = (
+    entryBars: ScannerBar[],
+    evalRes: EntryEvalResult,
+    m2: ScannerBar,
+    dir: 'BULLISH' | 'BEARISH',
+    tickSize: number,
+    atrBuffer: number
+  ) => {
+    const fallbackMid =
+      evalRes.activeZoneLow !== null && evalRes.activeZoneHigh !== null
+        ? (evalRes.activeZoneLow + evalRes.activeZoneHigh) / 2
+        : m2.close;
+    const entry = roundToTick(evalRes.confirmPrice ?? fallbackMid, tickSize);
+    const stopLoss =
+      dir === 'BULLISH'
+        ? roundToTick(m2.low - atrBuffer, tickSize)
+        : roundToTick(m2.high + atrBuffer, tickSize);
+    if ((dir === 'BULLISH' && entry <= stopLoss) || (dir === 'BEARISH' && entry >= stopLoss)) {
+      return null;
+    }
+    const risk = Math.max(tickSize, Math.abs(entry - stopLoss));
+    const t1 = dir === 'BULLISH' ? roundToTick(entry + risk * 2, tickSize) : roundToTick(entry - risk * 2, tickSize);
+    const t2 = dir === 'BULLISH' ? roundToTick(entry + risk * 3, tickSize) : roundToTick(entry - risk * 3, tickSize);
+
+    const confirmIdx = evalRes.confirmCandleTime
+      ? entryBars.findIndex((b) => b.time === evalRes.confirmCandleTime)
+      : -1;
+    if (confirmIdx < 0 || confirmIdx >= entryBars.length - 1) return null;
+
+    let outcome: 'WIN_3R' | 'WIN_2R' | 'LOSS' = 'LOSS';
+    let rMultiple = -1;
+    let exitPrice = stopLoss;
+    let exitDate = entryBars[entryBars.length - 1].time.slice(0, 10);
+    let hitT1 = false;
+    let resolved = false;
+
+    for (let k = confirmIdx + 1; k < entryBars.length; k++) {
+      const bar = entryBars[k];
+      if (dir === 'BULLISH') {
+        if (bar.low <= stopLoss) {
+          if (hitT1) {
+            break;
+          }
+          outcome = 'LOSS';
+          rMultiple = -1;
+          exitPrice = stopLoss;
+          exitDate = bar.time.slice(0, 10);
+          resolved = true;
+          break;
+        }
+        if (bar.high >= t2) {
+          outcome = 'WIN_3R';
+          rMultiple = 3;
+          exitPrice = t2;
+          exitDate = bar.time.slice(0, 10);
+          resolved = true;
+          break;
+        }
+        if (bar.high >= t1 && !hitT1) {
+          hitT1 = true;
+          outcome = 'WIN_2R';
+          rMultiple = 2;
+          exitPrice = t1;
+          exitDate = bar.time.slice(0, 10);
+          resolved = true;
+        }
+      } else {
+        if (bar.high >= stopLoss) {
+          if (hitT1) {
+            break;
+          }
+          outcome = 'LOSS';
+          rMultiple = -1;
+          exitPrice = stopLoss;
+          exitDate = bar.time.slice(0, 10);
+          resolved = true;
+          break;
+        }
+        if (bar.low <= t2) {
+          outcome = 'WIN_3R';
+          rMultiple = 3;
+          exitPrice = t2;
+          exitDate = bar.time.slice(0, 10);
+          resolved = true;
+          break;
+        }
+        if (bar.low <= t1 && !hitT1) {
+          hitT1 = true;
+          outcome = 'WIN_2R';
+          rMultiple = 2;
+          exitPrice = t1;
+          exitDate = bar.time.slice(0, 10);
+          resolved = true;
+        }
+      }
+    }
+
+    if (!resolved) return null;
+    return { entry, stopLoss, risk, t1, t2, outcome, rMultiple, exitPrice, exitDate };
+  };
+
+  for (const item of sampleItems) {
+    for (const pair of APPROVED_MTF_PAIRS) {
+      const crtBars = intervalDataMap[pair.crtInterval]?.[item.symbol] ?? [];
+      const entryBars = intervalDataMap[pair.entryInterval]?.[item.symbol] ?? [];
+      if (crtBars.length < 4 || entryBars.length < 15) continue;
+
+      const perf = pairPerfMap.get(pair.id)!;
+      const tickSize = getInstrumentTickSize(crtBars[crtBars.length - 1].close, item.exchange);
+      const atrRaw = calcAtr(entryBars, 14);
+      const atrBuffer = Math.max(tickSize * 2, roundToTick(atrRaw * 0.25, tickSize));
+
+      const startIdx = Math.max(1, crtBars.length - 10);
+      for (let idx = startIdx; idx < crtBars.length - 1; idx++) {
+        const m1 = crtBars[idx - 1];
+        const m2 = crtBars[idx];
+        const sweptLow = m2.low < m1.low;
+        const sweptHigh = m2.high > m1.high;
+        if (sweptLow && sweptHigh) continue;
+        if (!sweptLow && !sweptHigh) continue;
+
+        const dir: 'BULLISH' | 'BEARISH' = sweptLow ? 'BULLISH' : 'BEARISH';
+        const reclaimed = m2.close >= m1.low && m2.close <= m1.high;
+        if (!reclaimed) continue;
+
+        perf.totalSetups += 1;
+        const m2Extreme = dir === 'BULLISH' ? m2.low : m2.high;
+        const m3EndTs = idx + 2 < crtBars.length ? crtBars[idx + 2].timestamp : undefined;
+
+        // 1. Selected Entry Model performance across 5 MTF Pairs
+        const evalRes = evaluateEntryTimeframe(
+          entryBars,
+          dir,
+          m2.timestamp,
+          m2Extreme,
+          config.entryValidCandles,
+          config.entryModel,
+          false,
+          m3EndTs
+        );
+
+        if (evalRes.cisdConfirmed && evalRes.matchedModel !== 'NONE' && !evalRes.fvgInvalidated && evalRes.retestConfirmed) {
+          const sim = simulateOutcome(entryBars, evalRes, m2, dir, tickSize, atrBuffer);
+          if (sim) {
+            perf.confirmedTrades += 1;
+            if (sim.outcome === 'WIN_3R') perf.wins3R += 1;
+            else if (sim.outcome === 'WIN_2R') perf.wins2R += 1;
+            else perf.losses += 1;
+            perf.netR += sim.rMultiple;
+            perf.avgRiskPct += sim.entry > 0 ? (sim.risk / sim.entry) * 100 : 0;
+
+            trades.push({
+              id: `${item.shortCode}-${pair.id}-${idx}`,
+              symbol: item.symbol,
+              shortCode: item.shortCode,
+              pairId: pair.id,
+              pairLabel: pair.label,
+              direction: dir,
+              entryModel: evalRes.matchedModel,
+              signalDate: m2.time.slice(0, 10),
+              entry: sim.entry,
+              stopLoss: sim.stopLoss,
+              target1_2R: sim.t1,
+              target2_3R: sim.t2,
+              exitPrice: sim.exitPrice,
+              exitDate: sim.exitDate,
+              outcome: sim.outcome,
+              rMultiple: sim.rMultiple,
+            });
+          }
+        }
+
+        // 2. Independent Comparative Evaluation per SMC Entry Model (FVG vs IFVG vs OB vs BOB)
+        for (const em of ENTRY_MODELS_FOR_COMPARISON) {
+          const mPerf = modelPerfMap.get(em.id)!;
+          mPerf.totalSetups += 1;
+          const mEval = evaluateEntryTimeframe(
+            entryBars,
+            dir,
+            m2.timestamp,
+            m2Extreme,
+            config.entryValidCandles,
+            em.id,
+            false,
+            m3EndTs
+          );
+          if (!mEval.cisdConfirmed || mEval.matchedModel === 'NONE' || mEval.fvgInvalidated || !mEval.retestConfirmed) {
+            continue;
+          }
+          const mSim = simulateOutcome(entryBars, mEval, m2, dir, tickSize, atrBuffer);
+          if (!mSim) continue;
+
+          mPerf.confirmedTrades += 1;
+          if (mSim.outcome === 'WIN_3R') mPerf.wins3R += 1;
+          else if (mSim.outcome === 'WIN_2R') mPerf.wins2R += 1;
+          else mPerf.losses += 1;
+          mPerf.netR += mSim.rMultiple;
+        }
+      }
+    }
+  }
+
+  const finalizeStats = <T extends { wins2R: number; wins3R: number; losses: number; confirmedTrades: number; netR: number }>(
+    raw: T
+  ) => {
+    const wins = raw.wins2R + raw.wins3R;
+    const grossWinR = raw.wins2R * 2 + raw.wins3R * 3;
+    const grossLossR = raw.losses * 1;
+    return {
+      ...raw,
+      winRatePct: raw.confirmedTrades > 0 ? Number(((wins / raw.confirmedTrades) * 100).toFixed(1)) : 0,
+      netR: Number(raw.netR.toFixed(1)),
+      profitFactor: grossLossR > 0 ? Number((grossWinR / grossLossR).toFixed(2)) : grossWinR > 0 ? 9.99 : 0,
+    };
+  };
+
+  const pairPerformance: MtfPairPerformance[] = Array.from(pairPerfMap.values()).map((perf) => ({
+    ...finalizeStats(perf),
+    avgRiskPct: perf.confirmedTrades > 0 ? Number((perf.avgRiskPct / perf.confirmedTrades).toFixed(2)) : 0,
+  }));
+
+  const modelPerformance: EntryModelPerformance[] = Array.from(modelPerfMap.values()).map(finalizeStats);
+
+  return { pairPerformance, modelPerformance, trades: trades.reverse() };
+}

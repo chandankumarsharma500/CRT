@@ -125,7 +125,7 @@ export const App: React.FC = () => {
       if (rawOrders) realOrders = JSON.parse(rawOrders);
     } catch {}
     try {
-      const raw5 = localStorage.getItem('algos5_positions_v1');
+      const raw5 = localStorage.getItem('csif_fusion_paper_v1');
       if (raw5) algo5Pos = JSON.parse(raw5);
     } catch {}
 
@@ -185,12 +185,12 @@ export const App: React.FC = () => {
           );
         }
       }
-      const raw5 = localStorage.getItem('algos5_positions_v1');
+      const raw5 = localStorage.getItem('csif_fusion_paper_v1');
       if (raw5) {
         const parsed5 = JSON.parse(raw5);
         if (Array.isArray(parsed5)) {
           localStorage.setItem(
-            'algos5_positions_v1',
+            'csif_fusion_paper_v1',
             JSON.stringify(
               parsed5.map((p: any) =>
                 p.status === 'OPEN'
@@ -320,7 +320,7 @@ export const App: React.FC = () => {
             <div>
               <div className="text-sm font-black tracking-tight flex items-center gap-2">
                 <span>ALGOS 5.0</span>
-                <span className="text-[10px] font-mono text-emerald-400 font-bold">NSE · BSE · US</span>
+                <span className="text-[10px] font-mono text-emerald-400 font-bold">CSIF CRT–SMC–ICT FUSION · NSE · BSE</span>
               </div>
               <div className="text-[10px] font-mono text-slate-400">
                 {marketHours.status} · {marketHours.istTimeString}

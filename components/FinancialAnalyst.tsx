@@ -52,7 +52,7 @@ export const FinancialAnalyst: React.FC = () => {
             if (raw) realOrders = JSON.parse(raw);
         } catch {}
         try {
-            const raw5 = localStorage.getItem('algos5_positions_v1');
+            const raw5 = localStorage.getItem('csif_fusion_paper_v1');
             if (raw5) algo5Pos = JSON.parse(raw5);
         } catch {}
 

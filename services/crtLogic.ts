@@ -454,11 +454,11 @@ export class CRTLogic {
         break;
     }
 
-    // Mathematical candle range modeling
+    // Mathematical candle range modeling (CRT High, Low & Open — zero 0.5 Equilibrium)
     const low = Math.round(currentPrice - (rangeSpan * offsetFactor));
     const high = Math.round(low + rangeSpan);
-    const equilibrium = Math.round((high + low) / 2);
     const open = Math.round(low + rangeSpan * 0.45);
+    const equilibrium = open; // Legacy field alias bound to Candle Open (no 0.5 midpoint)
     const close = currentPrice;
 
     // Check sweep conditions
@@ -466,14 +466,6 @@ export class CRTLogic {
     const isLowSwept = currentPrice <= low * 1.002 || currentPrice < low;
     const sweptPointsHigh = isHighSwept ? Math.max(0, Math.round(currentPrice - high)) : 0;
     const sweptPointsLow = isLowSwept ? Math.max(0, Math.round(low - currentPrice)) : 0;
-
-    // Determine Zone
-    let zone: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM' = 'EQUILIBRIUM';
-    if (currentPrice > equilibrium + (rangeSpan * 0.05)) {
-      zone = 'PREMIUM';
-    } else if (currentPrice < equilibrium - (rangeSpan * 0.05)) {
-      zone = 'DISCOUNT';
-    }
 
     // Determine Range State
     let state: CRTRangeState = 'INSIDE_RANGE';
@@ -487,15 +479,20 @@ export class CRTLogic {
       state = 'EXPANDING_BEARISH';
     }
 
-    // Determine CRT Bias
+    // Determine Zone purely by CRT Sweep & Candle Open (no 0.5 midpoint)
+    let zone: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM' = currentPrice >= open ? 'PREMIUM' : 'DISCOUNT';
+    if (state === 'LOW_SWEPT') zone = 'DISCOUNT';
+    else if (state === 'HIGH_SWEPT') zone = 'PREMIUM';
+
+    // Determine CRT Bias strictly from M2 Sweep/Reclaim or Candle Open polarity
     let bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
-    if (state === 'LOW_SWEPT' || (zone === 'DISCOUNT' && currentPrice > open)) {
+    if (state === 'LOW_SWEPT' || state === 'EXPANDING_BULLISH') {
       bias = 'BULLISH';
-    } else if (state === 'HIGH_SWEPT' || (zone === 'PREMIUM' && currentPrice < open)) {
+    } else if (state === 'HIGH_SWEPT' || state === 'EXPANDING_BEARISH') {
       bias = 'BEARISH';
-    } else if (zone === 'DISCOUNT') {
+    } else if (currentPrice > open) {
       bias = 'BULLISH';
-    } else if (zone === 'PREMIUM') {
+    } else if (currentPrice < open) {
       bias = 'BEARISH';
     }
 
@@ -670,7 +667,7 @@ export class CRTLogic {
       const mssLevel = Math.round(currentPrice - (riskBuf * 1.2));
       const fvgTop = Math.round(currentPrice + (riskBuf * 0.4));
       const fvgBottom = Math.round(currentPrice - (riskBuf * 0.3));
-      const fvgCE = Math.round((fvgTop + fvgBottom) / 2); // 50% Consequent Encroachment
+      const fvgCE = Math.round((fvgTop + fvgBottom) / 2); // FVG Entry Midpoint
       const stopLoss5M = Math.round(Math.max(high + 4, currentPrice + riskBuf));
       const riskPoints = Math.max(12, Math.abs(stopLoss5M - fvgCE));
       const rewardPoints2 = Math.abs(fvgCE - low);

@@ -1123,13 +1123,9 @@ const CRTCandleCard: React.FC<CRTCandleCardProps> = ({ marking, currentPrice, on
 
           {/* Candle Range Vertical Gauge */}
           <div className="relative h-28 w-full bg-slate-900 rounded-xl border border-slate-800 overflow-hidden my-2 flex items-center justify-center">
-            {/* Premium / Discount Background split */}
-            <div className="absolute top-0 inset-x-0 h-1/2 bg-rose-500/5" title="Premium Zone" />
-            <div className="absolute bottom-0 inset-x-0 h-1/2 bg-emerald-500/5" title="Discount Zone" />
-
             {/* Candle Open Marker */}
             <div 
-              className="absolute inset-x-0 border-b border-slate-500/50 z-10" 
+              className="absolute inset-x-0 border-b border-dashed border-amber-400/60 z-10" 
               style={{ bottom: `${openRatio}%` }} 
             />
 
@@ -1161,11 +1157,11 @@ const CRTCandleCard: React.FC<CRTCandleCardProps> = ({ marking, currentPrice, on
             <span className="font-bold text-slate-200">₹{marking.open.toLocaleString()}</span>
           </div>
           <div className="flex items-center justify-between p-2 rounded-xl bg-slate-950/50 border border-slate-800">
-            <span className="text-slate-400 text-[11px]">Active Zone:</span>
+            <span className="text-slate-400 text-[11px]">CRT Range State:</span>
             <span className={`font-bold ${
-              marking.zone === 'DISCOUNT' ? 'text-emerald-400' : 'text-rose-400'
+              marking.bias === 'BULLISH' ? 'text-emerald-400' : 'text-rose-400'
             }`}>
-              {marking.zone} ({currentRatio > 50 ? `+${(currentRatio - 50).toFixed(1)}%` : `-${(50 - currentRatio).toFixed(1)}%`})
+              {marking.bias} ({currentPrice >= marking.open ? `+${(currentPrice - marking.open).toFixed(0)}` : `${(currentPrice - marking.open).toFixed(0)}`} vs Open)
             </span>
           </div>
           <div className="flex items-center justify-between p-2 rounded-xl bg-slate-950/50 border border-slate-800">

@@ -1302,7 +1302,7 @@ async function startServer() {
     volume: number;
   }
 
-  const ALLOWED_SCANNER_INTERVALS = new Set(['5m', '15m', '1h', '60m', '1d', '1wk']);
+  const ALLOWED_SCANNER_INTERVALS = new Set(['5m', '15m', '30m', '1h', '60m', '1d', '1wk', '1mo']);
   const ALLOWED_SCANNER_RANGES = new Set(['5d', '1mo', '2mo', '3mo', '6mo', '1y', '2y', '3y', '5y']);
   const SYMBOL_REGEX = /^[A-Z0-9^._=&-]{1,24}$/;
   const scannerCandleCache = new Map<string, { timestamp: number; bars: ScannerBar[] }>();
@@ -2058,6 +2058,42 @@ async function startServer() {
       saveDaemonState();
     }
     res.json(daemonState);
+  });
+
+  app.post('/api/alerts/telegram', async (req: Request, res: Response) => {
+    try {
+      const botToken = typeof req.body?.botToken === 'string' ? req.body.botToken.trim() : '';
+      const chatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim() : '';
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!botToken || !chatId || !text) {
+        res.status(400).json({ error: 'botToken, chatId, and text are required.' });
+        return;
+      }
+      if (!/^[0-9]{6,15}:[A-Za-z0-9_-]{20,60}$/.test(botToken)) {
+        res.status(400).json({ error: 'Invalid Telegram Bot Token format.' });
+        return;
+      }
+      const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: text.slice(0, 3800),
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const tgJson = await tgResp.json().catch(() => ({}));
+      if (!tgResp.ok || !tgJson?.ok) {
+        res.status(502).json({ error: tgJson?.description || `Telegram API error (${tgResp.status})` });
+        return;
+      }
+      res.json({ ok: true, messageId: tgJson?.result?.message_id ?? null });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: message });
+    }
   });
 
   // --- Vite Middleware (Dev) or Static Dist (Prod) ---
