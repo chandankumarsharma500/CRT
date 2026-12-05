@@ -579,6 +579,8 @@ async function startServer() {
     pcr: number | null;
     totalCallOi: number;
     totalPutOi: number;
+    totalCallOiChange: number;
+    totalPutOiChange: number;
     maxPain: number | null;
     maxCallOiStrike: number | null;
     maxPutOiStrike: number | null;
@@ -588,37 +590,143 @@ async function startServer() {
     rows: NormalizedOptionRow[];
   }
 
-  const OPTION_CHAIN_UNDERLYING_MAP: Record<
-    string,
-    {
-      canonical: string;
-      nseSymbol: string | null;
-      growwSlug: string | null;
-      dhanScrip: number;
-      dhanSeg: string;
-      altSeg?: string;
-      step: number;
-    }
-  > = {
+  interface OptionChainMeta {
+    canonical: string;
+    nseSymbol: string | null;
+    growwSlug: string | null;
+    dhanScrip: number;
+    dhanSeg: string;
+    altSeg?: string;
+    step: number;
+    isEquity?: boolean;
+  }
+
+  const OPTION_CHAIN_UNDERLYING_MAP: Record<string, OptionChainMeta> = {
     NIFTY: { canonical: 'NIFTY', nseSymbol: 'NIFTY', growwSlug: 'nifty', dhanScrip: 13, dhanSeg: 'IDX_I', step: 50 },
     'NIFTY 50': { canonical: 'NIFTY', nseSymbol: 'NIFTY', growwSlug: 'nifty', dhanScrip: 13, dhanSeg: 'IDX_I', step: 50 },
     NIFTY50: { canonical: 'NIFTY', nseSymbol: 'NIFTY', growwSlug: 'nifty', dhanScrip: 13, dhanSeg: 'IDX_I', step: 50 },
+    '^NSEI': { canonical: 'NIFTY', nseSymbol: 'NIFTY', growwSlug: 'nifty', dhanScrip: 13, dhanSeg: 'IDX_I', step: 50 },
     BANKNIFTY: { canonical: 'BANKNIFTY', nseSymbol: 'BANKNIFTY', growwSlug: 'nifty-bank', dhanScrip: 25, dhanSeg: 'IDX_I', step: 100 },
     'BANK NIFTY': { canonical: 'BANKNIFTY', nseSymbol: 'BANKNIFTY', growwSlug: 'nifty-bank', dhanScrip: 25, dhanSeg: 'IDX_I', step: 100 },
     'NIFTY BANK': { canonical: 'BANKNIFTY', nseSymbol: 'BANKNIFTY', growwSlug: 'nifty-bank', dhanScrip: 25, dhanSeg: 'IDX_I', step: 100 },
+    '^NSEBANK': { canonical: 'BANKNIFTY', nseSymbol: 'BANKNIFTY', growwSlug: 'nifty-bank', dhanScrip: 25, dhanSeg: 'IDX_I', step: 100 },
     FINNIFTY: { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
     'FIN NIFTY': { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
     'NIFTY FINANCIAL': { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
+    NIFTY_FIN_SERVICE: { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
+    'NIFTY_FIN_SERVICE.NS': { canonical: 'FINNIFTY', nseSymbol: 'FINNIFTY', growwSlug: 'nifty-financial-services', dhanScrip: 27, dhanSeg: 'IDX_I', step: 50 },
     MIDCPNIFTY: { canonical: 'MIDCPNIFTY', nseSymbol: 'MIDCPNIFTY', growwSlug: 'nifty-midcap-select', dhanScrip: 43, dhanSeg: 'IDX_I', step: 25 },
     'MIDCAP 50': { canonical: 'MIDCPNIFTY', nseSymbol: 'MIDCPNIFTY', growwSlug: 'nifty-midcap-select', dhanScrip: 43, dhanSeg: 'IDX_I', step: 25 },
     'NIFTY MIDCAP': { canonical: 'MIDCPNIFTY', nseSymbol: 'MIDCPNIFTY', growwSlug: 'nifty-midcap-select', dhanScrip: 43, dhanSeg: 'IDX_I', step: 25 },
+    '^NSEMDCP50': { canonical: 'MIDCPNIFTY', nseSymbol: 'MIDCPNIFTY', growwSlug: 'nifty-midcap-select', dhanScrip: 43, dhanSeg: 'IDX_I', step: 25 },
     SENSEX: { canonical: 'SENSEX', nseSymbol: null, growwSlug: 'sp-bse-sensex', dhanScrip: 51, dhanSeg: 'IDX_I', altSeg: 'IDX_B', step: 100 },
     'BSE SENSEX': { canonical: 'SENSEX', nseSymbol: null, growwSlug: 'sp-bse-sensex', dhanScrip: 51, dhanSeg: 'IDX_I', altSeg: 'IDX_B', step: 100 },
+    '^BSESN': { canonical: 'SENSEX', nseSymbol: null, growwSlug: 'sp-bse-sensex', dhanScrip: 51, dhanSeg: 'IDX_I', altSeg: 'IDX_B', step: 100 },
     BANKEX: { canonical: 'BANKEX', nseSymbol: null, growwSlug: null, dhanScrip: 52, dhanSeg: 'IDX_B', altSeg: 'IDX_I', step: 100 },
+    'BSE-BANK.BO': { canonical: 'BANKEX', nseSymbol: null, growwSlug: null, dhanScrip: 52, dhanSeg: 'IDX_B', altSeg: 'IDX_I', step: 100 },
   };
 
   const optionChainCache = new Map<string, { timestamp: number; payload: OptionChainPayload }>();
+  const equitySlugCache = new Map<string, string | null>([
+    ['RELIANCE', 'reliance-industries-ltd'],
+    ['TCS', 'tata-consultancy-services-ltd'],
+    ['HDFCBANK', 'hdfc-bank-ltd'],
+    ['ICICIBANK', 'icici-bank-ltd'],
+    ['INFY', 'infosys-ltd'],
+    ['SBIN', 'state-bank-of-india'],
+    ['BHARTIARTL', 'bharti-airtel-ltd'],
+    ['ITC', 'itc-ltd'],
+    ['LT', 'larsen-toubro-ltd'],
+    ['AXISBANK', 'axis-bank-ltd'],
+    ['KOTAKBANK', 'kotak-mahindra-bank-ltd'],
+    ['HINDUNILVR', 'hindustan-unilever-ltd'],
+    ['BAJFINANCE', 'bajaj-finance-ltd'],
+    ['MARUTI', 'maruti-suzuki-india-ltd'],
+    ['SUNPHARMA', 'sun-pharmaceutical-industries-ltd'],
+    ['TITAN', 'titan-company-ltd'],
+    ['NTPC', 'ntpc-ltd'],
+    ['POWERGRID', 'power-grid-corporation-of-india-ltd'],
+    ['ONGC', 'oil-natural-gas-corporation-ltd'],
+    ['TRENT', 'trent-ltd'],
+    ['TATASTEEL', 'tata-steel-ltd'],
+    ['WIPRO', 'wipro-ltd'],
+    ['HCLTECH', 'hcl-technologies-ltd'],
+    ['ADANIENT', 'adani-enterprises-ltd'],
+    ['ADANIPORTS', 'adani-ports-and-special-economic-zone-ltd'],
+    ['ASIANPAINT', 'asian-paints-ltd'],
+    ['ULTRACEMCO', 'ultratech-cement-ltd'],
+    ['BAJAJFINSV', 'bajaj-finserv-ltd'],
+    ['COALINDIA', 'coal-india-ltd'],
+    ['GRASIM', 'grasim-industries-ltd'],
+    ['INDUSINDBK', 'indusind-bank-ltd'],
+    ['TECHM', 'tech-mahindra-ltd'],
+    ['CIPLA', 'cipla-ltd'],
+    ['DRREDDY', 'dr-reddys-laboratories-ltd'],
+    ['M&M', 'mahindra-mahindra-ltd'],
+    ['BAJAJ-AUTO', 'bajaj-auto-ltd'],
+    ['HEROMOTOCO', 'hero-motocorp-ltd'],
+    ['JSWSTEEL', 'jsw-steel-ltd'],
+    ['HINDALCO', 'hindalco-industries-ltd'],
+    ['NESTLEIND', 'nestle-india-ltd'],
+    ['BRITANNIA', 'britannia-industries-ltd'],
+    ['BEL', 'bharat-electronics-ltd'],
+    ['HAL', 'hindustan-aeronautics-ltd'],
+    ['SBILIFE', 'sbi-life-insurance-company-ltd'],
+  ]);
   let nseSessionCache: { cookie: string; timestamp: number } | null = null;
+
+  async function resolveOptionChainMeta(rawSymbol: string): Promise<OptionChainMeta> {
+    if (OPTION_CHAIN_UNDERLYING_MAP[rawSymbol]) {
+      return OPTION_CHAIN_UNDERLYING_MAP[rawSymbol];
+    }
+    const cleanSym = rawSymbol.replace(/\.(NS|BO)$/i, '').trim();
+    if (OPTION_CHAIN_UNDERLYING_MAP[cleanSym]) {
+      return OPTION_CHAIN_UNDERLYING_MAP[cleanSym];
+    }
+    if (/^[A-Z0-9&-]{2,20}$/.test(cleanSym) && !cleanSym.startsWith('^')) {
+      let growwSlug = equitySlugCache.get(cleanSym);
+      if (growwSlug === undefined) {
+        try {
+          const sResp = await fetch(
+            `https://groww.in/v1/api/search/v3/query/global/st_p_query?page=0&query=${encodeURIComponent(cleanSym)}&size=10&entity_type=Stocks&web=true`,
+            {
+              headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+              signal: AbortSignal.timeout(4000),
+            }
+          );
+          if (sResp.ok) {
+            const sJson = (await sResp.json()) as {
+              data?: { content?: Array<{ nse_scrip_code?: string; search_id?: string; entity_type?: string }> };
+              content?: Array<{ nse_scrip_code?: string; search_id?: string; entity_type?: string }>;
+            };
+            const list = sJson?.data?.content || sJson?.content || [];
+            const exact = list.find(
+              (c) =>
+                c.nse_scrip_code?.toUpperCase() === cleanSym &&
+                c.search_id &&
+                (!c.entity_type || c.entity_type === 'Stocks')
+            );
+            growwSlug = exact?.search_id || null;
+          } else {
+            growwSlug = null;
+          }
+        } catch {
+          growwSlug = null;
+        }
+        equitySlugCache.set(cleanSym, growwSlug);
+      }
+      return {
+        canonical: cleanSym,
+        nseSymbol: cleanSym,
+        growwSlug,
+        dhanScrip: 0,
+        dhanSeg: 'NSE_FNO',
+        step: 10,
+        isEquity: true,
+      };
+    }
+    return OPTION_CHAIN_UNDERLYING_MAP.NIFTY;
+  }
 
   function getUpcomingFallbackExpiries(canonical = 'NIFTY', count = 5): string[] {
     const out: string[] = [];
@@ -639,6 +747,8 @@ async function startServer() {
   function computeOptionChainMetrics(rows: NormalizedOptionRow[]) {
     let totalCallOi = 0;
     let totalPutOi = 0;
+    let totalCallOiChange = 0;
+    let totalPutOiChange = 0;
     let maxCallOi = -1;
     let maxPutOi = -1;
     let maxCallOiStrike: number | null = null;
@@ -647,6 +757,8 @@ async function startServer() {
     for (const r of rows) {
       totalCallOi += r.call.oi;
       totalPutOi += r.put.oi;
+      totalCallOiChange += r.call.chgOi;
+      totalPutOiChange += r.put.chgOi;
       if (r.call.oi > maxCallOi && r.call.oi > 0) {
         maxCallOi = r.call.oi;
         maxCallOiStrike = r.strike;
@@ -679,7 +791,16 @@ async function startServer() {
       }
     }
 
-    return { totalCallOi, totalPutOi, pcr, maxPain, maxCallOiStrike, maxPutOiStrike };
+    return {
+      totalCallOi,
+      totalPutOi,
+      totalCallOiChange,
+      totalPutOiChange,
+      pcr,
+      maxPain,
+      maxCallOiStrike,
+      maxPutOiStrike,
+    };
   }
 
   async function refreshNseSessionCookie(): Promise<string> {
@@ -864,7 +985,7 @@ async function startServer() {
   }
 
   async function fetchNseOptionChain(
-    meta: { canonical: string; nseSymbol: string | null },
+    meta: { canonical: string; nseSymbol: string | null; isEquity?: boolean },
     requestedExpiry: string
   ): Promise<OptionChainPayload | null> {
     if (!meta.nseSymbol) return null;
@@ -872,8 +993,11 @@ async function startServer() {
       const cookie = await refreshNseSessionCookie();
       if (!cookie) return null;
 
+      const nseEndpoint = meta.isEquity
+        ? `https://www.nseindia.com/api/option-chain-equities?symbol=${encodeURIComponent(meta.nseSymbol)}`
+        : `https://www.nseindia.com/api/option-chain-indices?symbol=${encodeURIComponent(meta.nseSymbol)}`;
       const resp = await fetch(
-        `https://www.nseindia.com/api/option-chain-indices?symbol=${encodeURIComponent(meta.nseSymbol)}`,
+        nseEndpoint,
         {
           headers: {
             'User-Agent': BROWSER_USER_AGENT,
@@ -1119,6 +1243,73 @@ async function startServer() {
     }
   }
 
+  async function loadOptionChainPayload(
+    rawSymbol: string,
+    requestedExpiry: string,
+    force: boolean,
+    accessToken: string,
+    clientId: string
+  ): Promise<OptionChainPayload> {
+    const meta = await resolveOptionChainMeta(rawSymbol);
+    const isValidDhan =
+      Boolean(accessToken && clientId) &&
+      !clientId.toLowerCase().includes('demo') &&
+      !accessToken.toLowerCase().includes('demo') &&
+      accessToken.length >= 12 &&
+      meta.dhanScrip > 0;
+
+    const cacheKey = `${meta.canonical}:${requestedExpiry || 'NEAR'}:${isValidDhan ? 'DHAN' : 'PUB'}`;
+    const cachedEntry = optionChainCache.get(cacheKey);
+    const now = Date.now();
+    if (!force && cachedEntry && now - cachedEntry.timestamp < 15000) {
+      return { ...cachedEntry.payload, cached: true };
+    }
+
+    let payload: OptionChainPayload | null = null;
+
+    if (isValidDhan) {
+      payload = await fetchDhanOptionChain(meta, requestedExpiry, accessToken, clientId);
+    }
+
+    if (!payload && meta.growwSlug) {
+      payload = await fetchGrowwOptionChain(meta, requestedExpiry);
+    }
+
+    if (!payload && meta.nseSymbol) {
+      payload = await fetchNseOptionChain(meta, requestedExpiry);
+    }
+
+    if (!payload) {
+      const fallbackExpiries = getUpcomingFallbackExpiries(meta.canonical, 5);
+      payload = {
+        source: 'UNAVAILABLE',
+        symbol: meta.canonical,
+        spotPrice: 0,
+        expiryDates: fallbackExpiries,
+        activeExpiry:
+          requestedExpiry && fallbackExpiries.includes(requestedExpiry)
+            ? requestedExpiry
+            : fallbackExpiries[0] || '',
+        pcr: null,
+        totalCallOi: 0,
+        totalPutOi: 0,
+        totalCallOiChange: 0,
+        totalPutOiChange: 0,
+        maxPain: null,
+        maxCallOiStrike: null,
+        maxPutOiStrike: null,
+        timestamp: now,
+        message: meta.nseSymbol
+          ? 'Live exchange OI requires DhanHQ credentials in Broker Connect when NSE public feed blocks cloud server requests.'
+          : `${meta.canonical} live OI requires DhanHQ credentials in Broker Connect.`,
+        rows: [],
+      };
+    }
+
+    optionChainCache.set(cacheKey, { timestamp: now, payload });
+    return payload;
+  }
+
   const handleOptionChainRequest = async (req: Request, res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -1127,65 +1318,9 @@ async function startServer() {
       const rawSymbol = String(req.body?.symbol ?? req.query?.symbol ?? 'NIFTY').trim().toUpperCase();
       const requestedExpiry = String(req.body?.expiry ?? req.query?.expiry ?? '').trim();
       const force = req.query?.force === '1' || req.body?.force === true;
-
-      const meta =
-        OPTION_CHAIN_UNDERLYING_MAP[rawSymbol] || OPTION_CHAIN_UNDERLYING_MAP.NIFTY;
-
       const { accessToken, clientId } = resolveDhanHeaders(req);
-      const isValidDhan =
-        Boolean(accessToken && clientId) &&
-        !clientId.toLowerCase().includes('demo') &&
-        !accessToken.toLowerCase().includes('demo') &&
-        accessToken.length >= 12;
 
-      const cacheKey = `${meta.canonical}:${requestedExpiry || 'NEAR'}:${isValidDhan ? 'DHAN' : 'PUB'}`;
-      const cachedEntry = optionChainCache.get(cacheKey);
-      const now = Date.now();
-      if (!force && cachedEntry && now - cachedEntry.timestamp < 10000) {
-        res.json({ ...cachedEntry.payload, cached: true });
-        return;
-      }
-
-      let payload: OptionChainPayload | null = null;
-
-      if (isValidDhan) {
-        payload = await fetchDhanOptionChain(meta, requestedExpiry, accessToken, clientId);
-      }
-
-      if (!payload && meta.growwSlug) {
-        payload = await fetchGrowwOptionChain(meta, requestedExpiry);
-      }
-
-      if (!payload && meta.nseSymbol) {
-        payload = await fetchNseOptionChain(meta, requestedExpiry);
-      }
-
-      if (!payload) {
-        const fallbackExpiries = getUpcomingFallbackExpiries(meta.canonical, 5);
-        payload = {
-          source: 'UNAVAILABLE',
-          symbol: meta.canonical,
-          spotPrice: 0,
-          expiryDates: fallbackExpiries,
-          activeExpiry:
-            requestedExpiry && fallbackExpiries.includes(requestedExpiry)
-              ? requestedExpiry
-              : fallbackExpiries[0] || '',
-          pcr: null,
-          totalCallOi: 0,
-          totalPutOi: 0,
-          maxPain: null,
-          maxCallOiStrike: null,
-          maxPutOiStrike: null,
-          timestamp: now,
-          message: meta.nseSymbol
-            ? 'Live exchange OI requires DhanHQ credentials in Broker Connect when NSE public feed blocks cloud server requests. Showing exact Black-Scholes theoretical Greeks & pricing anchored to live spot.'
-            : `${meta.canonical} live OI requires DhanHQ credentials in Broker Connect. Showing exact Black-Scholes theoretical Greeks & pricing anchored to live spot.`,
-          rows: [],
-        };
-      }
-
-      optionChainCache.set(cacheKey, { timestamp: now, payload });
+      const payload = await loadOptionChainPayload(rawSymbol, requestedExpiry, force, accessToken, clientId);
       res.json(payload);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1199,6 +1334,8 @@ async function startServer() {
         pcr: null,
         totalCallOi: 0,
         totalPutOi: 0,
+        totalCallOiChange: 0,
+        totalPutOiChange: 0,
         maxPain: null,
         maxCallOiStrike: null,
         maxPutOiStrike: null,
@@ -1209,8 +1346,61 @@ async function startServer() {
     }
   };
 
+  const handleOptionChainSummaryRequest = async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+
+    try {
+      const rawSymbols = req.body?.symbols ?? req.query?.symbols ?? 'NIFTY,BANKNIFTY,FINNIFTY,MIDCPNIFTY,SENSEX';
+      const symbolList: string[] = Array.isArray(rawSymbols)
+        ? rawSymbols.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+        : String(rawSymbols)
+            .split(',')
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean);
+
+      const uniqueSymbols = Array.from(new Set(symbolList)).slice(0, 12);
+      const force = req.query?.force === '1' || req.body?.force === true;
+      const { accessToken, clientId } = resolveDhanHeaders(req);
+
+      const entries = await Promise.all(
+        uniqueSymbols.map(async (sym) => {
+          const payload = await loadOptionChainPayload(sym, '', force, accessToken, clientId);
+          return [
+            sym,
+            {
+              source: payload.source,
+              symbol: payload.symbol,
+              spotPrice: payload.spotPrice,
+              activeExpiry: payload.activeExpiry,
+              pcr: payload.pcr,
+              totalCallOi: payload.totalCallOi,
+              totalPutOi: payload.totalPutOi,
+              totalCallOiChange: payload.totalCallOiChange ?? 0,
+              totalPutOiChange: payload.totalPutOiChange ?? 0,
+              maxPain: payload.maxPain,
+              maxCallOiStrike: payload.maxCallOiStrike,
+              maxPutOiStrike: payload.maxPutOiStrike,
+              timestamp: payload.timestamp,
+            },
+          ] as const;
+        })
+      );
+
+      res.json({
+        timestamp: Date.now(),
+        summaries: Object.fromEntries(entries),
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      res.status(200).json({ timestamp: Date.now(), summaries: {}, error: message });
+    }
+  };
+
   app.get('/api/option-chain', handleOptionChainRequest);
   app.post('/api/option-chain', handleOptionChainRequest);
+  app.get('/api/option-chain/summary', handleOptionChainSummaryRequest);
+  app.post('/api/option-chain/summary', handleOptionChainSummaryRequest);
 
   // --- Existing Market Data Endpoints & Proxies ---
   app.get('/api/live-stream', async (_req: Request, res: Response) => {
@@ -1306,17 +1496,18 @@ async function startServer() {
   const ALLOWED_SCANNER_RANGES = new Set(['5d', '1mo', '2mo', '3mo', '6mo', '1y', '2y', '3y', '5y']);
   const SYMBOL_REGEX = /^[A-Z0-9^._=&-]{1,24}$/;
   const scannerCandleCache = new Map<string, { timestamp: number; bars: ScannerBar[] }>();
-  const SCANNER_CACHE_TTL_MS = 60_000;
+  const SCANNER_CACHE_TTL_MS = 15_000;
 
   async function fetchSingleYahooCandles(
     symbol: string,
     interval: string,
-    range: string
+    range: string,
+    force = false
   ): Promise<{ bars: ScannerBar[]; cached: boolean }> {
     const cacheKey = `${symbol}|${interval}|${range}`;
     const now = Date.now();
     const hit = scannerCandleCache.get(cacheKey);
-    if (hit && now - hit.timestamp < SCANNER_CACHE_TTL_MS) {
+    if (!force && hit && now - hit.timestamp < SCANNER_CACHE_TTL_MS) {
       return { bars: hit.bars, cached: true };
     }
 
@@ -1341,6 +1532,11 @@ async function startServer() {
       chart?: {
         error?: { description?: string };
         result?: Array<{
+          meta?: {
+            regularMarketPrice?: number;
+            regularMarketDayHigh?: number;
+            regularMarketDayLow?: number;
+          };
           timestamp?: number[];
           indicators?: {
             quote?: Array<{
@@ -1360,6 +1556,7 @@ async function startServer() {
     }
 
     const result = payload?.chart?.result?.[0];
+    const liveSpot = result?.meta?.regularMarketPrice;
     const timestamps = result?.timestamp ?? [];
     const q = result?.indicators?.quote?.[0] ?? {};
     const opens = q.open ?? [];
@@ -1401,6 +1598,13 @@ async function startServer() {
       });
     }
 
+    if (bars.length > 0 && typeof liveSpot === 'number' && Number.isFinite(liveSpot) && liveSpot > 0) {
+      const last = bars[bars.length - 1];
+      last.close = Number(liveSpot.toFixed(4));
+      if (liveSpot > last.high) last.high = Number(liveSpot.toFixed(4));
+      if (liveSpot < last.low) last.low = Number(liveSpot.toFixed(4));
+    }
+
     scannerCandleCache.set(cacheKey, { timestamp: now, bars });
     if (scannerCandleCache.size > 250) {
       const oldestKey = scannerCandleCache.keys().next().value;
@@ -1409,6 +1613,117 @@ async function startServer() {
 
     return { bars, cached: false };
   }
+
+  const liveBatchQuoteCache = new Map<
+    string,
+    { timestamp: number; price: number; previousClose: number; change: number; changePercent: number; marketTime: number }
+  >();
+  const LIVE_BATCH_QUOTE_TTL_MS = 2_500;
+
+  app.post('/api/quotes/batch', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+      const rawSymbols = req.body?.symbols;
+      if (!Array.isArray(rawSymbols) || rawSymbols.length === 0 || rawSymbols.length > 50) {
+        res.status(400).json({ error: 'Provide between 1 and 50 valid symbols.' });
+        return;
+      }
+
+      const cleanSymbols: string[] = [];
+      const seen = new Set<string>();
+      for (const s of rawSymbols) {
+        if (typeof s !== 'string') continue;
+        const norm = s.trim().toUpperCase();
+        if (SYMBOL_REGEX.test(norm) && !seen.has(norm)) {
+          seen.add(norm);
+          cleanSymbols.push(norm);
+        }
+      }
+
+      if (cleanSymbols.length === 0) {
+        res.status(400).json({ error: 'No valid symbols provided.' });
+        return;
+      }
+
+      const now = Date.now();
+      const quotes: Record<
+        string,
+        { price: number; previousClose: number; change: number; changePercent: number; marketTime: number }
+      > = {};
+      const toFetch: string[] = [];
+
+      for (const sym of cleanSymbols) {
+        const hit = liveBatchQuoteCache.get(sym);
+        if (hit && now - hit.timestamp < LIVE_BATCH_QUOTE_TTL_MS) {
+          quotes[sym] = {
+            price: hit.price,
+            previousClose: hit.previousClose,
+            change: hit.change,
+            changePercent: hit.changePercent,
+            marketTime: hit.marketTime,
+          };
+        } else {
+          toFetch.push(sym);
+        }
+      }
+
+      const CHUNK_SIZE = 10;
+      for (let i = 0; i < toFetch.length; i += CHUNK_SIZE) {
+        const chunk = toFetch.slice(i, i + CHUNK_SIZE);
+        await Promise.allSettled(
+          chunk.map(async (sym) => {
+            const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1d&_=${now}`;
+            const resp = await fetch(url, {
+              headers: { 'User-Agent': BROWSER_USER_AGENT },
+              signal: AbortSignal.timeout(4000),
+            });
+            if (!resp.ok) return;
+            const data = (await resp.json()) as {
+              chart?: {
+                result?: Array<{
+                  meta?: {
+                    regularMarketPrice?: number;
+                    chartPreviousClose?: number;
+                    previousClose?: number;
+                    regularMarketChange?: number;
+                    regularMarketChangePercent?: number;
+                    regularMarketTime?: number;
+                  };
+                }>;
+              };
+            };
+            const meta = data?.chart?.result?.[0]?.meta;
+            if (!meta || typeof meta.regularMarketPrice !== 'number' || meta.regularMarketPrice <= 0) {
+              return;
+            }
+            const price = meta.regularMarketPrice;
+            const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
+            const change = meta.regularMarketChange ?? price - prev;
+            const changePercent = meta.regularMarketChangePercent ?? (prev > 0 ? (change / prev) * 100 : 0);
+            const entry = {
+              price: Number(price.toFixed(2)),
+              previousClose: Number(prev.toFixed(2)),
+              change: Number(change.toFixed(2)),
+              changePercent: Number(changePercent.toFixed(2)),
+              marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : now,
+            };
+            liveBatchQuoteCache.set(sym, { timestamp: now, ...entry });
+            quotes[sym] = entry;
+          })
+        );
+      }
+
+      if (liveBatchQuoteCache.size > 200) {
+        const oldest = liveBatchQuoteCache.keys().next().value;
+        if (oldest) liveBatchQuoteCache.delete(oldest);
+      }
+
+      res.json({ ok: true, timestamp: now, count: Object.keys(quotes).length, quotes });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ ok: false, error: message });
+    }
+  });
 
   app.post('/api/scanner/candles', async (req: Request, res: Response) => {
     try {
@@ -1447,13 +1762,15 @@ async function startServer() {
       const errors: Array<{ symbol: string; error: string }> = [];
       let cachedCount = 0;
 
+      const force = Boolean(req.body?.force);
+
       // Batch in chunks of 6 to stay friendly to upstream Yahoo Finance
       const CHUNK_SIZE = 6;
       for (let i = 0; i < cleanSymbols.length; i += CHUNK_SIZE) {
         const chunk = cleanSymbols.slice(i, i + CHUNK_SIZE);
         const settled = await Promise.allSettled(
           chunk.map(async (sym) => {
-            const out = await fetchSingleYahooCandles(sym, interval, range);
+            const out = await fetchSingleYahooCandles(sym, interval, range, force);
             return { sym, ...out };
           })
         );
@@ -2060,11 +2377,62 @@ async function startServer() {
     res.json(daemonState);
   });
 
+  const alertChartCache = new Map<string, { buffer: Buffer; createdAt: number }>();
+
+  function parseChartPngDataUrl(raw: unknown): Buffer | null {
+    if (typeof raw !== 'string') return null;
+    const match = raw.trim().match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
+    if (!match) return null;
+    const buf = Buffer.from(match[1], 'base64');
+    if (buf.length < 100 || buf.length > 1_500_000) return null;
+    return buf;
+  }
+
+  function storeAlertChartPng(buf: Buffer): string {
+    const id = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    alertChartCache.set(id, { buffer: buf, createdAt: Date.now() });
+    if (alertChartCache.size > 40) {
+      const oldestKey = alertChartCache.keys().next().value;
+      if (oldestKey) alertChartCache.delete(oldestKey);
+    }
+    return id;
+  }
+
+  app.post('/api/alerts/chart-cache', (req: Request, res: Response) => {
+    const buf = parseChartPngDataUrl(req.body?.chartImageBase64);
+    if (!buf) {
+      res.status(400).json({ error: 'Valid PNG chartImageBase64 (< 1.5MB) required.' });
+      return;
+    }
+    const id = storeAlertChartPng(buf);
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
+    const host = req.get('host');
+    const url = host ? `${proto}://${host}/api/alerts/chart-cache/${id}.png` : `/api/alerts/chart-cache/${id}.png`;
+    res.json({ ok: true, id, url });
+  });
+
+  app.get('/api/alerts/chart-cache/:id.png', (req: Request, res: Response) => {
+    const id = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{6,32}$/.test(id)) {
+      res.status(400).send('Invalid chart id');
+      return;
+    }
+    const entry = alertChartCache.get(id);
+    if (!entry) {
+      res.status(404).send('Chart expired');
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(entry.buffer);
+  });
+
   app.post('/api/alerts/telegram', async (req: Request, res: Response) => {
     try {
       const botToken = typeof req.body?.botToken === 'string' ? req.body.botToken.trim() : '';
       const chatId = typeof req.body?.chatId === 'string' ? req.body.chatId.trim() : '';
       const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const chartBuf = parseChartPngDataUrl(req.body?.chartImageBase64);
       if (!botToken || !chatId || !text) {
         res.status(400).json({ error: 'botToken, chatId, and text are required.' });
         return;
@@ -2073,23 +2441,188 @@ async function startServer() {
         res.status(400).json({ error: 'Invalid Telegram Bot Token format.' });
         return;
       }
-      const tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: text.slice(0, 3800),
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
-        signal: AbortSignal.timeout(8000),
-      });
+
+      let tgResp: globalThis.Response;
+      if (chartBuf) {
+        const form = new FormData();
+        form.append('chat_id', chatId);
+        form.append('caption', text.slice(0, 1000));
+        form.append('parse_mode', 'HTML');
+        form.append('photo', new Blob([new Uint8Array(chartBuf)], { type: 'image/png' }), 'setup_chart.png');
+        tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(12000),
+        });
+      } else {
+        tgResp = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: text.slice(0, 3800),
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+      }
+
       const tgJson = await tgResp.json().catch(() => ({}));
       if (!tgResp.ok || !tgJson?.ok) {
         res.status(502).json({ error: tgJson?.description || `Telegram API error (${tgResp.status})` });
         return;
       }
-      res.json({ ok: true, messageId: tgJson?.result?.message_id ?? null });
+      res.json({ ok: true, messageId: tgJson?.result?.message_id ?? null, sentPhoto: Boolean(chartBuf) });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/alerts/whatsapp', async (req: Request, res: Response) => {
+    try {
+      const provider = String(req.body?.provider ?? 'callmebot').trim().toLowerCase();
+      const rawPhone = String(req.body?.phone ?? process.env.WHATSAPP_PHONE ?? '').replace(/\D/g, '');
+      const normalizedPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim().slice(0, 3500) : '';
+      const chartBuf = parseChartPngDataUrl(req.body?.chartImageBase64);
+      let chartUrl = typeof req.body?.chartUrl === 'string' && /^https?:\/\//i.test(req.body.chartUrl)
+        ? req.body.chartUrl.trim()
+        : '';
+
+      if (!chartUrl && chartBuf) {
+        const id = storeAlertChartPng(chartBuf);
+        const host = req.get('host');
+        if (host && !host.startsWith('localhost') && !host.startsWith('127.0.0.1')) {
+          const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
+          chartUrl = `${proto}://${host}/api/alerts/chart-cache/${id}.png`;
+        }
+      }
+
+      if (!/^[0-9]{10,15}$/.test(normalizedPhone) || !text) {
+        res.status(400).json({ error: 'Valid WhatsApp phone number (e.g. 917870641435) and message text are required.' });
+        return;
+      }
+
+      if (provider === 'callmebot') {
+        const apiKey = String(req.body?.apiKey ?? process.env.WHATSAPP_CALLMEBOT_API_KEY ?? '').trim();
+        if (!/^[A-Za-z0-9_-]{4,40}$/.test(apiKey)) {
+          res.status(400).json({ error: 'CallMeBot API Key required hai (pehle +34 644 71 81 99 par activation bhejkar key paayein).' });
+          return;
+        }
+        const fullText = chartUrl ? `${text}\n\nChart PNG: ${chartUrl}` : text;
+        const url = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(normalizedPhone)}&text=${encodeURIComponent(fullText)}&apikey=${encodeURIComponent(apiKey)}`;
+        const cbResp = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        const cbBody = await cbResp.text().catch(() => '');
+        if (!cbResp.ok || /error|invalid|not registered/i.test(cbBody)) {
+          res.status(502).json({ error: cbBody.slice(0, 180) || `CallMeBot HTTP ${cbResp.status}` });
+          return;
+        }
+        res.json({ ok: true, provider: 'callmebot', phone: normalizedPhone, sentChartLink: Boolean(chartUrl) });
+        return;
+      }
+
+      if (provider === 'meta_cloud') {
+        const phoneNumberId = String(req.body?.phoneNumberId ?? process.env.WHATSAPP_PHONE_NUMBER_ID ?? '').trim();
+        const accessToken = String(req.body?.accessToken ?? process.env.WHATSAPP_CLOUD_TOKEN ?? '').trim();
+        if (!/^[0-9]{6,25}$/.test(phoneNumberId) || accessToken.length < 20) {
+          res.status(400).json({ error: 'Valid Meta Phone Number ID and Access Token are required.' });
+          return;
+        }
+
+        let uploadedMediaId: string | null = null;
+        if (chartBuf) {
+          try {
+            const mediaForm = new FormData();
+            mediaForm.append('messaging_product', 'whatsapp');
+            mediaForm.append('file', new Blob([new Uint8Array(chartBuf)], { type: 'image/png' }), 'setup_chart.png');
+            const mResp = await fetch(`https://graph.facebook.com/v20.0/${phoneNumberId}/media`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${accessToken}` },
+              body: mediaForm,
+              signal: AbortSignal.timeout(12000),
+            });
+            if (mResp.ok) {
+              const mJson = (await mResp.json().catch(() => ({}))) as { id?: string };
+              if (mJson?.id) uploadedMediaId = mJson.id;
+            }
+          } catch {
+            uploadedMediaId = null;
+          }
+        }
+
+        const msgPayload = uploadedMediaId
+          ? {
+              messaging_product: 'whatsapp',
+              to: normalizedPhone,
+              type: 'image',
+              image: { id: uploadedMediaId, caption: text.slice(0, 1020) },
+            }
+          : {
+              messaging_product: 'whatsapp',
+              to: normalizedPhone,
+              type: 'text',
+              text: { body: text },
+            };
+
+        const metaResp = await fetch(`https://graph.facebook.com/v20.0/${phoneNumberId}/messages`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(msgPayload),
+          signal: AbortSignal.timeout(10000),
+        });
+        const metaJson = (await metaResp.json().catch(() => ({}))) as {
+          error?: { message?: string };
+          messages?: Array<{ id?: string }>;
+        };
+        if (!metaResp.ok || metaJson?.error) {
+          res.status(502).json({ error: metaJson?.error?.message || `WhatsApp Cloud API error (${metaResp.status})` });
+          return;
+        }
+        res.json({ ok: true, provider: 'meta_cloud', messageId: metaJson?.messages?.[0]?.id ?? null, sentImage: Boolean(uploadedMediaId) });
+        return;
+      }
+
+      if (provider === 'twilio') {
+        const accountSid = String(req.body?.accountSid ?? process.env.TWILIO_ACCOUNT_SID ?? '').trim();
+        const authToken = String(req.body?.authToken ?? process.env.TWILIO_AUTH_TOKEN ?? '').trim();
+        const rawFrom = String(req.body?.fromNumber ?? process.env.TWILIO_WHATSAPP_FROM ?? '').replace(/\D/g, '');
+        if (!/^AC[a-f0-9]{32}$/i.test(accountSid) || authToken.length < 16 || !/^[0-9]{10,15}$/.test(rawFrom)) {
+          res.status(400).json({ error: 'Valid Twilio Account SID, Auth Token, and Sandbox/Sender WhatsApp number are required.' });
+          return;
+        }
+        const params = new URLSearchParams({
+          From: `whatsapp:+${rawFrom}`,
+          To: `whatsapp:+${normalizedPhone}`,
+          Body: text,
+        });
+        if (chartUrl && !chartUrl.includes('localhost') && !chartUrl.includes('127.0.0.1')) {
+          params.append('MediaUrl', chartUrl);
+        }
+        const authHeader = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
+        const twResp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${authHeader}`,
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: params.toString(),
+          signal: AbortSignal.timeout(10000),
+        });
+        const twJson = (await twResp.json().catch(() => ({}))) as { sid?: string; message?: string };
+        if (!twResp.ok) {
+          res.status(502).json({ error: twJson?.message || `Twilio error (${twResp.status})` });
+          return;
+        }
+        res.json({ ok: true, provider: 'twilio', messageId: twJson?.sid ?? null, sentImage: Boolean(chartUrl) });
+        return;
+      }
+
+      res.status(400).json({ error: 'Unsupported WhatsApp provider. Use callmebot, meta_cloud, or twilio.' });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(500).json({ error: message });

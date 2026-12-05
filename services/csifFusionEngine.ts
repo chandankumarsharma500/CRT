@@ -184,6 +184,40 @@ export interface SetupScoreBreakdown {
   supplyDemand: number; // max 5
 }
 
+export interface OptionChainSummaryRaw {
+  source: 'DHAN_LIVE' | 'EXCHANGE_LIVE' | 'NSE_LIVE' | 'UNAVAILABLE';
+  symbol: string;
+  spotPrice: number;
+  activeExpiry: string;
+  pcr: number | null;
+  totalCallOi: number;
+  totalPutOi: number;
+  totalCallOiChange: number;
+  totalPutOiChange: number;
+  maxPain: number | null;
+  maxCallOiStrike: number | null;
+  maxPutOiStrike: number | null;
+  timestamp: number;
+}
+
+export interface OptionChainConfluence {
+  symbol: string;
+  canonicalSymbol: string;
+  source: 'DHAN_LIVE' | 'EXCHANGE_LIVE' | 'NSE_LIVE' | 'UNAVAILABLE';
+  spotPrice: number;
+  activeExpiry: string;
+  pcr: number | null;
+  maxPain: number | null;
+  callResistance: number | null;
+  putSupport: number | null;
+  totalCallOi: number;
+  totalPutOi: number;
+  callOiChange: number;
+  putOiChange: number;
+  oiBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  alignedWithSetup: boolean;
+}
+
 export interface FusionScannerResult {
   id: string;
   symbol: string;
@@ -233,6 +267,15 @@ export interface FusionScannerResult {
   bobZone: ZoneBox | null;
   demandZone: ZoneBox | null;
   supplyZone: ZoneBox | null;
+  // Institutional Money Flow Confluence (CMF-20 + MFI-14 + Volume Surge)
+  moneyFlowBias: 'ACCUMULATION' | 'DISTRIBUTION' | 'NEUTRAL';
+  moneyFlowAligned: boolean;
+  cmfValue: number;
+  mfiValue: number;
+  volumeSurgeRatio: number;
+  moneyFlowSource: 'ENTRY_VOL' | 'HTF_VOL' | 'PRICE_FLOW';
+  // Live NSE / Exchange Option Chain Derivatives Confluence (PCR, Max Pain, Call Res / Put Sup)
+  optionChainConfluence: OptionChainConfluence | null;
   // Layer 3 – Trade Planning & 100-Point Scoring
   setupScore: number;
   setupTier: SetupTier;
@@ -261,6 +304,9 @@ export interface FusionScanConfig {
   dailyHistoryRange: '1y' | '6mo' | '3mo';
   showOnlyActiveOrConfirmed: boolean;
   highAccuracyFilter?: boolean;
+  moneyFlowFilter?: boolean;
+  nseOptionChainFilter?: boolean;
+  autoScanIntervalSec?: 0 | 30 | 60 | 180;
 }
 
 export interface MtfPairPerformance {
@@ -405,7 +451,8 @@ export function aggregate1hTo4h(bars1h: ScannerBar[]): ScannerBar[] {
 export async function fetchFusionCandlesBatch(
   symbols: string[],
   interval: '1mo' | '1wk' | '1d' | '4h' | '1h' | '30m' | '5m',
-  range: string
+  range: string,
+  force = false
 ): Promise<Record<string, ScannerBar[]>> {
   const apiInterval = interval === '4h' ? '1h' : interval;
   const apiRange = interval === '4h' ? '3mo' : range;
@@ -416,7 +463,7 @@ export async function fetchFusionCandlesBatch(
     const resp = await fetch('/api/scanner/candles', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbols: chunk, interval: apiInterval, range: apiRange }),
+      body: JSON.stringify({ symbols: chunk, interval: apiInterval, range: apiRange, force }),
     });
     if (!resp.ok) {
       throw new Error(`Scanner candle fetch failed (${resp.status})`);
@@ -426,6 +473,101 @@ export async function fetchFusionCandlesBatch(
     for (const sym of chunk) {
       const raw = Array.isArray(map[sym]) ? map[sym] : [];
       out[sym] = interval === '4h' ? aggregate1hTo4h(raw) : raw;
+    }
+  }
+  return out;
+}
+
+export const CORE_OPTION_CHAIN_INDICES = [
+  'NIFTY',
+  'BANKNIFTY',
+  'FINNIFTY',
+  'MIDCPNIFTY',
+  'SENSEX',
+] as const;
+
+export function resolveOptionChainCanonical(symbol: string): string | null {
+  const clean = symbol.trim().toUpperCase();
+  if (clean === '^NSEI' || clean === 'NIFTY' || clean === 'NIFTY 50') return 'NIFTY';
+  if (clean === '^NSEBANK' || clean === 'BANKNIFTY' || clean === 'NIFTY BANK') return 'BANKNIFTY';
+  if (clean === 'NIFTY_FIN_SERVICE.NS' || clean === 'FINNIFTY') return 'FINNIFTY';
+  if (clean === '^NSEMDCP50' || clean === 'MIDCPNIFTY' || clean === 'MIDCAP 50') return 'MIDCPNIFTY';
+  if (clean === '^BSESN' || clean === 'SENSEX' || clean === 'BSE SENSEX') return 'SENSEX';
+  if (clean === 'BSE-BANK.BO' || clean === 'BANKEX') return 'BANKEX';
+  if (clean.endsWith('.NS') || clean.endsWith('.BO')) {
+    return clean.replace(/\.(NS|BO)$/, '');
+  }
+  return null;
+}
+
+export function evaluateOptionChainConfluence(
+  raw: OptionChainSummaryRaw | undefined | null,
+  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL'
+): OptionChainConfluence | null {
+  if (!raw || raw.source === 'UNAVAILABLE' || raw.pcr === null) return null;
+
+  const pcr = raw.pcr;
+  const callChg = raw.totalCallOiChange ?? 0;
+  const putChg = raw.totalPutOiChange ?? 0;
+
+  let oiBias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' = 'NEUTRAL';
+  if (pcr >= 0.95 || (putChg > callChg * 1.15 && putChg > 0 && pcr >= 0.85)) {
+    oiBias = 'BULLISH';
+  } else if (pcr <= 0.82 || (callChg > putChg * 1.15 && callChg > 0 && pcr <= 0.92)) {
+    oiBias = 'BEARISH';
+  }
+
+  const alignedWithSetup =
+    (direction === 'BULLISH' && oiBias === 'BULLISH') ||
+    (direction === 'BEARISH' && oiBias === 'BEARISH');
+
+  return {
+    symbol: raw.symbol,
+    canonicalSymbol: raw.symbol,
+    source: raw.source,
+    spotPrice: raw.spotPrice,
+    activeExpiry: raw.activeExpiry,
+    pcr,
+    maxPain: raw.maxPain,
+    callResistance: raw.maxCallOiStrike,
+    putSupport: raw.maxPutOiStrike,
+    totalCallOi: raw.totalCallOi,
+    totalPutOi: raw.totalPutOi,
+    callOiChange: callChg,
+    putOiChange: putChg,
+    oiBias,
+    alignedWithSetup,
+  };
+}
+
+export async function fetchOptionChainSummaries(
+  symbols: string[],
+  dhanHeaders?: Record<string, string>
+): Promise<Record<string, OptionChainSummaryRaw>> {
+  const canonicalSet = new Set<string>(CORE_OPTION_CHAIN_INDICES);
+  for (const s of symbols) {
+    const c = resolveOptionChainCanonical(s);
+    if (c && c !== 'BANKEX') canonicalSet.add(c);
+  }
+  const uniqueList = Array.from(canonicalSet);
+  const out: Record<string, OptionChainSummaryRaw> = {};
+
+  for (let i = 0; i < uniqueList.length; i += 12) {
+    const chunk = uniqueList.slice(i, i + 12);
+    try {
+      const resp = await fetch('/api/option-chain/summary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(dhanHeaders || {}) },
+        body: JSON.stringify({ symbols: chunk }),
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const map = (data?.summaries ?? {}) as Record<string, OptionChainSummaryRaw>;
+      for (const [k, v] of Object.entries(map)) {
+        if (v) out[k] = v;
+      }
+    } catch {
+      // Non-blocking: OHLCV CRT-SMC scan continues even if OI upstream times out
     }
   }
   return out;
@@ -448,6 +590,114 @@ function calcAtr(bars: ScannerBar[], period = 14): number {
     count++;
   }
   return count > 0 ? sum / count : 0;
+}
+
+/**
+ * Computes Institutional Money Flow (Chaikin Money Flow 20, Money Flow Index 14, and Volume Surge).
+ * Automatically prefers Entry TF volume (full for NSE/BSE stocks), falls back to HTF CRT volume
+ * (available on Daily/Weekly indices), and uses CLV price-pressure flow if an index has 0 intraday volume.
+ */
+function computeMoneyFlowProfile(
+  crtBars: ScannerBar[],
+  entryBars: ScannerBar[],
+  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL'
+): {
+  moneyFlowBias: 'ACCUMULATION' | 'DISTRIBUTION' | 'NEUTRAL';
+  moneyFlowAligned: boolean;
+  cmfValue: number;
+  mfiValue: number;
+  volumeSurgeRatio: number;
+  moneyFlowSource: 'ENTRY_VOL' | 'HTF_VOL' | 'PRICE_FLOW';
+} {
+  const hasVol = (arr: ScannerBar[]) =>
+    arr.slice(-20).reduce((s, b) => s + (Number.isFinite(b.volume) ? b.volume : 0), 0) > 0;
+
+  let sourceBars = entryBars;
+  let moneyFlowSource: 'ENTRY_VOL' | 'HTF_VOL' | 'PRICE_FLOW' = 'ENTRY_VOL';
+  if (!hasVol(entryBars)) {
+    if (hasVol(crtBars)) {
+      sourceBars = crtBars;
+      moneyFlowSource = 'HTF_VOL';
+    } else {
+      sourceBars = entryBars.length >= 14 ? entryBars : crtBars;
+      moneyFlowSource = 'PRICE_FLOW';
+    }
+  }
+
+  if (sourceBars.length < 6) {
+    return {
+      moneyFlowBias: 'NEUTRAL',
+      moneyFlowAligned: false,
+      cmfValue: 0,
+      mfiValue: 50,
+      volumeSurgeRatio: 1,
+      moneyFlowSource,
+    };
+  }
+
+  // 1. Chaikin Money Flow (20-period)
+  const cmfSlice = sourceBars.slice(-20);
+  let mfvSum = 0;
+  let volSum = 0;
+  for (const b of cmfSlice) {
+    const hl = b.high - b.low;
+    const clv = hl > 0 ? ((b.close - b.low) - (b.high - b.close)) / hl : 0;
+    const w = moneyFlowSource === 'PRICE_FLOW' ? 1 : Math.max(0, b.volume);
+    mfvSum += clv * w;
+    volSum += w;
+  }
+  const cmfValue = volSum > 0 ? Number((mfvSum / volSum).toFixed(2)) : 0;
+
+  // 2. Money Flow Index (14-period)
+  const mfiSlice = sourceBars.slice(-15);
+  let posFlow = 0;
+  let negFlow = 0;
+  for (let i = 1; i < mfiSlice.length; i++) {
+    const prev = mfiSlice[i - 1];
+    const cur = mfiSlice[i];
+    const prevTp = (prev.high + prev.low + prev.close) / 3;
+    const curTp = (cur.high + cur.low + cur.close) / 3;
+    const w = moneyFlowSource === 'PRICE_FLOW' ? 1 : Math.max(1, cur.volume);
+    const rawMf = curTp * w;
+    if (curTp > prevTp) posFlow += rawMf;
+    else if (curTp < prevTp) negFlow += rawMf;
+  }
+  const mfiValue =
+    posFlow + negFlow === 0
+      ? 50
+      : negFlow === 0
+      ? 100
+      : Number((100 - 100 / (1 + posFlow / negFlow)).toFixed(1));
+
+  // 3. Volume Surge Ratio (recent 3 bars max vs 20-bar avg)
+  let volumeSurgeRatio = 1;
+  if (moneyFlowSource !== 'PRICE_FLOW' && cmfSlice.length >= 5) {
+    const avgVol = volSum / cmfSlice.length;
+    const recentMaxVol = Math.max(...cmfSlice.slice(-3).map((b) => b.volume));
+    if (avgVol > 0) {
+      volumeSurgeRatio = Number((recentMaxVol / avgVol).toFixed(2));
+    }
+  }
+
+  let moneyFlowBias: 'ACCUMULATION' | 'DISTRIBUTION' | 'NEUTRAL' = 'NEUTRAL';
+  if (cmfValue >= 0.03 || (cmfValue >= 0 && mfiValue >= 54)) {
+    moneyFlowBias = 'ACCUMULATION';
+  } else if (cmfValue <= -0.03 || (cmfValue <= 0 && mfiValue <= 46)) {
+    moneyFlowBias = 'DISTRIBUTION';
+  }
+
+  const moneyFlowAligned =
+    (direction === 'BULLISH' && moneyFlowBias === 'ACCUMULATION') ||
+    (direction === 'BEARISH' && moneyFlowBias === 'DISTRIBUTION');
+
+  return {
+    moneyFlowBias,
+    moneyFlowAligned,
+    cmfValue,
+    mfiValue,
+    volumeSurgeRatio,
+    moneyFlowSource,
+  };
 }
 
 /**
@@ -1296,7 +1546,8 @@ export function analyzeSingleSymbolPair(
   pair: MtfPairConfig,
   crtBars: ScannerBar[],
   entryBars: ScannerBar[],
-  config: FusionScanConfig
+  config: FusionScanConfig,
+  optionChainMap?: Record<string, OptionChainSummaryRaw>
 ): FusionScannerResult {
   const ltp =
     entryBars.length > 0
@@ -1309,6 +1560,9 @@ export function analyzeSingleSymbolPair(
   const atr = roundToTick(atrRaw, tickSize);
   const atrBuffer = Math.max(tickSize * 2, roundToTick(atrRaw * 0.25, tickSize));
   const scannedAt = new Date().toLocaleTimeString('en-IN', { hour12: false });
+
+  const canonicalOc = resolveOptionChainCanonical(item.symbol);
+  const rawOc = canonicalOc && optionChainMap ? optionChainMap[canonicalOc] : undefined;
 
   const zeroScore = computeScoreBreakdown({
     reclaimed: false,
@@ -1368,6 +1622,13 @@ export function analyzeSingleSymbolPair(
     bobZone: null,
     demandZone: null,
     supplyZone: null,
+    moneyFlowBias: 'NEUTRAL',
+    moneyFlowAligned: false,
+    cmfValue: 0,
+    mfiValue: 50,
+    volumeSurgeRatio: 1,
+    moneyFlowSource: 'ENTRY_VOL',
+    optionChainConfluence: evaluateOptionChainConfluence(rawOc, 'NEUTRAL'),
     ...zeroScore,
     plannedEntry: null,
     confirmedEntry: null,
@@ -1390,6 +1651,8 @@ export function analyzeSingleSymbolPair(
   }
 
   const sdZones = detectSupplyDemandAndOB(entryBars, config.pivotLeft, config.pivotRight);
+  const mf = computeMoneyFlowProfile(crtBars, entryBars, layer1.direction);
+  const ocConfluence = evaluateOptionChainConfluence(rawOc, layer1.direction);
 
   const enriched: FusionScannerResult = {
     ...baseResult,
@@ -1405,6 +1668,13 @@ export function analyzeSingleSymbolPair(
     direction: layer1.direction,
     demandZone: sdZones.demandZone,
     supplyZone: sdZones.supplyZone,
+    moneyFlowBias: mf.moneyFlowBias,
+    moneyFlowAligned: mf.moneyFlowAligned,
+    cmfValue: mf.cmfValue,
+    mfiValue: mf.mfiValue,
+    volumeSurgeRatio: mf.volumeSurgeRatio,
+    moneyFlowSource: mf.moneyFlowSource,
+    optionChainConfluence: ocConfluence,
   };
 
   if (layer1.sweepType === 'DOUBLE_SWEEP') {
@@ -1611,10 +1881,33 @@ export function analyzeSingleSymbolPair(
     return enriched;
   }
 
+  // Optional Money Flow Confluence Filter
+  if (config.moneyFlowFilter && !mf.moneyFlowAligned) {
+    enriched.status = 'REJECTED';
+    enriched.rejectionReason = `Money Flow ${mf.moneyFlowBias} (CMF ${mf.cmfValue})`;
+    enriched.notes.push(
+      `Money Flow Filter active: ${dir} setup needs aligned CMF/MFI (${mf.moneyFlowBias}, MFI ${mf.mfiValue}).`
+    );
+    return enriched;
+  }
+
+  // Optional NSE Option Chain OI Filter (applies to symbols with live exchange OI)
+  if (config.nseOptionChainFilter && ocConfluence && !ocConfluence.alignedWithSetup) {
+    enriched.status = 'REJECTED';
+    enriched.rejectionReason = `NSE OI ${ocConfluence.oiBias} (PCR ${ocConfluence.pcr})`;
+    enriched.notes.push(
+      `NSE Option Chain Filter active: ${dir} setup requires aligned OI Bias (Current: ${ocConfluence.oiBias}, PCR ${ocConfluence.pcr}, MaxPain ₹${ocConfluence.maxPain ?? '--'}).`
+    );
+    return enriched;
+  }
+
+  const ocSummaryNote = ocConfluence
+    ? ` · NSE PCR ${ocConfluence.pcr} (${ocConfluence.oiBias}, MaxPain ₹${ocConfluence.maxPain ?? '--'})`
+    : '';
   enriched.confirmedEntry = confirmedPrice ?? midpoint;
   enriched.status = dir === 'BULLISH' ? 'BUY' : 'SELL';
   enriched.notes.push(
-    `Retest Confirmed (${enriched.setupScore}/100 · ${enriched.setupTier}): ${enriched.status} @ ₹${enriched.confirmedEntry} · SL ₹${stopLoss} · T1(2R) ₹${t1} · T2(3R) ₹${t2}.`
+    `Retest Confirmed (${enriched.setupScore}/100 · ${enriched.setupTier} · MF ${mf.moneyFlowBias} CMF ${mf.cmfValue}${ocSummaryNote}): ${enriched.status} @ ₹${enriched.confirmedEntry} · SL ₹${stopLoss} · T1(2R) ₹${t1} · T2(3R) ₹${t2}.`
   );
   return enriched;
 }
@@ -1861,7 +2154,26 @@ export async function runFusionBacktest(
               sdAligned: false,
             }).setupScore >= 85);
 
-        if (evalRes.cisdConfirmed && evalRes.matchedModel !== 'NONE' && !evalRes.fvgInvalidated && evalRes.retestConfirmed && passesHighAccuracy) {
+        const confirmBarIdx = evalRes.confirmCandleTime
+          ? entryBars.findIndex((b) => b.time === evalRes.confirmCandleTime)
+          : -1;
+        const mfAtConfirm =
+          confirmBarIdx >= 6
+            ? computeMoneyFlowProfile(
+                crtBars.slice(0, idx + 1),
+                entryBars.slice(0, confirmBarIdx + 1),
+                dir
+              ).moneyFlowAligned
+            : true;
+
+        if (
+          evalRes.cisdConfirmed &&
+          evalRes.matchedModel !== 'NONE' &&
+          !evalRes.fvgInvalidated &&
+          evalRes.retestConfirmed &&
+          passesHighAccuracy &&
+          (!config.moneyFlowFilter || mfAtConfirm)
+        ) {
           const sim = simulateOutcome(entryBars, evalRes, m2, dir, tickSize, atrBuffer);
           if (sim) {
             perf.confirmedTrades += 1;

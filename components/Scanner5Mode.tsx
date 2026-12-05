@@ -19,6 +19,9 @@ import {
   AlertCircle,
   Clock,
   ChevronRight,
+  Share2,
+  Activity,
+  Flame,
 } from 'lucide-react';
 import {
   APPROVED_MTF_PAIRS,
@@ -35,20 +38,40 @@ import {
   EntryModelPerformance,
   FusionBacktestTrade,
   FusionPaperTrade,
+  OptionChainSummaryRaw,
+  CORE_OPTION_CHAIN_INDICES,
   getUniverseItems,
   fetchFusionCandlesBatch,
+  fetchOptionChainSummaries,
+  evaluateOptionChainConfluence,
+  resolveOptionChainCanonical,
   analyzeSingleSymbolPair,
   runFusionBacktest,
   roundToTick,
 } from '../services/csifFusionEngine';
 import { marketHoursService, MarketHoursStatus } from '../services/marketHoursService';
 import { ScannerBar } from '../services/scanner5Service';
+import {
+  drawSetupChartToCanvas,
+  renderSetupChartDataUrl,
+  renderSetupChartBlob,
+  getPairConfigForSetup,
+} from '../services/setupChartRenderer';
+import {
+  analyzeExchangeOrderFlow,
+  analyzeCandleOrderFlow,
+  OrderFlowAnalysis,
+  OptionBookPayload,
+  RefillTrackerMap,
+} from '../services/orderFlowEngine';
+import { drawLimitVsMarketCanvas } from '../services/orderFlowRenderer';
 
-type FusionTab = 'scanner' | 'watchlist' | 'backtest' | 'paper' | 'alerts';
+type FusionTab = 'scanner' | 'watchlist' | 'backtest' | 'paper' | 'orderflow' | 'alerts';
 
 const WATCHLIST_STORAGE_KEY = 'csif_fusion_watchlist_v1';
 const PAPER_TRADES_STORAGE_KEY = 'csif_fusion_paper_v1';
 const TELEGRAM_CFG_STORAGE_KEY = 'csif_fusion_telegram_v1';
+const WHATSAPP_CFG_STORAGE_KEY = 'csif_fusion_whatsapp_v1';
 const SCAN_CFG_STORAGE_KEY = 'csif_fusion_config_v4';
 
 const DEFAULT_CONFIG: FusionScanConfig = {
@@ -62,6 +85,9 @@ const DEFAULT_CONFIG: FusionScanConfig = {
   dailyHistoryRange: '1y',
   showOnlyActiveOrConfirmed: false,
   highAccuracyFilter: false,
+  moneyFlowFilter: false,
+  nseOptionChainFilter: false,
+  autoScanIntervalSec: 60,
 };
 
 function statusTone(status: FusionSetupStatus): string {
@@ -95,6 +121,157 @@ function tierTone(tier: SetupTier): string {
   }
 }
 
+function getSetupActionPlan(row: FusionScannerResult): {
+  headline: string;
+  conditions: string;
+  guidance: string;
+  tone: string;
+} {
+  const dirLabel = row.direction === 'BEARISH' ? 'SELL' : 'BUY';
+  const smcFlags = [
+    row.reclaimed ? 'CRT✓' : 'CRT·',
+    row.cisdConfirmed ? 'CISD✓' : 'CISD·',
+    row.chochConfirmed ? 'CHoCH✓' : '',
+    row.bosConfirmed ? 'BOS✓' : '',
+    row.displacementConfirmed ? 'Disp✓' : '',
+    row.premiumDiscountAligned ? `${row.locationZone}✓` : row.locationZone,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  if (row.status === 'BUY' || row.status === 'SELL') {
+    const mfRule = row.moneyFlowAligned
+      ? 'MF Aligned ✓ → Target 2 (3R) tak hold + SL trail karein'
+      : 'MF Divergent → Target 1 (2R) par book / SL trail karein';
+    const oc = row.optionChainConfluence;
+    const ocRule = oc
+      ? ` · NSE PCR ${oc.pcr} (${oc.alignedWithSetup ? 'OI Aligned✓' : oc.oiBias}, MP ₹${oc.maxPain ?? '--'})`
+      : '';
+    return {
+      headline: `ENTER ${row.status} @ ₹${row.confirmedEntry ?? row.plannedEntry}`,
+      conditions: `${smcFlags} · ${row.entryModelMatched} Retest✓${oc ? ` · PCR ${oc.pcr}` : ''}`,
+      guidance: `${mfRule}${ocRule}`,
+      tone:
+        row.status === 'BUY'
+          ? 'text-emerald-700 dark:text-emerald-400'
+          : 'text-rose-600 dark:text-rose-400',
+    };
+  }
+
+  if (row.status === 'FVG FORMED – RETEST PENDING') {
+    const oc = row.optionChainConfluence;
+    const oiRange = oc
+      ? ` · PutSup ₹${oc.putSupport ?? '--'} / CallRes ₹${oc.callResistance ?? '--'}`
+      : '';
+    return {
+      headline: `WAIT RETEST (Plan ₹${row.plannedEntry ?? '--'})`,
+      conditions: `${smcFlags} · ${row.entryModelMatched} Ready${oc ? ` · PCR ${oc.pcr}` : ''}`,
+      guidance: `Price ${row.entryModelMatched} zone touch karke ${dirLabel} candle close kare tab entry lein${oiRange}`,
+      tone: 'text-amber-700 dark:text-amber-300',
+    };
+  }
+
+  if (row.status === 'WAIT – FVG NOT FORMED') {
+    return {
+      headline: 'WAIT ENTRY ZONE',
+      conditions: `${smcFlags} · Zone Pending`,
+      guidance: `${row.entryTimeframe} par FVG / OB / BOB zone banne ka wait karein`,
+      tone: 'text-sky-700 dark:text-sky-300',
+    };
+  }
+
+  if (row.status === 'WAIT – CISD PENDING') {
+    return {
+      headline: `WAIT ${row.direction} CISD`,
+      conditions: `CRT Sweep & Reclaim ✓ · ${row.entryTimeframe} CISD·`,
+      guidance: `${row.entryTimeframe} par opposing candle ke open ke beyond close aane dein`,
+      tone: 'text-sky-700 dark:text-sky-300',
+    };
+  }
+
+  if (row.status === 'WAIT – RECLAIM') {
+    return {
+      headline: 'WAIT M2 RECLAIM',
+      conditions: `${row.sweepType} hua · M1 Close Pending`,
+      guidance: `${row.crtTimeframe} candle M1 range (₹${row.m1Low ?? '--'}–₹${row.m1High ?? '--'}) ke andar close ho`,
+      tone: 'text-slate-600 dark:text-slate-300',
+    };
+  }
+
+  if (row.status === 'WAIT – SWEEP') {
+    return {
+      headline: 'WATCH M1 SWEEP',
+      conditions: `M1 Range: ₹${row.m1Low ?? '--'}–₹${row.m1High ?? '--'}`,
+      guidance: 'M1 High ya Low ke bahar liquidity sweep ka intezaar karein',
+      tone: 'text-slate-500 dark:text-slate-400',
+    };
+  }
+
+  if (row.status === 'REJECTED') {
+    return {
+      headline: 'SKIP / AVOID',
+      conditions: row.rejectionReason || 'Rule Invalidated',
+      guidance: 'Setup invalid ho chuka hai · Is par trade na lein',
+      tone: 'text-rose-600 dark:text-rose-400',
+    };
+  }
+
+  return {
+    headline: 'NO SETUP',
+    conditions: 'Insufficient candles',
+    guidance: 'Data load hone ya naya swing banne ka wait karein',
+    tone: 'text-slate-500 dark:text-slate-400',
+  };
+}
+
+const SetupChartPreview: React.FC<{ setup: FusionScannerResult; bars: ScannerBar[] }> = ({
+  setup,
+  bars,
+}) => {
+  const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    if (canvasRef.current) {
+      drawSetupChartToCanvas(canvasRef.current, setup, bars);
+    }
+  }, [setup, bars]);
+  return (
+    <canvas
+      ref={canvasRef}
+      className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-[#0b1120] aspect-[1120/640]"
+    />
+  );
+};
+
+function getDomYahooSymbol(sym: string): string {
+  const clean = sym.trim().toUpperCase();
+  if (clean === 'NIFTY' || clean === '^NSEI') return '^NSEI';
+  if (clean === 'BANKNIFTY' || clean === '^NSEBANK') return '^NSEBANK';
+  if (clean === 'FINNIFTY') return 'NIFTY_FIN_SERVICE.NS';
+  if (clean === 'MIDCPNIFTY' || clean === '^NSEMDCP50') return '^NSEMDCP50';
+  if (clean === 'SENSEX' || clean === '^BSESN') return '^BSESN';
+  if (clean.includes('.') || clean.startsWith('^')) return clean;
+  return `${clean}.NS`;
+}
+
+const LimitVsMarketChartView: React.FC<{
+  analysis: OrderFlowAnalysis | null;
+  bars: ScannerBar[];
+  activeSetup: FusionScannerResult | null;
+}> = ({ analysis, bars, activeSetup }) => {
+  const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    if (canvasRef.current) {
+      drawLimitVsMarketCanvas(canvasRef.current, analysis, bars, activeSetup);
+    }
+  }, [analysis, bars, activeSetup]);
+  return (
+    <canvas
+      ref={canvasRef}
+      className="w-full rounded-xl border border-slate-800 bg-[#070c16] aspect-[1140/600]"
+    />
+  );
+};
+
 export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [activeTab, setActiveTab] = useState<FusionTab>('scanner');
   const [config, setConfig] = useState<FusionScanConfig>(() => {
@@ -114,11 +291,22 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [isScanning, setIsScanning] = useState<boolean>(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [lastScannedAt, setLastScannedAt] = useState<string>('--');
+  const [liveTickAt, setLiveTickAt] = useState<string>('--');
+  const [ltpTicks, setLtpTicks] = useState<
+    Record<string, { dir: 'UP' | 'DOWN' | 'FLAT'; changePct?: number }>
+  >({});
   const [scannedSymbolCount, setScannedSymbolCount] = useState<number>(0);
+  const [nextAutoScanIn, setNextAutoScanIn] = useState<number>(60);
+  const [optionChainMap, setOptionChainMap] = useState<Record<string, OptionChainSummaryRaw>>({});
+  const optionChainMapRef = React.useRef<Record<string, OptionChainSummaryRaw>>({});
   const cachedBarsRef = React.useRef<{
     cacheKey: string;
     intervalBars: Record<string, Record<string, ScannerBar[]>>;
   } | null>(null);
+  const resultsRef = React.useRef<FusionScannerResult[]>([]);
+  const watchlistRef = React.useRef<FusionScannerResult[]>([]);
+  const paperTradesRef = React.useRef<FusionPaperTrade[]>([]);
+  const lastPricesRef = React.useRef<Record<string, number>>({});
 
   // Filters
   const [pairFilter, setPairFilter] = useState<'ALL' | MtfPairId>('ALL');
@@ -126,6 +314,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [tierFilter, setTierFilter] = useState<'ALL' | SetupTier>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedSetup, setSelectedSetup] = useState<FusionScannerResult | null>(null);
+
+  // Live Order Flow DOM (Limit vs Market Orders + Absorption Wall Detector)
+  const [domSymbol, setDomSymbol] = useState<string>('NIFTY');
+  const [domDirection, setDomDirection] = useState<'BULLISH' | 'BEARISH' | 'NEUTRAL'>('NEUTRAL');
+  const [orderFlowData, setOrderFlowData] = useState<OrderFlowAnalysis | null>(null);
+  const [domBars, setDomBars] = useState<ScannerBar[]>([]);
+  const [isLoadingDom, setIsLoadingDom] = useState<boolean>(false);
+  const domBarsRef = React.useRef<ScannerBar[]>([]);
+  const prevBookRef = React.useRef<OptionBookPayload | null>(null);
+  const refillMapRef = React.useRef<RefillTrackerMap>({});
 
   // Qualified Watchlist
   const [watchlist, setWatchlist] = useState<FusionScannerResult[]>(() => {
@@ -182,6 +380,91 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [tgStatus, setTgStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const [tgSending, setTgSending] = useState<boolean>(false);
 
+  // WhatsApp Alert settings (pre-filled with user's WhatsApp number 7870641435)
+  const [waPhone, setWaPhone] = useState<string>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).phone || '7870641435' : '7870641435';
+    } catch {
+      return '7870641435';
+    }
+  });
+  const [waProvider, setWaProvider] = useState<'callmebot' | 'meta_cloud' | 'twilio'>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).provider || 'callmebot' : 'callmebot';
+    } catch {
+      return 'callmebot';
+    }
+  });
+  const [waApiKey, setWaApiKey] = useState<string>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).apiKey || '' : '';
+    } catch {
+      return '';
+    }
+  });
+  const [waPhoneNumberId, setWaPhoneNumberId] = useState<string>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).phoneNumberId || '' : '';
+    } catch {
+      return '';
+    }
+  });
+  const [waAccessToken, setWaAccessToken] = useState<string>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).accessToken || '' : '';
+    } catch {
+      return '';
+    }
+  });
+  const [waTwilioSid, setWaTwilioSid] = useState<string>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).twilioSid || '' : '';
+    } catch {
+      return '';
+    }
+  });
+  const [waTwilioToken, setWaTwilioToken] = useState<string>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).twilioToken || '' : '';
+    } catch {
+      return '';
+    }
+  });
+  const [waTwilioFrom, setWaTwilioFrom] = useState<string>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).twilioFrom || '' : '';
+    } catch {
+      return '';
+    }
+  });
+  const [waAutoNotify, setWaAutoNotify] = useState<boolean>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).autoNotify !== false : true;
+    } catch {
+      return true;
+    }
+  });
+  const [waAlertScope, setWaAlertScope] = useState<'CONFIRMED_AND_READY' | 'CONFIRMED_ONLY'>(() => {
+    try {
+      const s = localStorage.getItem(WHATSAPP_CFG_STORAGE_KEY);
+      return s ? JSON.parse(s).alertScope || 'CONFIRMED_AND_READY' : 'CONFIRMED_AND_READY';
+    } catch {
+      return 'CONFIRMED_AND_READY';
+    }
+  });
+  const [waStatus, setWaStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [waSending, setWaSending] = useState<boolean>(false);
+  const sentWaKeysRef = React.useRef<Set<string>>(new Set());
+
   // Persistence effects
   useEffect(() => {
     try {
@@ -210,6 +493,26 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     } catch {}
   }, [tgBotToken, tgChatId, tgAutoNotify]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        WHATSAPP_CFG_STORAGE_KEY,
+        JSON.stringify({
+          phone: waPhone,
+          provider: waProvider,
+          apiKey: waApiKey,
+          phoneNumberId: waPhoneNumberId,
+          accessToken: waAccessToken,
+          twilioSid: waTwilioSid,
+          twilioToken: waTwilioToken,
+          twilioFrom: waTwilioFrom,
+          autoNotify: waAutoNotify,
+          alertScope: waAlertScope,
+        })
+      );
+    } catch {}
+  }, [waPhone, waProvider, waApiKey, waPhoneNumberId, waAccessToken, waTwilioSid, waTwilioToken, waTwilioFrom, waAutoNotify, waAlertScope]);
+
   // Subscribe to NSE Market Hours & Global Killswitch
   useEffect(() => {
     const unsub = marketHoursService.subscribe((st) => setMarketHours(st));
@@ -226,8 +529,150 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     };
   }, []);
 
+  const hasWaProviderCreds = useMemo(() => {
+    if (waProvider === 'callmebot') return waApiKey.trim().length >= 4;
+    if (waProvider === 'meta_cloud') return waPhoneNumberId.trim().length >= 6 && waAccessToken.trim().length >= 20;
+    return waTwilioSid.trim().length >= 10 && waTwilioToken.trim().length >= 16 && waTwilioFrom.trim().length >= 10;
+  }, [waProvider, waApiKey, waPhoneNumberId, waAccessToken, waTwilioSid, waTwilioToken, waTwilioFrom]);
+
+  const normalizedWaPhone = useMemo(() => {
+    const digits = waPhone.replace(/\D/g, '');
+    return digits.length === 10 ? `91${digits}` : digits;
+  }, [waPhone]);
+
+  const formatWhatsAppSetupText = useCallback((s: FusionScannerResult) => {
+    const oc = s.optionChainConfluence
+      ? ` | NSE PCR ${s.optionChainConfluence.pcr} (${s.optionChainConfluence.oiBias}, MP ₹${s.optionChainConfluence.maxPain ?? '--'})`
+      : '';
+    return `*${s.status}* ${s.shortCode} (${s.pairLabel}) · ${s.entryModelMatched} · Score ${s.setupScore}/100${oc}\nEntry: ₹${s.confirmedEntry ?? s.plannedEntry ?? '--'} | SL: ₹${s.stopLoss ?? '--'} | T1(2R): ₹${s.target1_2R ?? '--'} | T2(3R): ₹${s.target2_3R ?? '--'}`;
+  }, []);
+
+  const getEntryBarsForSetup = useCallback(
+    (setup: FusionScannerResult, overrideBars?: Record<string, Record<string, ScannerBar[]>>): ScannerBar[] => {
+      const pair = getPairConfigForSetup(setup);
+      const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
+      const source = overrideBars ?? cachedBarsRef.current?.intervalBars;
+      return source?.[entryKey]?.[setup.symbol] ?? [];
+    },
+    [config.dailyHistoryRange]
+  );
+
+  const downloadChartPng = useCallback(
+    (setup: FusionScannerResult) => {
+      const bars = getEntryBarsForSetup(setup);
+      const dataUrl = renderSetupChartDataUrl(setup, bars);
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = `${setup.shortCode}_${setup.pairId}_chart.png`;
+      a.click();
+    },
+    [getEntryBarsForSetup]
+  );
+
+  const [chartShareNotice, setChartShareNotice] = useState<string | null>(null);
+
+  const shareChartWhatsApp = useCallback(
+    async (setup: FusionScannerResult) => {
+      setChartShareNotice(null);
+      const bars = getEntryBarsForSetup(setup);
+      const blob = await renderSetupChartBlob(setup, bars);
+      if (!blob) {
+        downloadChartPng(setup);
+        setChartShareNotice('Chart PNG download ho gaya hai — ise WhatsApp me attach karein.');
+        return;
+      }
+      const file = new File([blob], `${setup.shortCode}_${setup.pairId}_chart.png`, {
+        type: 'image/png',
+      });
+      const text = formatWhatsAppSetupText(setup);
+      const nav = navigator as Navigator & {
+        canShare?: (data: { files?: File[] }) => boolean;
+      };
+      if (typeof nav.share === 'function' && (!nav.canShare || nav.canShare({ files: [file] }))) {
+        try {
+          await nav.share({
+            files: [file],
+            title: `${setup.shortCode} · ${setup.pairLabel} Chart Alert`,
+            text,
+          });
+          setChartShareNotice('Chart PNG share dialog khul gaya.');
+          return;
+        } catch (err: any) {
+          if (err?.name === 'AbortError') return;
+        }
+      }
+      downloadChartPng(setup);
+      setChartShareNotice('Chart PNG download ho gaya hai (desktop browser par direct WhatsApp API ya manual attach use karein).');
+    },
+    [getEntryBarsForSetup, downloadChartPng, formatWhatsAppSetupText]
+  );
+
+  const sendWhatsAppAlert = useCallback(
+    async (
+      text: string,
+      silentIfUnconfigured = false,
+      opts?: { chartImageBase64?: string; chartUrl?: string }
+    ) => {
+      if (!normalizedWaPhone || normalizedWaPhone.length < 10) {
+        if (!silentIfUnconfigured) {
+          setWaStatus({ ok: false, msg: 'Valid WhatsApp number (e.g. 7870641435) enter karein.' });
+        }
+        return;
+      }
+      if (!hasWaProviderCreds) {
+        if (!silentIfUnconfigured) {
+          setWaStatus({
+            ok: false,
+            msg: 'Automatic WhatsApp sending ke liye Alerts tab me CallMeBot API Key (ya Meta/Twilio key) daalein, ya Inspector me Share Chart / Download PNG use karein.',
+          });
+        }
+        return;
+      }
+      setWaSending(true);
+      try {
+        const resp = await fetch('/api/alerts/whatsapp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            provider: waProvider,
+            phone: normalizedWaPhone,
+            apiKey: waApiKey.trim(),
+            phoneNumberId: waPhoneNumberId.trim(),
+            accessToken: waAccessToken.trim(),
+            accountSid: waTwilioSid.trim(),
+            authToken: waTwilioToken.trim(),
+            fromNumber: waTwilioFrom.trim(),
+            text,
+            chartImageBase64: opts?.chartImageBase64,
+            chartUrl: opts?.chartUrl,
+          }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          setWaStatus({ ok: false, msg: data?.error || 'WhatsApp send failed.' });
+        } else {
+          const chartNote = data?.sentImage
+            ? ' (Chart PNG image ke saath)'
+            : data?.sentChartLink
+            ? ' (Chart PNG link ke saath)'
+            : '';
+          setWaStatus({ ok: true, msg: `WhatsApp alert +${normalizedWaPhone} par bheja gaya${chartNote}.` });
+        }
+      } catch (e: any) {
+        setWaStatus({ ok: false, msg: e?.message || 'Network error while sending WhatsApp alert.' });
+      } finally {
+        setWaSending(false);
+      }
+    },
+    [normalizedWaPhone, hasWaProviderCreds, waProvider, waApiKey, waPhoneNumberId, waAccessToken, waTwilioSid, waTwilioToken, waTwilioFrom]
+  );
+
   const sendTelegramAlert = useCallback(
-    async (messageHtml: string, silentIfUnconfigured = false) => {
+    async (
+      messageHtml: string,
+      silentIfUnconfigured = false,
+      opts?: { chartImageBase64?: string }
+    ) => {
       if (!tgBotToken.trim() || !tgChatId.trim()) {
         if (!silentIfUnconfigured) {
           setTgStatus({ ok: false, msg: 'Bot Token aur Chat ID pehle enter karein.' });
@@ -243,13 +688,17 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             botToken: tgBotToken.trim(),
             chatId: tgChatId.trim(),
             text: messageHtml,
+            chartImageBase64: opts?.chartImageBase64,
           }),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
           setTgStatus({ ok: false, msg: data?.error || 'Telegram send failed.' });
         } else {
-          setTgStatus({ ok: true, msg: 'Telegram alert bheja gaya.' });
+          setTgStatus({
+            ok: true,
+            msg: data?.sentPhoto ? 'Telegram Chart Photo alert bheja gaya.' : 'Telegram alert bheja gaya.',
+          });
         }
       } catch (e: any) {
         setTgStatus({ ok: false, msg: e?.message || 'Network error while sending alert.' });
@@ -261,7 +710,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   );
 
   // Core Multi-Timeframe CSIF CRT-SMC-ICT Fusion Scan
-  const runFusionScan = useCallback(async () => {
+  const runFusionScan = useCallback(async (forceRefresh = false) => {
     if (isScanning) return;
     setIsScanning(true);
     setScanError(null);
@@ -297,6 +746,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       }
 
       const intervalBars: Record<string, Record<string, ScannerBar[]>> = {};
+      const oiSeedSymbols =
+        config.universe === 'STOCKS_NSE' ? symbols : [];
+      const ocPromise = fetchOptionChainSummaries(oiSeedSymbols);
+
       const entries = Array.from(neededIntervals.entries());
       for (let idx = 0; idx < entries.length; idx += 2) {
         const pairBatch = entries.slice(idx, idx + 2);
@@ -305,12 +758,17 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             const batchMap = await fetchFusionCandlesBatch(
               symbols,
               req.interval,
-              req.range
+              req.range,
+              forceRefresh
             );
             intervalBars[key] = batchMap;
           })
         );
       }
+
+      const freshOcMap = { ...optionChainMapRef.current, ...(await ocPromise) };
+      optionChainMapRef.current = freshOcMap;
+      setOptionChainMap(freshOcMap);
 
       cachedBarsRef.current = {
         cacheKey: `${config.universe}|${config.dailyHistoryRange}|${config.pairIds.join(',')}`,
@@ -329,7 +787,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           const entryBars = intervalBars[entryKey]?.[item.symbol] ?? [];
           if (crtBars.length > 0 || entryBars.length > 0) itemHadData = true;
 
-          const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config);
+          const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config, freshOcMap);
           if (config.directionFilter === 'BULLISH' && res.direction === 'BEARISH') continue;
           if (config.directionFilter === 'BEARISH' && res.direction === 'BULLISH') continue;
           allSetups.push(res);
@@ -353,7 +811,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
       setResults(allSetups);
       setScannedSymbolCount(validSymbolsScanned);
-      setLastScannedAt(new Date().toLocaleTimeString('en-IN', { hour12: false }));
+      const nowTime = new Date().toLocaleTimeString('en-IN', { hour12: false });
+      setLastScannedAt(nowTime);
+      setLiveTickAt(nowTime);
+      allSetups.forEach((s) => {
+        if (s.ltp > 0) lastPricesRef.current[s.symbol] = s.ltp;
+      });
 
       // Update any saved Watchlist entries with fresh LTP/status if present
       setWatchlist((prev) => {
@@ -389,32 +852,381 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         );
       }
 
-      // Auto Telegram alert for newly confirmed BUY / SELL setups
+      // Auto Telegram & WhatsApp alerts for newly forming / confirmed setups (deduplicated per scan) with automatic chart PNG
       if (tgAutoNotify && tgBotToken.trim() && tgChatId.trim()) {
         const confirmed = allSetups.filter((s) => s.status === 'BUY' || s.status === 'SELL').slice(0, 5);
         if (confirmed.length > 0) {
-          const lines = confirmed.map(
-            (s) =>
-              `<b>${s.status}</b> ${s.shortCode} (${s.pairLabel}) · ${s.entryModelMatched} · Score: ${s.setupScore}/100 (${s.setupTier})\nEntry: ₹${s.confirmedEntry ?? s.plannedEntry} | SL: ₹${s.stopLoss} | T1(2R): ₹${s.target1_2R} | T2(3R): ₹${s.target2_3R}`
-          );
+          const lines = confirmed.map((s) => {
+            const ocTxt = s.optionChainConfluence
+              ? ` · NSE PCR ${s.optionChainConfluence.pcr} (${s.optionChainConfluence.oiBias}, MP ₹${s.optionChainConfluence.maxPain ?? '--'})`
+              : '';
+            return `<b>${s.status}</b> ${s.shortCode} (${s.pairLabel}) · ${s.entryModelMatched} · Score: ${s.setupScore}/100 (${s.setupTier})${ocTxt}\nEntry: ₹${s.confirmedEntry ?? s.plannedEntry} | SL: ₹${s.stopLoss} | T1(2R): ₹${s.target1_2R} | T2(3R): ₹${s.target2_3R}`;
+          });
+          const primaryBars = getEntryBarsForSetup(confirmed[0], intervalBars);
+          const chartImageBase64 =
+            primaryBars.length > 0 ? renderSetupChartDataUrl(confirmed[0], primaryBars) : undefined;
           sendTelegramAlert(
             `<b>CSIF CRT–SMC–ICT Fusion Confirmed Setups</b>\n\n${lines.join('\n\n')}`,
-            true
+            true,
+            { chartImageBase64 }
           );
+        }
+      }
+
+      if (waAutoNotify && hasWaProviderCreds && normalizedWaPhone.length >= 10) {
+        const candidates = allSetups.filter((s) =>
+          waAlertScope === 'CONFIRMED_ONLY'
+            ? s.status === 'BUY' || s.status === 'SELL'
+            : s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
+        );
+        const newlyFormed = candidates.filter((s) => {
+          const key = `${s.id}|${s.status}|${s.confirmedEntry ?? s.plannedEntry ?? ''}`;
+          return !sentWaKeysRef.current.has(key);
+        }).slice(0, 5);
+
+        if (newlyFormed.length > 0) {
+          newlyFormed.forEach((s) => {
+            const key = `${s.id}|${s.status}|${s.confirmedEntry ?? s.plannedEntry ?? ''}`;
+            sentWaKeysRef.current.add(key);
+          });
+          const primaryBars = getEntryBarsForSetup(newlyFormed[0], intervalBars);
+          const chartImageBase64 =
+            primaryBars.length > 0 ? renderSetupChartDataUrl(newlyFormed[0], primaryBars) : undefined;
+          const body = newlyFormed.map((s) => formatWhatsAppSetupText(s)).join('\n\n');
+          sendWhatsAppAlert(`*Algos 5.0 CSIF Chart Alert*\n\n${body}`, true, { chartImageBase64 });
         }
       }
     } catch (err: any) {
       setScanError(err?.message || 'Scan failed while fetching market candles.');
     } finally {
       setIsScanning(false);
+      setNextAutoScanIn(config.autoScanIntervalSec ?? 60);
     }
-  }, [config, isScanning, marketHours.isOpen, tgAutoNotify, tgBotToken, tgChatId, sendTelegramAlert]);
+  }, [config, isScanning, marketHours.isOpen, tgAutoNotify, tgBotToken, tgChatId, sendTelegramAlert, waAutoNotify, hasWaProviderCreds, normalizedWaPhone, waAlertScope, formatWhatsAppSetupText, sendWhatsAppAlert, getEntryBarsForSetup]);
 
   // Run initial scan automatically on mount and whenever universe/history/pairs change
   useEffect(() => {
     runFusionScan();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.universe, config.dailyHistoryRange]);
+
+  // Automatic periodic live scanner (re-scans OHLCV + NSE Option Chain OI + Money Flow automatically)
+  const runFusionScanRef = React.useRef(runFusionScan);
+  useEffect(() => {
+    runFusionScanRef.current = runFusionScan;
+  }, [runFusionScan]);
+
+  useEffect(() => {
+    const intervalSec = config.autoScanIntervalSec ?? 60;
+    setNextAutoScanIn(intervalSec);
+  }, [config.autoScanIntervalSec]);
+
+  useEffect(() => {
+    const intervalSec = config.autoScanIntervalSec ?? 60;
+    if (intervalSec <= 0) return;
+    const timer = window.setInterval(() => {
+      if (isScanning) return;
+      setNextAutoScanIn((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [config.autoScanIntervalSec, isScanning]);
+
+  useEffect(() => {
+    const intervalSec = config.autoScanIntervalSec ?? 60;
+    if (intervalSec > 0 && nextAutoScanIn === 0 && !isScanning) {
+      setNextAutoScanIn(intervalSec);
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        runFusionScanRef.current();
+      }
+    }
+  }, [nextAutoScanIn, config.autoScanIntervalSec, isScanning]);
+
+  useEffect(() => {
+    resultsRef.current = results;
+  }, [results]);
+
+  useEffect(() => {
+    watchlistRef.current = watchlist;
+  }, [watchlist]);
+
+  useEffect(() => {
+    paperTradesRef.current = paperTrades;
+  }, [paperTrades]);
+
+  // Continuous 4s live LTP streaming (/api/quotes/batch) for Scanner table, Inspector, Chart, Watchlist & Paper Trades
+  const refreshLiveQuotes = useCallback(async () => {
+    const symSet = new Set<string>();
+    resultsRef.current.forEach((r) => symSet.add(r.symbol));
+    watchlistRef.current.forEach((w) => symSet.add(w.symbol));
+    paperTradesRef.current.forEach((pt) => {
+      if (pt.status === 'OPEN') symSet.add(pt.symbol);
+    });
+    const symbols = Array.from(symSet);
+    if (symbols.length === 0) return;
+
+    const mergedQuotes: Record<
+      string,
+      { price: number; change: number; changePercent: number }
+    > = {};
+
+    for (let i = 0; i < symbols.length; i += 45) {
+      const chunk = symbols.slice(i, i + 45);
+      try {
+        const resp = await fetch('/api/quotes/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ symbols: chunk }),
+        });
+        if (!resp.ok) continue;
+        const json = await resp.json();
+        if (json?.quotes && typeof json.quotes === 'object') {
+          Object.assign(mergedQuotes, json.quotes);
+        }
+      } catch {
+        // Skip failed tick quietly and retry next interval
+      }
+    }
+
+    if (Object.keys(mergedQuotes).length === 0) return;
+
+    const nextTicks: Record<string, { dir: 'UP' | 'DOWN' | 'FLAT'; changePct?: number }> = {};
+    for (const [sym, q] of Object.entries(mergedQuotes)) {
+      if (!q || typeof q.price !== 'number' || q.price <= 0) continue;
+      const prev = lastPricesRef.current[sym];
+      const dir: 'UP' | 'DOWN' | 'FLAT' =
+        prev !== undefined
+          ? q.price > prev
+            ? 'UP'
+            : q.price < prev
+            ? 'DOWN'
+            : 'FLAT'
+          : 'FLAT';
+      lastPricesRef.current[sym] = q.price;
+      nextTicks[sym] = { dir, changePct: q.changePercent };
+    }
+
+    // Update last bar close in cachedBarsRef so Inspector Candlestick Chart moves live
+    const cached = cachedBarsRef.current;
+    if (cached) {
+      for (const barsMap of Object.values(cached.intervalBars)) {
+        for (const [sym, bars] of Object.entries(barsMap)) {
+          const live = mergedQuotes[sym]?.price;
+          if (live && live > 0 && bars.length > 0) {
+            const last = bars[bars.length - 1];
+            last.close = live;
+            if (live > last.high) last.high = live;
+            if (live < last.low) last.low = live;
+          }
+        }
+      }
+    }
+
+    setLtpTicks((prev) => ({ ...prev, ...nextTicks }));
+    setLiveTickAt(new Date().toLocaleTimeString('en-IN', { hour12: false }));
+
+    setResults((prev) =>
+      prev.map((row) => {
+        const live = mergedQuotes[row.symbol]?.price;
+        if (!live || live <= 0) return row;
+        const nextLtp = roundToTick(live, row.tickSize);
+        if (nextLtp === row.ltp) return row;
+        return { ...row, ltp: nextLtp };
+      })
+    );
+
+    setSelectedSetup((prev) => {
+      if (!prev) return prev;
+      const live = mergedQuotes[prev.symbol]?.price;
+      if (!live || live <= 0) return prev;
+      const nextLtp = roundToTick(live, prev.tickSize);
+      return {
+        ...prev,
+        ltp: nextLtp,
+        optionChainConfluence: prev.optionChainConfluence
+          ? { ...prev.optionChainConfluence, spotPrice: nextLtp }
+          : prev.optionChainConfluence,
+      };
+    });
+
+    setWatchlist((prev) =>
+      prev.map((w) => {
+        const live = mergedQuotes[w.symbol]?.price;
+        if (!live || live <= 0) return w;
+        const nextLtp = roundToTick(live, w.tickSize);
+        return nextLtp === w.ltp ? w : { ...w, ltp: nextLtp };
+      })
+    );
+
+    if (marketHours.isOpen) {
+      setPaperTrades((prev) =>
+        prev.map((pt) => {
+          if (pt.status !== 'OPEN') return pt;
+          const live = mergedQuotes[pt.symbol]?.price;
+          if (!live || live <= 0) return pt;
+          const risk = Math.max(0.05, Math.abs(pt.entry - pt.stopLoss));
+          const dir = pt.side === 'BUY' ? 1 : -1;
+          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
+          if (pt.side === 'BUY') {
+            if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT', realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT', realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          } else {
+            if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT', realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT', realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          }
+          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+        })
+      );
+    }
+  }, [marketHours.isOpen]);
+
+  useEffect(() => {
+    const ms = marketHours.isOpen ? 4000 : 10000;
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        refreshLiveQuotes();
+      }
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [marketHours.isOpen, refreshLiveQuotes]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        refreshLiveQuotes();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [refreshLiveQuotes]);
+
+  // Sync DOM target symbol & direction when user inspects a setup
+  useEffect(() => {
+    if (!selectedSetup) return;
+    const canonical = resolveOptionChainCanonical(selectedSetup.symbol);
+    if (canonical) {
+      setDomSymbol(canonical);
+      setDomDirection(selectedSetup.direction);
+    } else {
+      const bars = getEntryBarsForSetup(selectedSetup);
+      setOrderFlowData(
+        analyzeCandleOrderFlow(
+          selectedSetup.symbol,
+          selectedSetup.shortCode,
+          bars,
+          selectedSetup.direction
+        )
+      );
+    }
+  }, [selectedSetup?.id, selectedSetup?.direction, getEntryBarsForSetup]);
+
+  const fetchLiveOrderFlow = useCallback(
+    async (targetSym: string, direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL', force = false) => {
+      const clean = targetSym.trim().toUpperCase();
+      if (!clean) return;
+      setIsLoadingDom(true);
+      try {
+        const resp = await fetch('/api/option-chain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ symbol: clean, force }),
+        });
+        if (!resp.ok) return;
+        const json = (await resp.json()) as OptionBookPayload;
+        if (json && json.source !== 'UNAVAILABLE' && Array.isArray(json.rows) && json.rows.length > 0) {
+          if (prevBookRef.current && prevBookRef.current.symbol !== json.symbol) {
+            refillMapRef.current = {};
+          }
+          const { analysis, nextRefills } = analyzeExchangeOrderFlow(
+            json,
+            prevBookRef.current,
+            refillMapRef.current,
+            direction
+          );
+          prevBookRef.current = json;
+          refillMapRef.current = nextRefills;
+          setOrderFlowData(analysis);
+        } else if (domBarsRef.current.length > 0) {
+          setOrderFlowData(
+            analyzeCandleOrderFlow(
+              getDomYahooSymbol(clean),
+              clean,
+              domBarsRef.current,
+              direction
+            )
+          );
+        }
+      } catch {
+        // Keep last valid order flow snapshot on transient network hiccup
+      } finally {
+        setIsLoadingDom(false);
+      }
+    },
+    []
+  );
+
+  // Poll Exchange Order Book Depth every 6s when viewing DOM tab or inspecting an F&O setup
+  useEffect(() => {
+    const shouldPoll = activeTab === 'orderflow' || Boolean(selectedSetup);
+    if (!shouldPoll) return;
+    if (selectedSetup && !resolveOptionChainCanonical(selectedSetup.symbol) && activeTab !== 'orderflow') {
+      return;
+    }
+    fetchLiveOrderFlow(domSymbol, domDirection, false);
+    const ms = marketHours.isOpen ? 6000 : 20000;
+    const timer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchLiveOrderFlow(domSymbol, domDirection, false);
+      }
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [activeTab, selectedSetup?.id, domSymbol, domDirection, marketHours.isOpen, fetchLiveOrderFlow]);
+
+  // Keep synchronized 5m candlesticks ready for the Split Limit-Ladder + Candlestick Chart
+  useEffect(() => {
+    if (activeTab !== 'orderflow') return;
+    const yahooSym = getDomYahooSymbol(domSymbol);
+    const cached = cachedBarsRef.current?.intervalBars;
+    const cached5m = cached?.['5m|5d']?.[yahooSym] ?? cached?.['5m|10d']?.[yahooSym];
+    if (cached5m && cached5m.length > 0) {
+      const slice = cached5m.slice(-40);
+      domBarsRef.current = slice;
+      setDomBars(slice);
+      return;
+    }
+
+    let cancelled = false;
+    fetchFusionCandlesBatch([yahooSym], '5m', '5d', false)
+      .then((batch) => {
+        if (cancelled) return;
+        const bars = (batch?.[yahooSym] ?? []).slice(-40);
+        if (bars.length > 0) {
+          domBarsRef.current = bars;
+          setDomBars(bars);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, domSymbol]);
+
+  // Keep the latest candlestick close synced to live DOM Spot price
+  useEffect(() => {
+    if (activeTab !== 'orderflow' || !orderFlowData?.spotPrice || orderFlowData.spotPrice <= 0) return;
+    setDomBars((prev) => {
+      if (prev.length === 0) return prev;
+      const copy = [...prev];
+      const last = { ...copy[copy.length - 1] };
+      const spot = orderFlowData.spotPrice;
+      last.close = spot;
+      if (spot > last.high) last.high = spot;
+      if (spot < last.low) last.low = spot;
+      copy[copy.length - 1] = last;
+      domBarsRef.current = copy;
+      return copy;
+    });
+  }, [activeTab, orderFlowData?.spotPrice, orderFlowData?.updatedAt]);
 
   // Instantly re-evaluate Entry Model, Direction, Pivot L/R, Entry Valid Candles, or Pairs using cached bars
   useEffect(() => {
@@ -448,7 +1260,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
         const crtBars = cached.intervalBars[crtKey]?.[item.symbol] ?? [];
         const entryBars = cached.intervalBars[entryKey]?.[item.symbol] ?? [];
-        const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config);
+        const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config, optionChainMapRef.current);
         if (config.directionFilter === 'BULLISH' && res.direction === 'BEARISH') continue;
         if (config.directionFilter === 'BEARISH' && res.direction === 'BULLISH') continue;
         allSetups.push(res);
@@ -457,7 +1269,46 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     allSetups.sort((a, b) => priority[a.status] - priority[b.status] || b.setupScore - a.setupScore);
     setResults(allSetups);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.entryModel, config.directionFilter, config.pivotLeft, config.pivotRight, config.entryValidCandles, config.pairIds, config.highAccuracyFilter]);
+  }, [config.entryModel, config.directionFilter, config.pivotLeft, config.pivotRight, config.entryValidCandles, config.pairIds, config.highAccuracyFilter, config.moneyFlowFilter, config.nseOptionChainFilter]);
+
+  // On-demand NSE Option Chain fetch when inspecting an NSE/BSE F&O stock not yet cached
+  useEffect(() => {
+    if (!selectedSetup) return;
+    const canonical = resolveOptionChainCanonical(selectedSetup.symbol);
+    if (!canonical || canonical === 'BANKEX') return;
+    if (optionChainMapRef.current[canonical]) return;
+
+    let cancelled = false;
+    fetchOptionChainSummaries([selectedSetup.symbol]).then((fetched) => {
+      if (cancelled) return;
+      const raw = fetched[canonical];
+      if (!raw) return;
+      const merged = { ...optionChainMapRef.current, ...fetched };
+      optionChainMapRef.current = merged;
+      setOptionChainMap(merged);
+      setResults((prev) =>
+        prev.map((row) =>
+          resolveOptionChainCanonical(row.symbol) === canonical
+            ? {
+                ...row,
+                optionChainConfluence: evaluateOptionChainConfluence(raw, row.direction),
+              }
+            : row
+        )
+      );
+      setSelectedSetup((cur) =>
+        cur && resolveOptionChainCanonical(cur.symbol) === canonical
+          ? {
+              ...cur,
+              optionChainConfluence: evaluateOptionChainConfluence(raw, cur.direction),
+            }
+          : cur
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSetup]);
 
   const handleRunBacktest = async () => {
     if (isBacktesting) return;
@@ -566,7 +1417,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const kpis = useMemo(() => {
     const confirmed = results.filter((r) => r.status === 'BUY' || r.status === 'SELL').length;
     const fvgPending = results.filter((r) => r.status === 'FVG FORMED – RETEST PENDING').length;
-    const aPlusSetups = results.filter((r) => r.setupScore >= 80).length;
+    const aPlusSetups = results.filter((r) => r.setupScore >= 80 && r.status !== 'REJECTED').length;
     const cisdOrFvgWait = results.filter(
       (r) => r.status === 'WAIT – CISD PENDING' || r.status === 'WAIT – FVG NOT FORMED'
     ).length;
@@ -591,6 +1442,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       'BOS',
       'Displacement',
       'LocationZone',
+      'MoneyFlowBias',
+      'MoneyFlowAligned',
+      'CMF',
+      'MFI',
       'M1_High',
       'M1_Low',
       'M2_High',
@@ -603,11 +1458,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       'Stop_Loss',
       'Target_1_2R',
       'Target_2_3R',
+      'NSE_PCR',
+      'NSE_MaxPain',
+      'NSE_PutSupport',
+      'NSE_CallResistance',
+      'NSE_OI_Bias',
+      'NSE_OI_Aligned',
+      'Action_Plan_Conditions',
     ];
     const csvLines = [
       headers.join(','),
-      ...rows.map((r) =>
-        [
+      ...rows.map((r) => {
+        const plan = getSetupActionPlan(r);
+        const oc = r.optionChainConfluence;
+        return [
           r.shortCode,
           `"${r.name}"`,
           `"${r.pairLabel}"`,
@@ -623,6 +1487,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           r.bosConfirmed ? 'YES' : 'NO',
           r.displacementConfirmed ? `YES (${r.displacementRatio}x)` : 'NO',
           r.locationZone,
+          r.moneyFlowBias,
+          r.moneyFlowAligned ? 'YES' : 'NO',
+          r.cmfValue,
+          r.mfiValue,
           r.m1High ?? '',
           r.m1Low ?? '',
           r.m2High ?? '',
@@ -635,8 +1503,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           r.stopLoss ?? '',
           r.target1_2R ?? '',
           r.target2_3R ?? '',
-        ].join(',')
-      ),
+          oc?.pcr ?? '',
+          oc?.maxPain ?? '',
+          oc?.putSupport ?? '',
+          oc?.callResistance ?? '',
+          oc?.oiBias ?? '',
+          oc ? (oc.alignedWithSetup ? 'YES' : 'NO') : '',
+          `"${plan.headline} | ${plan.conditions} | ${plan.guidance}"`,
+        ].join(',');
+      }),
     ];
     const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -667,7 +1542,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               CSIF CRT–SMC–ICT Fusion Model
             </h1>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Execution: Scanner / Research / Watchlist · Broker Auto-Order Disabled · Yahoo Finance Live OHLCV · {marketHours.statusText}
+              Execution: Scanner / Research / Watchlist · Broker Auto-Order Disabled · Yahoo Finance OHLCV + Live NSE Option Chain OI · {marketHours.statusText}
             </p>
           </div>
 
@@ -681,7 +1556,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               <span>Export CSV</span>
             </button>
             <button
-              onClick={runFusionScan}
+              onClick={() => runFusionScan(true)}
               disabled={isScanning}
               className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white text-xs font-semibold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
@@ -700,7 +1575,8 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 { id: 'watchlist', label: `Qualified Watchlist (${watchlist.length})`, icon: Bookmark },
                 { id: 'backtest', label: '5-Pair MTF Backtest', icon: BarChart3 },
                 { id: 'paper', label: `Paper Trading (${paperTrades.filter((p) => p.status === 'OPEN').length} Open)`, icon: Briefcase },
-                { id: 'alerts', label: 'Telegram & Model Rules', icon: BookOpen },
+                { id: 'orderflow', label: 'Limit vs Market DOM', icon: Activity },
+                { id: 'alerts', label: 'WhatsApp / Telegram & Rules', icon: BookOpen },
               ] as const
             ).map((tab) => {
               const Icon = tab.icon;
@@ -722,8 +1598,19 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             })}
           </nav>
 
-          <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            Universe scanned: {scannedSymbolCount}/{getUniverseItems(config.universe).length} · Updated: {lastScannedAt}
+          <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
+              Live LTP: {liveTickAt}
+            </span>
+            <span>· Scan: {scannedSymbolCount}/{getUniverseItems(config.universe).length} ({lastScannedAt}) ·</span>
+            <span className={(config.autoScanIntervalSec ?? 60) > 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
+              {(config.autoScanIntervalSec ?? 60) > 0
+                ? isScanning
+                  ? 'Auto-Scan: Scanning...'
+                  : `Auto-Scan: ${nextAutoScanIn}s`
+                : 'Auto-Scan: OFF'}
+            </span>
           </div>
         </div>
       </section>
@@ -856,7 +1743,50 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               }
               className="rounded border-slate-400"
             />
-            <span>High-Accuracy Gate (Score 80+ &amp; Structure/Disp)</span>
+            <span>High-Accuracy Gate (Score 85+ &amp; Structure/Disp)</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-sky-700 dark:text-sky-300 cursor-pointer select-none font-medium">
+            <input
+              type="checkbox"
+              checked={Boolean(config.moneyFlowFilter)}
+              onChange={(e) =>
+                setConfig((c) => ({ ...c, moneyFlowFilter: e.target.checked }))
+              }
+              className="rounded border-slate-400"
+            />
+            <span>Money Flow Confluence (CMF + MFI)</span>
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+            <span>Auto-Scan:</span>
+            <select
+              value={config.autoScanIntervalSec ?? 60}
+              onChange={(e) =>
+                setConfig((c) => ({
+                  ...c,
+                  autoScanIntervalSec: Number(e.target.value) as 0 | 30 | 60 | 180,
+                }))
+              }
+              className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 text-xs font-medium"
+            >
+              <option value={30}>Auto Every 30s</option>
+              <option value={60}>Auto Every 60s</option>
+              <option value={180}>Auto Every 3 Min</option>
+              <option value={0}>OFF (Manual)</option>
+            </select>
+          </label>
+
+          <label className="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300 cursor-pointer select-none font-medium">
+            <input
+              type="checkbox"
+              checked={Boolean(config.nseOptionChainFilter)}
+              onChange={(e) =>
+                setConfig((c) => ({ ...c, nseOptionChainFilter: e.target.checked }))
+              }
+              className="rounded border-slate-400"
+            />
+            <span>NSE Option Chain OI Gate (PCR / OI Bias)</span>
           </label>
         </div>
 
@@ -894,6 +1824,58 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       {/* TAB 1: FUSION SCANNER */}
       {activeTab === 'scanner' && (
         <div className="space-y-5">
+          {/* Live NSE / Exchange Option Chain OI Regime Strip */}
+          {CORE_OPTION_CHAIN_INDICES.some((sym) => optionChainMap[sym]?.source !== 'UNAVAILABLE' && optionChainMap[sym]?.pcr !== null) && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-900 dark:text-slate-200">
+                  Live NSE / Exchange Option Chain Derivatives Pulse (PCR · Max Pain · OI Support / Resistance)
+                </span>
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  Source: Live Exchange Option Chain
+                </span>
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
+                {CORE_OPTION_CHAIN_INDICES.map((sym) => {
+                  const oc = optionChainMap[sym];
+                  const ocEval = evaluateOptionChainConfluence(oc, 'NEUTRAL');
+                  if (!oc || !ocEval) {
+                    return (
+                      <div key={sym} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500">
+                        <div className="font-semibold text-slate-700 dark:text-slate-300">{sym}</div>
+                        <div className="mt-1">Loading live OI...</div>
+                      </div>
+                    );
+                  }
+                  const biasCls =
+                    ocEval.oiBias === 'BULLISH'
+                      ? 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/30'
+                      : ocEval.oiBias === 'BEARISH'
+                      ? 'text-rose-700 dark:text-rose-400 bg-rose-500/10 border-rose-500/30'
+                      : 'text-amber-700 dark:text-amber-300 bg-amber-500/10 border-amber-500/30';
+                  return (
+                    <div key={sym} className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1 font-mono tabular-nums">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-sans font-bold text-xs text-slate-900 dark:text-white">{sym}</span>
+                        <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${biasCls}`}>
+                          {ocEval.oiBias}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-slate-700 dark:text-slate-300">
+                        <span>PCR: <strong>{ocEval.pcr}</strong></span>
+                        <span>MP: <strong>{ocEval.maxPain ? `₹${ocEval.maxPain.toLocaleString('en-IN')}` : '--'}</strong></span>
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 flex items-center justify-between">
+                        <span>PutSup: {ocEval.putSupport ?? '--'}</span>
+                        <span>CallRes: {ocEval.callResistance ?? '--'}</span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* 5 KPI Cards */}
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
@@ -1005,6 +1987,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       <th className="py-3 px-3 text-right">Entry (Plan / Conf)</th>
                       <th className="py-3 px-3 text-right">SL (ATR Buf)</th>
                       <th className="py-3 px-3 text-right">T1 (2R) / T2 (3R)</th>
+                      <th className="py-3 px-3">Conditions &amp; Kya Karna Hai</th>
                       <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
@@ -1012,14 +1995,14 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     {isScanning && results.length === 0 ? (
                       Array.from({ length: 6 }).map((_, i) => (
                         <tr key={i} className="animate-pulse">
-                          <td colSpan={9} className="py-4 px-4">
+                          <td colSpan={10} className="py-4 px-4">
                             <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-full" />
                           </td>
                         </tr>
                       ))
                     ) : filteredResults.length === 0 ? (
                       <tr>
-                        <td colSpan={9} className="py-12 px-4 text-center text-slate-500 dark:text-slate-400">
+                        <td colSpan={10} className="py-12 px-4 text-center text-slate-500 dark:text-slate-400">
                           <p className="font-medium text-sm">Koi matching setup nahi mila.</p>
                           <p className="text-xs mt-1">
                             Active/Confirmed ya Score Tier filter hatayein ya doosra Universe / MTF pair select karke scan karein.
@@ -1030,6 +2013,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       filteredResults.slice(0, 120).map((row) => {
                         const isSaved = watchlistIds.has(row.id);
                         const isSelected = selectedSetup?.id === row.id;
+                        const plan = getSetupActionPlan(row);
                         return (
                           <tr
                             key={row.id}
@@ -1066,6 +2050,25 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                               </span>
                               <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-mono">
                                 {row.cisdConfirmed ? 'CISD✓' : 'CISD·'} {row.chochConfirmed ? 'CHoCH✓' : ''} {row.bosConfirmed ? 'BOS✓' : ''} {row.displacementConfirmed ? 'Disp✓' : ''}
+                                {row.direction !== 'NEUTRAL' && (
+                                  <span className={row.moneyFlowAligned ? 'text-emerald-600 dark:text-emerald-400 ml-1' : 'text-slate-400 ml-1'}>
+                                    · MF:{row.moneyFlowAligned ? 'Aligned✓' : row.moneyFlowBias.slice(0, 4)}
+                                  </span>
+                                )}
+                                {row.optionChainConfluence && (
+                                  <span
+                                    className={
+                                      row.optionChainConfluence.alignedWithSetup
+                                        ? 'text-emerald-600 dark:text-emerald-400 ml-1'
+                                        : row.optionChainConfluence.oiBias === 'NEUTRAL'
+                                        ? 'text-slate-400 ml-1'
+                                        : 'text-amber-600 dark:text-amber-400 ml-1'
+                                    }
+                                  >
+                                    · PCR:{row.optionChainConfluence.pcr}
+                                    {row.direction !== 'NEUTRAL' && row.optionChainConfluence.alignedWithSetup ? '✓' : ''}
+                                  </span>
+                                )}
                               </div>
                               {row.rejectionReason && (
                                 <div className="text-[10px] text-rose-600 dark:text-rose-400 mt-0.5">
@@ -1082,10 +2085,36 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                               </span>
                             </td>
                             <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                              <div className="font-semibold text-slate-900 dark:text-white">
-                                ₹{row.ltp.toLocaleString('en-IN')}
-                              </div>
-                              <div className="text-[10px] text-slate-500">Tick ₹{row.tickSize}</div>
+                              {(() => {
+                                const tick = ltpTicks[row.symbol];
+                                const dir = tick?.dir;
+                                const pct = tick?.changePct;
+                                return (
+                                  <>
+                                    <div
+                                      className={`font-semibold transition-colors ${
+                                        dir === 'UP'
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : dir === 'DOWN'
+                                          ? 'text-rose-600 dark:text-rose-400'
+                                          : 'text-slate-900 dark:text-white'
+                                      }`}
+                                    >
+                                      {dir === 'UP' ? '▲ ' : dir === 'DOWN' ? '▼ ' : ''}
+                                      ₹{row.ltp.toLocaleString('en-IN')}
+                                    </div>
+                                    <div className="text-[10px] text-slate-500">
+                                      {typeof pct === 'number' ? (
+                                        <span className={pct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                                          {pct >= 0 ? '+' : ''}{pct.toFixed(2)}%
+                                        </span>
+                                      ) : (
+                                        <>Tick ₹{row.tickSize}</>
+                                      )}
+                                    </div>
+                                  </>
+                                );
+                              })()}
                             </td>
                             <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                               {row.confirmedEntry !== null ? (
@@ -1116,6 +2145,17 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                               ) : (
                                 <span className="text-slate-400">--</span>
                               )}
+                            </td>
+                            <td className="py-3 px-3 min-w-[230px] max-w-[300px]">
+                              <div className={`font-semibold text-[11px] leading-snug ${plan.tone}`}>
+                                {plan.headline}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300 mt-0.5 truncate">
+                                {plan.conditions}
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                                {plan.guidance}
+                              </div>
                             </td>
                             <td
                               className="py-3 px-4 text-right whitespace-nowrap"
@@ -1182,6 +2222,32 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   </span>
                 </div>
 
+                {/* Live Setup Chart Preview + 1-Tap PNG Share / Download */}
+                <div className="space-y-2">
+                  <SetupChartPreview setup={selectedSetup} bars={getEntryBarsForSetup(selectedSetup)} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => shareChartWhatsApp(selectedSetup)}
+                      className="flex-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <Share2 size={13} />
+                      <span>Share Chart (WhatsApp)</span>
+                    </button>
+                    <button
+                      onClick={() => downloadChartPng(selectedSetup)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5"
+                    >
+                      <Download size={13} />
+                      <span>PNG</span>
+                    </button>
+                  </div>
+                  {chartShareNotice && (
+                    <div className="text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded px-2.5 py-1.5">
+                      {chartShareNotice}
+                    </div>
+                  )}
+                </div>
+
                 {/* Layer 1: CRT Engine */}
                 <div className="space-y-2 text-xs">
                   <div className="font-semibold text-slate-900 dark:text-slate-200">
@@ -1211,6 +2277,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     </div>
                     <div>
                       Location Filter: {selectedSetup.locationZone} ({selectedSetup.premiumDiscountAligned ? 'Aligned✓' : 'Unaligned'})
+                    </div>
+                    <div>
+                      Money Flow ({selectedSetup.moneyFlowSource === 'ENTRY_VOL' ? 'Entry Vol' : selectedSetup.moneyFlowSource === 'HTF_VOL' ? 'HTF Vol' : 'Price Flow'}):{' '}
+                      {selectedSetup.moneyFlowBias} · CMF {selectedSetup.cmfValue} · MFI {selectedSetup.mfiValue} ({selectedSetup.moneyFlowAligned ? 'Aligned✓' : 'Divergent'})
                     </div>
                     <div>
                       FVG Zone:{' '}
@@ -1249,6 +2319,105 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     </div>
                   </div>
                 </div>
+
+                {/* Live NSE Option Chain Confluence */}
+                {selectedSetup.optionChainConfluence && (
+                  <div className="space-y-2 text-xs">
+                    <div className="font-semibold text-slate-900 dark:text-slate-200">
+                      NSE / Exchange Option Chain OI ({selectedSetup.optionChainConfluence.canonicalSymbol} · {selectedSetup.optionChainConfluence.activeExpiry || 'Current'})
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 font-mono tabular-nums text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                      <div>
+                        PCR: <strong>{selectedSetup.optionChainConfluence.pcr ?? '--'}</strong>
+                      </div>
+                      <div>
+                        OI Bias:{' '}
+                        <strong
+                          className={
+                            selectedSetup.optionChainConfluence.alignedWithSetup
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : selectedSetup.optionChainConfluence.oiBias === 'NEUTRAL'
+                              ? 'text-amber-600 dark:text-amber-300'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }
+                        >
+                          {selectedSetup.optionChainConfluence.oiBias}
+                          {selectedSetup.direction !== 'NEUTRAL'
+                            ? selectedSetup.optionChainConfluence.alignedWithSetup
+                              ? ' (Aligned✓)'
+                              : ' (Divergent)'
+                            : ''}
+                        </strong>
+                      </div>
+                      <div>Max Pain: ₹{selectedSetup.optionChainConfluence.maxPain?.toLocaleString('en-IN') ?? '--'}</div>
+                      <div>Spot: ₹{(selectedSetup.optionChainConfluence.spotPrice || selectedSetup.ltp).toLocaleString('en-IN')}</div>
+                      <div className="text-emerald-700 dark:text-emerald-400">
+                        Put Support: ₹{selectedSetup.optionChainConfluence.putSupport?.toLocaleString('en-IN') ?? '--'}
+                      </div>
+                      <div className="text-rose-600 dark:text-rose-400">
+                        Call Res: ₹{selectedSetup.optionChainConfluence.callResistance?.toLocaleString('en-IN') ?? '--'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Limit vs Market Order Flow & Absorption Check */}
+                {orderFlowData && (
+                  <div className="space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="font-semibold text-slate-900 dark:text-slate-200 flex items-center gap-1.5">
+                        <Activity size={13} className="text-cyan-500" />
+                        <span>Order Flow · Limit vs Market ({orderFlowData.canonicalSymbol})</span>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          orderFlowData.setupVerdict === 'CONFIRMED'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                            : orderFlowData.setupVerdict === 'CAUTION'
+                            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                            : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {orderFlowData.setupVerdict === 'CONFIRMED'
+                          ? 'DOM CONFIRMED ✓'
+                          : orderFlowData.setupVerdict === 'CAUTION'
+                          ? 'ABSORPTION CAUTION ⚠'
+                          : 'DOM NEUTRAL'}
+                      </span>
+                    </div>
+                    <div className="space-y-2 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                          Bid Demand {orderFlowData.bidPct}%
+                        </span>
+                        <span className="font-bold text-slate-700 dark:text-slate-200">
+                          Imb {orderFlowData.netImbalancePct > 0 ? '+' : ''}{orderFlowData.netImbalancePct}%
+                        </span>
+                        <span className="text-rose-600 dark:text-rose-400 font-semibold">
+                          Ask Supply {orderFlowData.askPct}%
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-rose-500/30 overflow-hidden flex">
+                        <div
+                          className="h-full bg-emerald-500 transition-all duration-300"
+                          style={{ width: `${orderFlowData.bidPct}%` }}
+                        />
+                      </div>
+                      <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                        {orderFlowData.stateHeadline}
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                        {orderFlowData.actionGuidance}
+                      </div>
+                      <button
+                        onClick={() => setActiveTab('orderflow')}
+                        className="text-[11px] font-semibold text-cyan-600 dark:text-cyan-400 hover:underline"
+                      >
+                        Full Limit vs Market DOM Ladder Kholein →
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Layer 3: Trade Planning & 100-Point Breakdown */}
                 <div className="space-y-2 text-xs">
@@ -1315,16 +2484,54 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     </button>
                   )}
                   <button
-                    onClick={() =>
+                    onClick={() => {
+                      const ocTxt = selectedSetup.optionChainConfluence
+                        ? `\nNSE OI: PCR ${selectedSetup.optionChainConfluence.pcr} (${selectedSetup.optionChainConfluence.oiBias}) | MaxPain ₹${selectedSetup.optionChainConfluence.maxPain ?? '--'} | PutSup ₹${selectedSetup.optionChainConfluence.putSupport ?? '--'} / CallRes ₹${selectedSetup.optionChainConfluence.callResistance ?? '--'}`
+                        : '';
+                      const bars = getEntryBarsForSetup(selectedSetup);
+                      const chartImageBase64 =
+                        bars.length > 0 ? renderSetupChartDataUrl(selectedSetup, bars) : undefined;
                       sendTelegramAlert(
-                        `<b>${selectedSetup.status}</b> ${selectedSetup.shortCode} (${selectedSetup.pairLabel}) · Score: ${selectedSetup.setupScore}/100 (${selectedSetup.setupTier})\nPlanned Entry: ₹${selectedSetup.plannedEntry ?? '--'} | SL: ₹${selectedSetup.stopLoss ?? '--'}\nT1 (2R): ₹${selectedSetup.target1_2R ?? '--'} | T2 (3R): ₹${selectedSetup.target2_3R ?? '--'}`
-                      )
-                    }
+                        `<b>${selectedSetup.status}</b> ${selectedSetup.shortCode} (${selectedSetup.pairLabel}) · Score: ${selectedSetup.setupScore}/100 (${selectedSetup.setupTier})\nPlanned Entry: ₹${selectedSetup.plannedEntry ?? '--'} | SL: ₹${selectedSetup.stopLoss ?? '--'}\nT1 (2R): ₹${selectedSetup.target1_2R ?? '--'} | T2 (3R): ₹${selectedSetup.target2_3R ?? '--'}${ocTxt}`,
+                        false,
+                        { chartImageBase64 }
+                      );
+                    }}
                     className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
                   >
                     <Send size={13} />
-                    <span>Telegram</span>
+                    <span>Telegram Chart</span>
                   </button>
+                  <button
+                    onClick={() => {
+                      if (!hasWaProviderCreds) {
+                        setActiveTab('alerts');
+                        setWaStatus({
+                          ok: false,
+                          msg: 'Automatic WhatsApp Chart Alert ke liye yahan Meta Cloud / Twilio (direct image) ya CallMeBot key daalein, ya Inspector me "Share Chart (WhatsApp)" use karein.',
+                        });
+                        return;
+                      }
+                      const bars = getEntryBarsForSetup(selectedSetup);
+                      const chartImageBase64 =
+                        bars.length > 0 ? renderSetupChartDataUrl(selectedSetup, bars) : undefined;
+                      sendWhatsAppAlert(formatWhatsAppSetupText(selectedSetup), false, {
+                        chartImageBase64,
+                      });
+                    }}
+                    className="px-3 py-2 rounded-lg border border-emerald-500/40 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 flex items-center gap-1"
+                  >
+                    <Send size={13} />
+                    <span>WhatsApp Chart API</span>
+                  </button>
+                  <a
+                    href={`https://wa.me/${normalizedWaPhone || '917870641435'}?text=${encodeURIComponent(formatWhatsAppSetupText(selectedSetup))}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1"
+                  >
+                    <span>wa.me</span>
+                  </a>
                 </div>
               </aside>
             )}
@@ -1715,9 +2922,528 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         </section>
       )}
 
-      {/* TAB 5: TELEGRAM ALERTS & MODEL SPECIFICATION */}
+      {/* TAB 5: LIMIT VS MARKET ORDER FLOW (4-STAGE VISUALIZER, SPLIT LADDER & CANDLESTICKS) */}
+      {activeTab === 'orderflow' && (
+        <div className="space-y-6">
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Activity size={18} className="text-cyan-500" />
+                  <span>Limit vs Market Order Flow (Split DOM Ladder + Live Chart)</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Passive Limit Bids/Asks vs Aggressive Market Trades · Har 6s auto-sync · +1 Tick Breakout &amp; Big Seller / Big Buyer Refill Trap Detector
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <select
+                  value={domSymbol}
+                  onChange={(e) => {
+                    prevBookRef.current = null;
+                    refillMapRef.current = {};
+                    setDomSymbol(e.target.value);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono font-semibold"
+                >
+                  {['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'RELIANCE', 'TCS', 'HDFCBANK', 'ICICIBANK', 'INFY', 'SBIN', 'LT', 'BAJFINANCE', 'AXISBANK', 'TATAMOTORS', 'BEL', 'HAL'].map((sym) => (
+                    <option key={sym} value={sym}>{sym}</option>
+                  ))}
+                </select>
+
+                <select
+                  value={domDirection}
+                  onChange={(e) => setDomDirection(e.target.value as 'BULLISH' | 'BEARISH' | 'NEUTRAL')}
+                  className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-medium"
+                >
+                  <option value="NEUTRAL">View: Neutral DOM</option>
+                  <option value="BULLISH">Check BUY Setup Alignment</option>
+                  <option value="BEARISH">Check SELL Setup Alignment</option>
+                </select>
+
+                <button
+                  onClick={() => fetchLiveOrderFlow(domSymbol, domDirection, true)}
+                  disabled={isLoadingDom}
+                  className="px-3.5 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <RefreshCw size={13} className={isLoadingDom ? 'animate-spin' : ''} />
+                  <span>{isLoadingDom ? 'Syncing...' : 'Sync Order Book'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 4-Stage Limit vs Market State Bar (Live-Synced) */}
+            {(() => {
+              const st = orderFlowData?.orderFlowState ?? 'BALANCED';
+              const aggActive =
+                (orderFlowData?.aggressiveVolDelta ?? 0) > 0 ||
+                Math.abs(orderFlowData?.netImbalancePct ?? 0) >= 6;
+              const tickActive =
+                st === 'AGGRESSIVE_BUY_BREAKOUT' || st === 'AGGRESSIVE_SELL_BREAKDOWN';
+              const stuckActive =
+                st === 'BIG_SELLER_ABSORPTION' || st === 'BIG_BUYER_ABSORPTION';
+              return (
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs font-mono">
+                  <div
+                    className={`p-2.5 rounded-lg border ${
+                      st === 'BALANCED'
+                        ? 'bg-cyan-500/10 border-cyan-500/50 text-cyan-700 dark:text-cyan-300'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    <div className="font-bold">1 PASSIVE</div>
+                    <div className="text-[11px] opacity-85">Limit Orders Rest @ Levels</div>
+                  </div>
+                  <div
+                    className={`p-2.5 rounded-lg border ${
+                      aggActive
+                        ? 'bg-emerald-500/10 border-emerald-500/50 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <div className="font-bold">2 AGGRESSIVE</div>
+                    <div className="text-[11px] opacity-85">Market Orders Take Best Price</div>
+                  </div>
+                  <div
+                    className={`p-2.5 rounded-lg border ${
+                      tickActive
+                        ? st === 'AGGRESSIVE_BUY_BREAKOUT'
+                          ? 'bg-emerald-500/15 border-emerald-500 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-500/15 border-rose-500 text-rose-700 dark:text-rose-300'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <div className="font-bold">
+                      3 {st === 'AGGRESSIVE_SELL_BREAKDOWN' ? 'ONE TICK DOWN' : 'ONE TICK UP'}
+                    </div>
+                    <div className="text-[11px] opacity-85">Best Limit Sold Out → Next Tick</div>
+                  </div>
+                  <div
+                    className={`p-2.5 rounded-lg border ${
+                      stuckActive
+                        ? 'bg-rose-500/15 border-rose-500 text-rose-700 dark:text-rose-300'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <div className="font-bold">4 STUCK · ABSORPTION</div>
+                    <div className="text-[11px] opacity-85">Big Limit Refills · Price Traps</div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {orderFlowData && (
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs font-mono tabular-nums">
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] text-slate-500">SPOT / ATM ({orderFlowData.activeExpiry})</div>
+                  <div className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
+                    ₹{orderFlowData.spotPrice.toLocaleString('en-IN')}
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">
+                    ATM {orderFlowData.atmStrike} · Tick Δ {orderFlowData.priceDeltaFromPrev > 0 ? '+' : ''}{orderFlowData.priceDeltaFromPrev}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] text-slate-500">PASSIVE LIMIT DEMAND vs SUPPLY</div>
+                  <div className="text-sm font-bold mt-1 flex items-center justify-between">
+                    <span className="text-emerald-600 dark:text-emerald-400">Bid {orderFlowData.bidPct}%</span>
+                    <span className="text-rose-600 dark:text-rose-400">Ask {orderFlowData.askPct}%</span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-rose-500/30 overflow-hidden flex mt-1.5">
+                    <div className="h-full bg-emerald-500" style={{ width: `${orderFlowData.bidPct}%` }} />
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] text-slate-500">TOP LIMIT WALLS (NEAR SPOT)</div>
+                  <div className="text-xs font-bold text-rose-600 dark:text-rose-400 mt-0.5">
+                    Ask Wall: {orderFlowData.topResistanceWall ? `${orderFlowData.topResistanceWall.strike} (${orderFlowData.topResistanceWall.qty.toLocaleString('en-IN')})` : '--'}
+                  </div>
+                  <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    Bid Wall: {orderFlowData.topSupportWall ? `${orderFlowData.topSupportWall.strike} (${orderFlowData.topSupportWall.qty.toLocaleString('en-IN')})` : '--'}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[10px] text-slate-500">ABSORPTION / FLOW VERDICT</div>
+                  <div
+                    className={`text-xs font-bold mt-1 ${
+                      orderFlowData.setupVerdict === 'CONFIRMED'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : orderFlowData.setupVerdict === 'CAUTION'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-amber-600 dark:text-amber-300'
+                    }`}
+                  >
+                    {orderFlowData.stateHeadline}
+                  </div>
+                </div>
+              </div>
+            )}
+          </section>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+            {/* Synchronized Split Limit Order Book Ladder + Live 5m Candlestick Chart Canvas */}
+            <section className="xl:col-span-8 space-y-4">
+              <div className="bg-[#070c16] border border-slate-800 rounded-xl p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs font-mono">
+                  <span className="font-bold text-cyan-400">
+                    {orderFlowData?.canonicalSymbol || domSymbol} · LIMIT LADDER + 5M CANDLES ({orderFlowData?.sourceLabel || 'Syncing...'})
+                  </span>
+                  <span className="text-slate-400">
+                    Live Spot Sync · {orderFlowData?.updatedAt || '--'}
+                  </span>
+                </div>
+                <LimitVsMarketChartView
+                  analysis={orderFlowData}
+                  bars={domBars}
+                  activeSetup={
+                    selectedSetup &&
+                    getDomYahooSymbol(domSymbol) === getDomYahooSymbol(selectedSetup.symbol)
+                      ? selectedSetup
+                      : null
+                  }
+                />
+              </div>
+
+              {/* Compact Strike-by-Strike Numeric Breakdown Table Below Canvas */}
+              {orderFlowData && orderFlowData.levels.length > 0 && (
+                <div className="bg-[#090f1d] border border-slate-800 rounded-xl overflow-hidden text-slate-100">
+                  <div className="grid grid-cols-12 px-3 py-2 bg-slate-900/90 border-b border-slate-800 text-[10px] font-mono font-bold text-slate-400 uppercase text-center">
+                    <div className="col-span-3 text-right pr-2 text-emerald-400">Passive Limit Bids</div>
+                    <div className="col-span-2 text-slate-200">Strike / LTP</div>
+                    <div className="col-span-3 text-left pl-2 text-rose-400">Passive Limit Asks</div>
+                    <div className="col-span-2">Market Vol Δ</div>
+                    <div className="col-span-2">Wall / Refill</div>
+                  </div>
+                  {(() => {
+                    const maxQty = Math.max(
+                      1,
+                      ...orderFlowData.levels.map((l) => Math.max(l.passiveBidQty, l.passiveAskQty))
+                    );
+                    return (
+                      <div className="divide-y divide-slate-800/70 font-mono text-xs max-h-[340px] overflow-y-auto">
+                        {orderFlowData.levels.map((lvl) => {
+                          const bidPct = Math.min(100, (lvl.passiveBidQty / maxQty) * 100);
+                          const askPct = Math.min(100, (lvl.passiveAskQty / maxQty) * 100);
+                          return (
+                            <div
+                              key={lvl.strike}
+                              className={`grid grid-cols-12 items-center px-3 py-1.5 ${
+                                lvl.isAtm ? 'bg-cyan-500/10 ring-1 ring-inset ring-cyan-500/40' : 'hover:bg-slate-900/60'
+                              }`}
+                            >
+                              <div className="col-span-3 relative flex items-center justify-end pr-2 h-6">
+                                <div
+                                  className="absolute right-0 top-0.5 bottom-0.5 bg-emerald-500/30 rounded-l"
+                                  style={{ width: `${bidPct}%` }}
+                                />
+                                <span className="relative z-10 font-bold text-emerald-300 tabular-nums">
+                                  {lvl.passiveBidQty.toLocaleString('en-IN')}
+                                </span>
+                              </div>
+                              <div className="col-span-2 text-center leading-tight">
+                                <div className={`font-black ${lvl.isAtm ? 'text-cyan-300' : 'text-white'}`}>
+                                  {lvl.strike}
+                                </div>
+                                <div className="text-[9px] text-slate-400">
+                                  CE ₹{lvl.callLtp.toFixed(0)} · PE ₹{lvl.putLtp.toFixed(0)}
+                                </div>
+                              </div>
+                              <div className="col-span-3 relative flex items-center justify-start pl-2 h-6">
+                                <div
+                                  className="absolute left-0 top-0.5 bottom-0.5 bg-rose-500/30 rounded-r"
+                                  style={{ width: `${askPct}%` }}
+                                />
+                                <span className="relative z-10 font-bold text-rose-300 tabular-nums">
+                                  {lvl.passiveAskQty.toLocaleString('en-IN')}
+                                </span>
+                              </div>
+                              <div className="col-span-2 text-center text-[11px] tabular-nums">
+                                <div className="text-slate-200 font-semibold">
+                                  {(lvl.volume / 1000).toFixed(0)}k
+                                </div>
+                                {lvl.volumeDelta > 0 && (
+                                  <div className="text-[9px] text-amber-400">
+                                    +{lvl.volumeDelta.toLocaleString('en-IN')} fills
+                                  </div>
+                                )}
+                              </div>
+                              <div className="col-span-2 text-center text-[10px] font-bold">
+                                {lvl.wallTag === 'BIG_SELLER_WALL' ? (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40">
+                                    <Flame size={10} />
+                                    {lvl.askRefills > 0 ? `REFILLED ${lvl.askRefills}x` : `${lvl.imbRatio}x SELL WALL`}
+                                  </span>
+                                ) : lvl.wallTag === 'BIG_BUYER_WALL' ? (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                    <Flame size={10} />
+                                    {lvl.bidRefills > 0 ? `ABSORB ${lvl.bidRefills}x` : `${lvl.imbRatio}x BUY WALL`}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-500">
+                                    {lvl.imbSide !== 'BALANCED' ? `${lvl.imbRatio}x ${lvl.imbSide}` : 'Balanced'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+            </section>
+
+            {/* Right Column: Live Guidance + Algos 5.0 Playbook (No Video Embed) */}
+            <aside className="xl:col-span-4 space-y-4">
+              {orderFlowData && (
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-2.5 text-xs">
+                  <div className="font-bold text-slate-900 dark:text-white">
+                    Live Trade Guidance ({orderFlowData.canonicalSymbol})
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {orderFlowData.actionGuidance}
+                  </p>
+                </div>
+              )}
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3 text-xs">
+                <h3 className="font-bold text-slate-900 dark:text-white text-sm">
+                  Algos 5.0 me Limit vs Market Orders Kaise Use Karein
+                </h3>
+                <ol className="space-y-2.5 text-slate-600 dark:text-slate-300 list-decimal pl-4 leading-relaxed">
+                  <li>
+                    <strong className="text-slate-900 dark:text-white">1 Market + 1 Limit = 1 Trade:</strong>{' '}
+                    Left ladder par <strong>Red Ask Bars</strong> (resistance) aur <strong>Green Bid Bars</strong> (support) passive limit orders hain. Jab aggressive buyers Best Ask ko clear kar dete hain tabhi price <strong>+1 Tick Up</strong> move karta hai.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900 dark:text-white">Fake Breakout Trap Se Bachein (4 STUCK):</strong>{' '}
+                    Agar live candle green ho par Best Ask ke paas <strong>REFILLED 2x+ / BIG SELLER WALL</strong> dikhe (market buys absorb ho rahe hain aur price stuck hai), to BUY entry skip karein.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900 dark:text-white">FVG / OB Entry Confirmation:</strong>{' '}
+                    Scanner me <strong>BUY</strong> ya <strong>FVG FORMED</strong> setup aane par check karein ki support par <strong>BIG BUYER / ABSORB</strong> wall hold kar rahi hai ya nahi.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900 dark:text-white">2R vs 3R Exit Timing:</strong>{' '}
+                    Target ke paas thick Opposite Limit Wall dikhe to <strong>2R par partial profit book</strong> karein; agar ask/bid side thin hai (+1 Tick flow), to <strong>3R tak hold</strong> karein.
+                  </li>
+                </ol>
+              </div>
+            </aside>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 6: WHATSAPP, TELEGRAM ALERTS & MODEL SPECIFICATION */}
       {activeTab === 'alerts' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          {/* WhatsApp Notification Config (Pre-filled 7870641435) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white">
+                WhatsApp Trade Alert (+{normalizedWaPhone || '917870641435'})
+              </h2>
+              <span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${hasWaProviderCreds ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'}`}>
+                {hasWaProviderCreds ? 'Auto API Active' : 'Activation Required'}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Auto-Scan har {config.autoScanIntervalSec || 60}s me naya trade bante hi setup ka <strong>Candlestick Chart PNG</strong> (Entry, SL, 2R, 3R, M1, FVG/OB) automatically attach karke bhejta hai. Meta Cloud API aur Twilio direct PNG photo bhejte hain; CallMeBot message ke saath Chart PNG link bhejta hai.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <label className="block text-xs text-slate-700 dark:text-slate-300">
+                <span className="font-medium block mb-1">WhatsApp Number (India +91)</span>
+                <input
+                  type="text"
+                  value={waPhone}
+                  onChange={(e) => setWaPhone(e.target.value)}
+                  placeholder="7870641435"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                />
+              </label>
+
+              <label className="block text-xs text-slate-700 dark:text-slate-300">
+                <span className="font-medium block mb-1">Alert Kab Bhejein</span>
+                <select
+                  value={waAlertScope}
+                  onChange={(e) => setWaAlertScope(e.target.value as 'CONFIRMED_AND_READY' | 'CONFIRMED_ONLY')}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
+                >
+                  <option value="CONFIRMED_AND_READY">BUY/SELL + FVG/OB Ready (Sabhi Active)</option>
+                  <option value="CONFIRMED_ONLY">Sirf Confirmed BUY / SELL</option>
+                </select>
+              </label>
+            </div>
+
+            <label className="block text-xs text-slate-700 dark:text-slate-300">
+              <span className="font-medium block mb-1">WhatsApp Delivery Provider</span>
+              <select
+                value={waProvider}
+                onChange={(e) => setWaProvider(e.target.value as 'callmebot' | 'meta_cloud' | 'twilio')}
+                className="w-full px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
+              >
+                <option value="callmebot">CallMeBot (Free Personal WhatsApp · Text + Chart Link)</option>
+                <option value="meta_cloud">Meta WhatsApp Cloud API (Auto Direct Chart Photo)</option>
+                <option value="twilio">Twilio WhatsApp (Auto Direct Chart Photo on HTTPS)</option>
+              </select>
+            </label>
+
+            {waProvider === 'callmebot' && (
+              <div className="space-y-3 bg-slate-50 dark:bg-slate-950 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-1 leading-relaxed">
+                  <div><strong>Step 1:</strong> Apne WhatsApp (7870641435) se <strong>+34 644 71 81 99</strong> par message bhejein: <code className="px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-800">I allow callmebot to send me messages</code></div>
+                  <div><strong>Step 2:</strong> Bot aapko turant ek API Key reply karega — use neeche paste karein.</div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href="https://wa.me/34644718199?text=I%20allow%20callmebot%20to%20send%20me%20messages"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
+                  >
+                    <span>Step 1: Activate CallMeBot on WhatsApp</span>
+                  </a>
+                </div>
+                <label className="block text-xs text-slate-700 dark:text-slate-300">
+                  <span className="font-medium block mb-1">CallMeBot API Key</span>
+                  <input
+                    type="password"
+                    value={waApiKey}
+                    onChange={(e) => setWaApiKey(e.target.value)}
+                    placeholder="e.g. 1234567"
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                  />
+                </label>
+              </div>
+            )}
+
+            {waProvider === 'meta_cloud' && (
+              <div className="space-y-2.5 bg-slate-50 dark:bg-slate-950 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800">
+                <label className="block text-xs text-slate-700 dark:text-slate-300">
+                  <span className="font-medium block mb-1">Meta Phone Number ID</span>
+                  <input
+                    type="text"
+                    value={waPhoneNumberId}
+                    onChange={(e) => setWaPhoneNumberId(e.target.value)}
+                    placeholder="e.g. 102938475610293"
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                  />
+                </label>
+                <label className="block text-xs text-slate-700 dark:text-slate-300">
+                  <span className="font-medium block mb-1">Meta Permanent Access Token</span>
+                  <input
+                    type="password"
+                    value={waAccessToken}
+                    onChange={(e) => setWaAccessToken(e.target.value)}
+                    placeholder="EAAG..."
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                  />
+                </label>
+              </div>
+            )}
+
+            {waProvider === 'twilio' && (
+              <div className="space-y-2.5 bg-slate-50 dark:bg-slate-950 p-3.5 rounded-lg border border-slate-200 dark:border-slate-800">
+                <label className="block text-xs text-slate-700 dark:text-slate-300">
+                  <span className="font-medium block mb-1">Twilio Account SID</span>
+                  <input
+                    type="text"
+                    value={waTwilioSid}
+                    onChange={(e) => setWaTwilioSid(e.target.value)}
+                    placeholder="AC..."
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                  />
+                </label>
+                <label className="block text-xs text-slate-700 dark:text-slate-300">
+                  <span className="font-medium block mb-1">Twilio Auth Token</span>
+                  <input
+                    type="password"
+                    value={waTwilioToken}
+                    onChange={(e) => setWaTwilioToken(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                  />
+                </label>
+                <label className="block text-xs text-slate-700 dark:text-slate-300">
+                  <span className="font-medium block mb-1">Twilio From Number (with country code)</span>
+                  <input
+                    type="text"
+                    value={waTwilioFrom}
+                    onChange={(e) => setWaTwilioFrom(e.target.value)}
+                    placeholder="14155238886"
+                    className="w-full px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                  />
+                </label>
+              </div>
+            )}
+
+            <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={waAutoNotify}
+                onChange={(e) => setWaAutoNotify(e.target.checked)}
+              />
+              <span>Har Auto-Scan par Naye Setups + Chart PNG Automatically WhatsApp par Bhejein</span>
+            </label>
+
+            {waStatus && (
+              <div
+                className={`p-3 rounded-lg text-xs flex items-center gap-2 ${
+                  waStatus.ok
+                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30'
+                    : 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border border-rose-500/30'
+                }`}
+              >
+                {waStatus.ok ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                <span>{waStatus.msg}</span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={() => {
+                  const sampleSetup = results[0];
+                  const sampleBars = sampleSetup ? getEntryBarsForSetup(sampleSetup) : [];
+                  const chartImageBase64 =
+                    sampleSetup && sampleBars.length > 0
+                      ? renderSetupChartDataUrl(sampleSetup, sampleBars)
+                      : undefined;
+                  sendWhatsAppAlert(
+                    sampleSetup
+                      ? `*Algos 5.0 Test Chart Alert*\n${formatWhatsAppSetupText(sampleSetup)}`
+                      : `Algos 5.0 Test Alert (+${normalizedWaPhone}): Scanner, Auto-Scan (60s) aur NSE Option Chain alerts connected hain.`,
+                    false,
+                    { chartImageBase64 }
+                  );
+                }}
+                disabled={waSending}
+                className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-2 disabled:opacity-50"
+              >
+                <Send size={14} />
+                <span>{waSending ? 'Sending...' : 'Send Test WhatsApp Chart Alert'}</span>
+              </button>
+              <a
+                href={`https://wa.me/${normalizedWaPhone || '917870641435'}?text=${encodeURIComponent(
+                  results
+                    .filter((s) => s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING')
+                    .slice(0, 5)
+                    .map((s) => formatWhatsAppSetupText(s))
+                    .join('\n\n') || 'Algos 5.0: Abhi scan chal raha hai — koi active setup aate hi bhejenge.'
+                )}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-4 py-2 rounded-lg border border-emerald-500/40 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 flex items-center gap-1.5"
+              >
+                <span>Send Active Setups Now (wa.me)</span>
+              </a>
+            </div>
+          </section>
+
           {/* Telegram Bot Config */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">
@@ -1774,21 +3500,31 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             )}
 
             <button
-              onClick={() =>
+              onClick={() => {
+                const sampleSetup = results[0];
+                const sampleBars = sampleSetup ? getEntryBarsForSetup(sampleSetup) : [];
+                const chartImageBase64 =
+                  sampleSetup && sampleBars.length > 0
+                    ? renderSetupChartDataUrl(sampleSetup, sampleBars)
+                    : undefined;
                 sendTelegramAlert(
-                  '<b>CSIF CRT–SMC–ICT Fusion Model</b>\nTest Alert Successful: Scanner, Watchlist aur Risk Engine online hai.'
-                )
-              }
+                  sampleSetup
+                    ? `<b>CSIF Test Chart Alert</b>\n${sampleSetup.shortCode} (${sampleSetup.pairLabel}) · Score: ${sampleSetup.setupScore}/100`
+                    : '<b>CSIF CRT–SMC–ICT Fusion Model</b>\nTest Alert Successful: Scanner, Watchlist aur Risk Engine online hai.',
+                  false,
+                  { chartImageBase64 }
+                );
+              }}
               disabled={tgSending}
               className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-2 disabled:opacity-50"
             >
               <Send size={14} />
-              <span>{tgSending ? 'Sending...' : 'Send Test Telegram Alert'}</span>
+              <span>{tgSending ? 'Sending...' : 'Send Test Telegram Chart Alert'}</span>
             </button>
           </section>
 
           {/* Fusion Rules Spec Sheet */}
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
+          <section className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-4">
             <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <ShieldCheck size={18} className="text-emerald-600 dark:text-emerald-400" />
               <span>CSIF – CRT + SMC Fusion Strategy (3-Layer Architecture)</span>
@@ -1809,6 +3545,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               <div>
                 <strong className="text-slate-900 dark:text-white">Approved 5 MTF Pairs &amp; Targets:</strong>{' '}
                 Monthly→Daily · Weekly→4H · Daily→30m · 4H→5m · 1H→5m. SL = M2 Sweep Extreme ± ATR(14) Buffer · Target 1 = 2R · Target 2 = 3R.
+              </div>
+              <div>
+                <strong className="text-slate-900 dark:text-white">NSE Option Chain &amp; Money Flow Confluence:</strong>{' '}
+                Live Exchange Option Chain (PCR, Max Pain, Call OI Resistance, Put OI Support) aur Institutional Money Flow (CMF-20 + MFI-14) 3-Layer setups ko confirm aur 2R/3R target manage karne me madad karte hain.
               </div>
             </div>
           </section>

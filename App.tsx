@@ -313,22 +313,61 @@ export const App: React.FC = () => {
       {/* Isolated Standalone Mode: When SCANNER_5 (Algos 5.0) is active, show ONLY Algos 5.0 */}
       <div className={workspaceMode === 'SCANNER_5' ? 'min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 transition-colors duration-300' : 'hidden'}>
         <header className="sticky top-0 z-40 border-b border-black/10 dark:border-slate-800 bg-white/90 dark:bg-[#060b18]/95 backdrop-blur px-4 lg:px-6 py-2.5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 shrink-0">
             <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
               <Zap size={18} />
             </div>
             <div>
               <div className="text-sm font-black tracking-tight flex items-center gap-2">
                 <span>ALGOS 5.0</span>
-                <span className="text-[10px] font-mono text-emerald-400 font-bold">CSIF CRT–SMC–ICT FUSION · NSE · BSE</span>
+                <span className="hidden sm:inline text-[10px] font-mono text-emerald-400 font-bold">CSIF CRT–SMC–ICT FUSION</span>
               </div>
-              <div className="text-[10px] font-mono text-slate-400">
-                {marketHours.status} · {marketHours.istTimeString}
+              <div className="text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
+                <span className={`w-1.5 h-1.5 rounded-full ${marketHours.isOpen ? 'bg-emerald-400 animate-ping' : 'bg-slate-400'}`} />
+                <span>{marketHours.status} · {marketHours.istTimeString}</span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="hidden lg:flex items-center gap-2 overflow-x-auto no-scrollbar py-0.5">
+            {primaryTickers.slice(0, 4).map((key) => {
+              const q = quotes[key];
+              if (!q) return null;
+              const isUp = q.change >= 0;
+              return (
+                <div
+                  key={key}
+                  title={`${q.name} · ${q.source || 'LIVE'} · ${q.lastUpdated}`}
+                  className={`flex items-center gap-2 px-2.5 py-1 rounded bg-slate-100/80 dark:bg-[#070c1d]/90 border text-[11px] font-mono tracking-tight shrink-0 transition-colors ${
+                    q.tickDirection === 'UP'
+                      ? 'border-emerald-500/40'
+                      : q.tickDirection === 'DOWN'
+                      ? 'border-rose-500/40'
+                      : 'border-black/5 dark:border-white/10'
+                  }`}
+                >
+                  <span className="font-bold text-slate-700 dark:text-slate-300">{q.name}</span>
+                  <span className={`font-black tabular-nums ${isUp ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                    ₹{q.price.toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
+                  </span>
+                  <span className={`text-[10px] font-bold tabular-nums ${isUp ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                    {isUp ? '+' : ''}{q.changePercent.toFixed(2)}%
+                  </span>
+                </div>
+              );
+            })}
+            <button
+              onClick={handleManualYahooSync}
+              disabled={isSyncingYahoo}
+              className="px-2.5 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-[10px] font-mono font-bold flex items-center gap-1 shrink-0"
+              title="Refresh live index prices"
+            >
+              <RefreshCw size={11} className={isSyncingYahoo ? 'animate-spin' : ''} />
+              <span>{isSyncingYahoo ? 'SYNC' : 'LIVE'}</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
             {renderModeSwitcher()}
             <button
               onClick={() => setDarkMode(!darkMode)}
