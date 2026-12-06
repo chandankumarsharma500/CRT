@@ -15,6 +15,12 @@ import { marketHoursService, MarketHoursStatus } from '../services/marketHoursSe
 import { fetchScannerCandles, analyzeMonthlyDailyCRT } from '../services/scanner5Service';
 import { SmartMoneyLogic } from '../services/smartMoneyLogic';
 import { Candle } from '../types';
+import { dhanService } from '../services/dhanService';
+import {
+  analyzeExchangeOrderFlow,
+  type OptionBookPayload,
+  type RefillTrackerMap,
+} from '../services/orderFlowEngine';
 
 export interface AlgoStrategy {
   id: string;
@@ -136,20 +142,20 @@ const INITIAL_STRATEGIES: AlgoStrategy[] = [
   },
   {
     id: 'vega_straddle_decay',
-    name: '4. Options Theta Decay (Manual / Expiry Only)',
-    code: 'THETA-MANUAL',
+    name: '4. Vega × Order Flow Fusion Sniper',
+    code: 'VEGA-OF',
     category: 'VEGA_OPTIONS',
-    description: 'Option selling (ATM Straddle) ke liye live Broker Option Chain Greeks feed zaroori hai — auto-execution disabled hai.',
+    description: 'Real Black-Scholes Option IV/Vega Divergence ko Exchange Order Book Bid/Ask Imbalance & OI Walls ke saath combine karke high-conviction CE/PE sniper entries trigger karta hai.',
     targetSymbols: ['NIFTY OPTIONS'],
     winRate: 0,
     profitFactor: 0,
-    targetRR: '1:1.8',
-    active: false,
-    lots: 2,
+    targetRR: '1:2.5',
+    active: true,
+    lots: 1,
     dailyTrades: 0,
     dailyPnl: 0,
-    statusText: 'Inactive — Needs Live Option Chain Feed',
-    timeframe: 'Expiry Only',
+    statusText: 'Armed — Live BS Vega + DOM Order Flow Sync',
+    timeframe: '5m / Live OC',
     lastSignalTime: '--:--'
   }
 ];
@@ -246,6 +252,8 @@ export const AlgosEngine: React.FC = () => {
   const [claudeApiKeyInput, setClaudeApiKeyInput] = useState<string>(() => ClaudeService.getClaudeApiKey());
   const [copiedPayload, setCopiedPayload] = useState<boolean>(false);
   const claudeChatEndRef = useRef<HTMLDivElement>(null);
+  const prevOcBookRef = useRef<OptionBookPayload | null>(null);
+  const ocRefillRef = useRef<RefillTrackerMap>({});
 
   // Real-time market feed & broker connection
   const [wsState, setWsState] = useState<WebSocketState>('CONNECTED');
@@ -423,10 +431,10 @@ export const AlgosEngine: React.FC = () => {
     return true;
   };
 
-  // Evaluate REAL Yahoo OHLCV strategies (CRT Master, SMC OB/FVG, Intraday VWAP+EMA)
+  // Evaluate REAL OHLCV & Option Chain strategies (CRT Master, SMC OB/FVG, Intraday VWAP+EMA, Vega × Order Flow)
   const evaluateRealAlgoSignals = async (): Promise<number> => {
     if (isEvaluatingRef.current) return 0;
-    const activeStrats = strategiesRef.current.filter(s => s.active && s.id !== 'vega_straddle_decay');
+    const activeStrats = strategiesRef.current.filter(s => s.active);
     if (activeStrats.length === 0) return 0;
 
     isEvaluatingRef.current = true;
@@ -562,6 +570,66 @@ export const AlgosEngine: React.FC = () => {
           }
         }
       }
+      // 4. Vega × Order Flow Fusion Sniper on Live Option Chain + Exchange DOM Book
+      const vegaStrat = activeStrats.find(s => s.id === 'vega_straddle_decay');
+      if (vegaStrat) {
+        try {
+          const dhanCfg = dhanService.getConfig();
+          const ocHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (dhanCfg?.accessToken && dhanCfg?.clientId) {
+            ocHeaders['access-token'] = dhanCfg.accessToken;
+            ocHeaders['client-id'] = dhanCfg.clientId;
+          }
+          const ocResp = await fetch('/api/option-chain', {
+            method: 'POST',
+            headers: ocHeaders,
+            body: JSON.stringify({ symbol: 'NIFTY', force: false }),
+          });
+          if (ocResp.ok) {
+            const book = (await ocResp.json()) as OptionBookPayload;
+            if (book && book.source !== 'UNAVAILABLE' && Array.isArray(book.rows) && book.rows.length > 0) {
+              const { analysis, nextRefills } = analyzeExchangeOrderFlow(
+                book,
+                prevOcBookRef.current,
+                ocRefillRef.current,
+                'NEUTRAL'
+              );
+              prevOcBookRef.current = book;
+              ocRefillRef.current = nextRefills;
+
+              const combo = analysis.vegaFlowCombo;
+              if (
+                combo &&
+                (combo.verdict === 'BUY CALL (CE)' || combo.verdict === 'BUY PUT (PE)') &&
+                combo.convictionScore >= 78
+              ) {
+                const isCall = combo.verdict === 'BUY CALL (CE)';
+                const strike = combo.vegaMetrics.atmStrike || Math.round((book.spotPrice || 25700) / 50) * 50;
+                const atmRow = book.rows.find(r => r.strike === strike);
+                const rawLtp = isCall ? atmRow?.call?.ltp : atmRow?.put?.ltp;
+                const entryPremium = rawLtp && rawLtp > 5 ? Number(rawLtp.toFixed(1)) : Math.max(65, Math.round((book.spotPrice || 25700) * 0.0055));
+                const riskPts = Math.max(15, Math.round(entryPremium * 0.18));
+                const rewardPts = Math.round(riskPts * 2.5);
+                if (dispatchAlgoOrder({
+                  strategy: vegaStrat,
+                  symbol: `NIFTY ${strike} ${isCall ? 'CE' : 'PE'}`,
+                  side: 'BUY',
+                  entryPrice: entryPremium,
+                  stopLoss: Math.max(5, Number((entryPremium - riskPts).toFixed(1))),
+                  targetPrice: Number((entryPremium + rewardPts).toFixed(1)),
+                  lotSize: 50,
+                  reason: `Vega×Flow ${combo.verdict} (${combo.convictionScore}%) · BS Δ ${combo.vegaMetrics.difference.toFixed(0)} · DOM ${analysis.netImbalancePct > 0 ? '+' : ''}${analysis.netImbalancePct}%`
+                })) {
+                  triggeredCount += 1;
+                }
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: continue returning results from other active strategies
+        }
+      }
+
       return triggeredCount;
     } catch (err: any) {
       addLog('ERROR', `Strategy evaluation error: ${err?.message || 'Yahoo OHLCV unavailable'}`);
@@ -784,8 +852,8 @@ export const AlgosEngine: React.FC = () => {
       addLog('CLAUDE', 'AI Copilot Executed: Emergency Square Off on all active algo positions.');
     } else if (action.type === 'START_ALGOS') {
       setMasterAlgoRunning(true);
-      setStrategies(prev => prev.map(s => s.id === 'vega_straddle_decay' ? s : { ...s, active: true }));
-      addLog('CLAUDE', 'AI Copilot Executed: Started Master Algo Engine & real-data bots (Theta Straddle remains manual-only).');
+      setStrategies(prev => prev.map(s => ({ ...s, active: true })));
+      addLog('CLAUDE', 'AI Copilot Executed: Started Master Algo Engine & all 4 real-data bots including Vega × Order Flow.');
     } else if (action.type === 'PAUSE_ALGOS') {
       setMasterAlgoRunning(false);
       setStrategies(prev => prev.map(s => ({ ...s, active: false })));
@@ -1040,7 +1108,7 @@ export const AlgosEngine: React.FC = () => {
               if (next) {
                 dailyGuardLockedDateRef.current = null;
                 setMasterAlgoRunning(true);
-                setStrategies(prev => prev.map(s => s.id === 'vega_straddle_decay' ? s : { ...s, active: true }));
+                setStrategies(prev => prev.map(s => ({ ...s, active: true })));
                 addLog('INFO', 'Permanent Auto LOCKED ON: Quant Engine will stay active automatically across reloads & restarts.');
               } else {
                 addLog('RISK', 'Permanent Auto unlocked: Manual pause will persist across reloads.');

@@ -2680,6 +2680,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
                         {orderFlowData.stateHeadline}
                       </div>
+                      {orderFlowData.vegaFlowCombo && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono px-2.5 py-1.5 rounded bg-slate-900/5 dark:bg-white/[0.04] border border-slate-200 dark:border-slate-800">
+                          <span className="font-bold text-cyan-600 dark:text-cyan-400">
+                            Vega×Flow: {orderFlowData.vegaFlowCombo.verdict} ({orderFlowData.vegaFlowCombo.convictionScore}%)
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            CE IV {orderFlowData.vegaFlowCombo.vegaMetrics.atmCallIv}% · PE IV {orderFlowData.vegaFlowCombo.vegaMetrics.atmPutIv}% · Δ {orderFlowData.vegaFlowCombo.vegaMetrics.difference.toFixed(0)}
+                          </span>
+                        </div>
+                      )}
                       <div className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
                         {orderFlowData.actionGuidance}
                       </div>
@@ -3358,18 +3368,25 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 </div>
 
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                  <div className="text-[10px] text-slate-500">ABSORPTION / FLOW VERDICT</div>
+                  <div className="text-[10px] text-slate-500">VEGA × ORDER FLOW VERDICT</div>
                   <div
                     className={`text-xs font-bold mt-1 ${
-                      orderFlowData.setupVerdict === 'CONFIRMED'
+                      orderFlowData.vegaFlowCombo?.tone === 'CALL' || orderFlowData.setupVerdict === 'CONFIRMED'
                         ? 'text-emerald-600 dark:text-emerald-400'
-                        : orderFlowData.setupVerdict === 'CAUTION'
+                        : orderFlowData.vegaFlowCombo?.tone === 'PUT' || orderFlowData.setupVerdict === 'CAUTION'
                         ? 'text-rose-600 dark:text-rose-400'
                         : 'text-amber-600 dark:text-amber-300'
                     }`}
                   >
-                    {orderFlowData.stateHeadline}
+                    {orderFlowData.vegaFlowCombo
+                      ? `${orderFlowData.vegaFlowCombo.verdict} (${orderFlowData.vegaFlowCombo.convictionScore}%)`
+                      : orderFlowData.stateHeadline}
                   </div>
+                  {orderFlowData.vegaMetrics && (
+                    <div className="text-[10px] text-slate-500 mt-0.5">
+                      IV {orderFlowData.vegaMetrics.atmCallIv}%/{orderFlowData.vegaMetrics.atmPutIv}% · BS Vega ₹{orderFlowData.vegaMetrics.bsCallVega} · Δ {orderFlowData.vegaMetrics.difference.toFixed(0)}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

@@ -13,6 +13,7 @@ import {
 import { ALL_INDICES } from './dhanService';
 import { yahooFinanceService } from './yahooFinanceService';
 import * as OTPAuth from 'otpauth';
+import { VegaStrategy } from './vegaLogic';
 
 // Angel One SmartAPI Token mapping for Indian Indices
 export const ANGEL_TOKEN_MAP: Record<string, { token: string; symbol: string; exchange: string }> = {
@@ -607,10 +608,13 @@ class AngelOneApiService implements UnifiedBrokerService {
       const change = hasLiveBrokerQuote ? (quote.change ?? (price - lastClose)) : (yQuote?.change ?? (price - lastClose));
       const percentChange = hasLiveBrokerQuote ? (quote.percentChange ?? (lastClose > 0 ? (change / lastClose) * 100 : 0)) : (yQuote?.changePercent ?? (lastClose > 0 ? (change / lastClose) * 100 : 0));
 
-      const diffFromClose = price - lastClose;
-      const callVega = Math.max(-200, Math.min(1000, 350 + diffFromClose * 3.5));
-      const putVega = Math.max(-200, Math.min(1000, -350 - diffFromClose * 3.5));
-      const difference = putVega - callVega;
+      const { callVega, putVega, difference, trend } = VegaStrategy.computeIndexVegaMetrics(
+        index.id,
+        price,
+        lastClose,
+        yQuote?.high,
+        yQuote?.low
+      );
 
       return {
         definition: index,
@@ -620,7 +624,7 @@ class AngelOneApiService implements UnifiedBrokerService {
         callVega,
         putVega,
         difference,
-        trend: (difference < 0 ? 'Bullish' : 'Bearish') as Trend,
+        trend,
         source: hasLiveBrokerQuote ? dataSourceName : (yQuote ? 'Yahoo Finance (Live Market)' : dataSourceName)
       };
     });

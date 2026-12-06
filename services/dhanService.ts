@@ -18,6 +18,7 @@ import { twelveDataService } from './twelveDataService';
 import { mobileBackendService } from './mobileBackendService';
 import { yahooFinanceService } from './yahooFinanceService';
 import { marketHoursService } from './marketHoursService';
+import { VegaStrategy } from './vegaLogic';
 
 export const ALL_INDICES: IndexDefinition[] = [
   { id: "nifty", symbol: "NIFTY", exchange: "NSE", name: "NIFTY 50" },
@@ -746,10 +747,13 @@ class DhanApiService implements UnifiedBrokerService {
       const change = hasLiveBrokerQuote ? (quote.change ?? (price - lastClose)) : (yQuote?.change ?? (price - lastClose));
       const percentChange = hasLiveBrokerQuote ? (quote.percentChange ?? (lastClose > 0 ? (change / lastClose) * 100 : 0)) : (yQuote?.changePercent ?? (lastClose > 0 ? (change / lastClose) * 100 : 0));
 
-      const diffFromClose = price - lastClose;
-      const callVega = Math.max(-200, Math.min(1000, 360 + diffFromClose * 3.6));
-      const putVega = Math.max(-200, Math.min(1000, -360 - diffFromClose * 3.6));
-      const difference = putVega - callVega;
+      const { callVega, putVega, difference, trend } = VegaStrategy.computeIndexVegaMetrics(
+        index.id,
+        price,
+        lastClose,
+        yQuote?.high,
+        yQuote?.low
+      );
 
       return {
         definition: index,
@@ -759,7 +763,7 @@ class DhanApiService implements UnifiedBrokerService {
         callVega,
         putVega,
         difference,
-        trend: (difference < 0 ? 'Bullish' : 'Bearish') as Trend,
+        trend,
         source: hasLiveBrokerQuote ? dataSourceName : (yQuote ? 'Yahoo Finance (Live Market)' : dataSourceName)
       };
     });

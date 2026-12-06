@@ -1,4 +1,9 @@
 import { ScannerBar } from './scanner5Service';
+import {
+  VegaStrategy,
+  type LiveVegaOptionMetrics,
+  type VegaOrderFlowComboSignal,
+} from './vegaLogic';
 
 export interface OptionBookLeg {
   ltp: number;
@@ -80,6 +85,8 @@ export interface OrderFlowAnalysis {
   topResistanceWall: { strike: number; qty: number; refills: number } | null;
   topSupportWall: { strike: number; qty: number; refills: number } | null;
   levels: DomLadderLevel[];
+  vegaMetrics?: LiveVegaOptionMetrics | null;
+  vegaFlowCombo?: VegaOrderFlowComboSignal | null;
   updatedAt: string;
 }
 
@@ -296,6 +303,35 @@ export function analyzeExchangeOrderFlow(
     }
   }
 
+  const vegaFlowCombo = VegaStrategy.combineVegaAndOrderFlow({
+    book: {
+      symbol: current.symbol,
+      spotPrice: spot,
+      activeExpiry: current.activeExpiry,
+      pcr: current.pcr,
+      totalCallOi: current.totalCallOi,
+      totalPutOi: current.totalPutOi,
+      rows: current.rows,
+      timestamp: current.timestamp,
+    },
+    liveSpot: spot,
+    netImbalancePct,
+    pcr: current.pcr,
+    resStrike: topResistanceWall?.strike ?? 0,
+    supStrike: topSupportWall?.strike ?? 0,
+    orderFlowState,
+  });
+
+  if (setupDirection === 'BULLISH' && vegaFlowCombo.tone === 'PUT') {
+    setupVerdict = 'CAUTION';
+    actionGuidance = `VEGA × ORDER FLOW CONFLICT: Buy setup ke against Put Vega (${vegaFlowCombo.vegaMetrics.difference.toFixed(0)}) aur Bearish Flow (${netImbalancePct}%) active hai — blind Long skip karein.`;
+  } else if (setupDirection === 'BEARISH' && vegaFlowCombo.tone === 'CALL') {
+    setupVerdict = 'CAUTION';
+    actionGuidance = `VEGA × ORDER FLOW CONFLICT: Sell setup ke against Call Vega (${vegaFlowCombo.vegaMetrics.difference.toFixed(0)}) aur Bullish Flow (+${netImbalancePct}%) active hai — blind Short skip karein.`;
+  } else if (vegaFlowCombo.verdict === 'AVOID · IV CRUSH' && setupVerdict !== 'CAUTION') {
+    actionGuidance = `${actionGuidance} | ${vegaFlowCombo.headline}`;
+  }
+
   return {
     analysis: {
       mode: 'EXCHANGE_DOM',
@@ -318,6 +354,8 @@ export function analyzeExchangeOrderFlow(
       topResistanceWall,
       topSupportWall,
       levels: computed,
+      vegaMetrics: vegaFlowCombo.vegaMetrics,
+      vegaFlowCombo,
       updatedAt: new Date(current.timestamp || Date.now()).toLocaleTimeString('en-IN', {
         hour12: false,
       }),

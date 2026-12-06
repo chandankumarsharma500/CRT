@@ -24,6 +24,7 @@ import { SmartMoneyLogic } from '../services/smartMoneyLogic';
 import { AILogic } from '../services/aiLogic';
 import { ALL_INDICES } from '../services/dhanService';
 import { yahooFinanceService } from '../services/yahooFinanceService';
+import { VegaStrategy } from '../services/vegaLogic';
 
 interface SMCAIAgentRefinerProps {
   initialSymbol?: string;
@@ -96,18 +97,27 @@ export const SMCAIAgentRefiner: React.FC<SMCAIAgentRefinerProps> = ({
     try {
       // Stream or generate response with AILogic or contextual SMC intelligence
       let replyText = '';
-      const dummyDataPoint = {
+      const indexMatch = ALL_INDICES.find((i) => i.symbol === selectedSymbol);
+      const yQuote = yahooFinanceService.getQuote(indexMatch?.id || 'nifty');
+      const liveVega = VegaStrategy.computeIndexVegaMetrics(
+        indexMatch?.id || 'nifty',
+        currentPrice,
+        yQuote?.previousClose || currentPrice,
+        yQuote?.high,
+        yQuote?.low
+      );
+      const liveDataPoint = {
         time: nowTime,
         timestamp: Date.now(),
-        callVega: refinedTrade?.bias === 'STRONG_BUY_CE' ? 420 : 850,
-        putVega: refinedTrade?.bias === 'STRONG_BUY_CE' ? 950 : 380,
-        difference: refinedTrade?.bias === 'STRONG_BUY_CE' ? 530 : -470,
-        trend: refinedTrade?.bias === 'STRONG_BUY_CE' ? ('Bullish' as const) : ('Bearish' as const)
+        callVega: liveVega.callVega,
+        putVega: liveVega.putVega,
+        difference: liveVega.difference,
+        trend: liveVega.trend,
       };
 
       for await (const chunk of AILogic.chatStream(
         `Asset: ${selectedSymbol}, Price: ${currentPrice}, Bias: ${refinedTrade?.bias}, OTE Zone: ${refinedTrade?.oteMatrix.currentZone}. Question: ${query}. Provide precise high-accuracy SMC trade guidance in Hinglish with exact levels.`,
-        dummyDataPoint
+        liveDataPoint
       )) {
         replyText += chunk;
       }

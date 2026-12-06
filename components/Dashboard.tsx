@@ -459,7 +459,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <div className="hud-panel rounded-2xl p-4 font-mono text-xs space-y-2">
             <div className="flex items-center justify-between text-[10px] text-slate-400">
               <span className="font-bold uppercase tracking-wider">ACTIVE BOT FLEET</span>
-              <span className="text-emerald-400 font-bold">3 AUTO BOTS · 1 MANUAL</span>
+              <span className="text-emerald-400 font-bold">4 AUTO BOTS · VEGA × ORDER FLOW LIVE</span>
             </div>
             <div className="flex items-center justify-between pt-1">
               <span className="text-slate-400">Tracked Algo Orders:</span>
@@ -537,21 +537,29 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </ResponsiveContainer>
           </div>
 
-          <div className="mt-4 pt-3 border-t border-black/5 dark:border-white/10 flex items-center justify-between text-[11px] font-mono text-slate-400">
-            <span>Vega Differential: <strong className="text-white font-extrabold">{(selectedIndex?.difference ?? 0).toFixed(1)}</strong></span>
+          <div className="mt-4 pt-3 border-t border-black/5 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
             <span>
-              Delta Skew:{' '}
+              Vega Δ:{' '}
+              <strong className={(selectedIndex?.difference ?? 0) <= 0 ? 'text-emerald-400 font-extrabold' : 'text-rose-400 font-extrabold'}>
+                {(selectedIndex?.difference ?? 0) > 0 ? '+' : ''}{(selectedIndex?.difference ?? 0).toFixed(1)}
+              </strong>{' '}
+              <span className="text-[10px] text-slate-500">
+                (CE {(selectedIndex?.callVega ?? 0).toFixed(0)} / PE {(selectedIndex?.putVega ?? 0).toFixed(0)})
+              </span>
+            </span>
+            <span>
+              Vega Skew:{' '}
               <strong className="text-cyan-400 font-extrabold">
                 {(() => {
                   const cv = selectedIndex?.callVega ?? 0;
                   const pv = Math.abs(selectedIndex?.putVega ?? 0);
                   const denom = Math.max(1, cv + pv);
                   const skewPct = ((cv - pv) / denom) * 100;
-                  return `${skewPct >= 0 ? '+' : ''}${skewPct.toFixed(1)}% ${skewPct >= 0 ? 'Call' : 'Put'} Skew`;
+                  return `${skewPct >= 0 ? '+' : ''}${skewPct.toFixed(1)}% ${skewPct >= 0 ? 'Call' : 'Put'} Flow`;
                 })()}
               </strong>
             </span>
-            <span>Sampling: <strong className="text-emerald-400 font-extrabold">1.0s Ticks</strong></span>
+            <span>Engine: <strong className="text-emerald-400 font-extrabold">BS IV × DOM 1.0s</strong></span>
           </div>
         </div>
       </div>

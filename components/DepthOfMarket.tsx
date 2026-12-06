@@ -4,6 +4,7 @@ import { IndexMarketData, MarketDataPoint } from '../types';
 import { YahooQuote } from '../services/yahooFinanceService';
 import { dhanService } from '../services/dhanService';
 import { marketHoursService } from '../services/marketHoursService';
+import { VegaStrategy } from '../services/vegaLogic';
 
 interface DepthOfMarketProps {
   selectedIndexId: string;
@@ -170,7 +171,6 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
     };
   }, [fetchOrderBook]);
 
-  // Real ticker stream observer leveraging Dashboard's Yahoo + Vega tick data
   const liveSpot =
     (bookData && bookData.symbol === meta.canonical && bookData.spotPrice > 0
       ? bookData.spotPrice
@@ -178,43 +178,6 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
     activeYahooQuote?.price ||
     selectedIndex?.price ||
     0;
-
-  const currentVegaDiff = selectedIndex?.difference ?? marketDataHistory[marketDataHistory.length - 1]?.difference ?? 0;
-
-  useEffect(() => {
-    if (!liveSpot) return;
-    const prev = prevTickRef.current;
-    const priceDelta = prev && prev.id === selectedIndexId ? Number((liveSpot - prev.price).toFixed(2)) : 0;
-    const vegaShift = prev && prev.id === selectedIndexId ? Number((currentVegaDiff - prev.vegaDiff).toFixed(2)) : 0;
-
-    if (!prev || prev.id !== selectedIndexId || priceDelta !== 0 || Math.abs(vegaShift) >= 0.5) {
-      const side: TickTapeEntry['side'] =
-        priceDelta > 0 || vegaShift > 0 ? 'BID_LIFT' : priceDelta < 0 || vegaShift < 0 ? 'ASK_HIT' : 'NEUTRAL';
-
-      const entry: TickTapeEntry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        time: new Date().toLocaleTimeString('en-IN', {
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false,
-        }),
-        price: liveSpot,
-        delta: priceDelta,
-        vegaDiff: currentVegaDiff,
-        side,
-        note:
-          priceDelta !== 0
-            ? `${priceDelta > 0 ? 'Lifted' : 'Hit'} ${Math.abs(priceDelta).toFixed(2)} pts`
-            : vegaShift !== 0
-            ? `Vega Δ ${vegaShift > 0 ? '+' : ''}${vegaShift.toFixed(1)}`
-            : 'Snapshot Synced',
-      };
-
-      setTickTape((curr) => [entry, ...curr].slice(0, 14));
-      prevTickRef.current = { id: selectedIndexId, price: liveSpot, vegaDiff: currentVegaDiff };
-    }
-  }, [liveSpot, currentVegaDiff, selectedIndexId]);
 
   // Process ATM +/- 6 ladder levels from real exchange bid/ask/volume/OI data
   const domAnalytics = useMemo(() => {
@@ -370,25 +333,68 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
     const nearResistance = resStrike > 0 && liveSpot > 0 && resStrike - liveSpot <= step * 0.8;
     const nearSupport = supStrike > 0 && liveSpot > 0 && liveSpot - supStrike <= step * 0.8;
 
+    const vegaCombo =
+      bookData && bookData.symbol === meta.canonical && rows.length > 0
+        ? VegaStrategy.combineVegaAndOrderFlow({
+            book: {
+              symbol: bookData.symbol,
+              spotPrice: liveSpot,
+              activeExpiry: bookData.activeExpiry,
+              pcr: bookData.pcr,
+              totalCallOi: bookData.totalCallOi,
+              totalPutOi: bookData.totalPutOi,
+              totalCallOiChange: totalCallChg,
+              totalPutOiChange: totalPutChg,
+              rows: bookData.rows,
+              timestamp: bookData.timestamp,
+            },
+            liveSpot,
+            netImbalancePct,
+            totalCallOiChange: totalCallChg,
+            totalPutOiChange: totalPutChg,
+            pcr: pcrVal,
+            resStrike,
+            supStrike,
+          })
+        : null;
+
+    if (vegaCombo) {
+      if (vegaCombo.vegaMetrics.difference <= -70) {
+        bullScore += 1;
+        reasons.push(`Real BS Vega Bullish (Δ ${vegaCombo.vegaMetrics.difference.toFixed(0)} · CE IV ${vegaCombo.vegaMetrics.atmCallIv}%)`);
+      } else if (vegaCombo.vegaMetrics.difference >= 70) {
+        bearScore += 1;
+        reasons.push(`Real BS Vega Bearish (Δ +${vegaCombo.vegaMetrics.difference.toFixed(0)} · PE IV ${vegaCombo.vegaMetrics.atmPutIv}%)`);
+      } else {
+        reasons.push(`Vega Neutral (Δ ${vegaCombo.vegaMetrics.difference.toFixed(0)} · IV ${vegaCombo.vegaMetrics.avgIv}%)`);
+      }
+    }
+
     let actionVerdict: 'BUY CALL (CE)' | 'BUY PUT (PE)' | 'WAIT · NO BLIND ENTRY' = 'WAIT · NO BLIND ENTRY';
     let tone: 'CALL' | 'PUT' | 'WAIT' = 'WAIT';
     let suggestedContract = atm > 0 ? `${atm} CE / PE (Watch Level)` : '--';
     let antiTrapRule = '';
 
-    if (bullScore >= 3 && bearScore <= 1 && !nearResistance) {
+    const vegaBlocksCall = vegaCombo?.tone === 'PUT' || vegaCombo?.verdict === 'AVOID · IV CRUSH';
+    const vegaBlocksPut = vegaCombo?.tone === 'CALL' || vegaCombo?.verdict === 'AVOID · IV CRUSH';
+
+    if (bullScore >= 3 && bearScore <= 1 && !nearResistance && !vegaBlocksCall) {
       actionVerdict = 'BUY CALL (CE)';
       tone = 'CALL';
       suggestedContract = atmRow ? `${atmRow.strike} CE @ ₹${atmRow.callLtp.toFixed(1)}` : `${atm} CE`;
-      antiTrapRule = `Support ${supStrike} hold kar raha hai. Jab tak ${supStrike} na tute tab tak PUT mat lein; Target: ${resStrike}.`;
-    } else if (bearScore >= 3 && bullScore <= 1 && !nearSupport) {
+      antiTrapRule = `Vega + Order Flow + OI teeno CALL side aligned hain. Support ${supStrike} hold kar raha hai — Target: ${resStrike}.`;
+    } else if (bearScore >= 3 && bullScore <= 1 && !nearSupport && !vegaBlocksPut) {
       actionVerdict = 'BUY PUT (PE)';
       tone = 'PUT';
       suggestedContract = atmRow ? `${atmRow.strike} PE @ ₹${atmRow.putLtp.toFixed(1)}` : `${atm} PE`;
-      antiTrapRule = `Resistance ${resStrike} par selling hai. Jab tak ${resStrike} na tute tab tak CALL mat lein; Target: ${supStrike}.`;
+      antiTrapRule = `Vega + Order Flow + OI teeno PUT side aligned hain. Resistance ${resStrike} par selling hai — Target: ${supStrike}.`;
     } else {
       actionVerdict = 'WAIT · NO BLIND ENTRY';
       tone = 'WAIT';
-      if (nearResistance) {
+      if (vegaCombo?.verdict === 'AVOID · IV CRUSH') {
+        suggestedContract = `IV Crush (${vegaCombo.vegaMetrics.avgIv}%) · Wait >${resStrike} or <${supStrike}`;
+        antiTrapRule = vegaCombo.guidance;
+      } else if (nearResistance) {
         suggestedContract = `Watch ${resStrike} Rejection → ${atm} PE | Breakout > ${resStrike} → ${atm} CE`;
         antiTrapRule = `Price Call Resistance (${resStrike}, OI ${fmtQty(callResRow?.callOi ?? 0)}) ke paas hai — yahan CALL trap ho sakta hai! Rejection par PUT ya ${resStrike} cross hone par CALL lein.`;
       } else if (nearSupport) {
@@ -396,7 +402,7 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
         antiTrapRule = `Price Put Support (${supStrike}, OI ${fmtQty(putSupRow?.putOi ?? 0)}) par khadi hai — yahan PUT trap ho sakta hai! Bounce par CALL ya ${supStrike} tutne par PUT lein.`;
       } else {
         suggestedContract = `CE > ${resStrike} | PE < ${supStrike} (ATM ${atm})`;
-        antiTrapRule = `OI aur Order Book dono ek taraf confirm nahi hain (${supStrike} Put Floor vs ${resStrike} Call Wall). Breakout ya Wall Rejection ka wait karein taaki galat side me na baithein.`;
+        antiTrapRule = `Vega, OI aur Order Book teeno ek disha me confirm nahi hain (${supStrike} Put Floor vs ${resStrike} Call Wall). Breakout ya Wall Rejection ka wait karein.`;
       }
     }
 
@@ -411,6 +417,7 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
       maxPain: bookData?.maxPain ?? null,
       totalCallChg,
       totalPutChg,
+      vegaCombo,
     };
 
     return {
@@ -428,8 +435,50 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
       netImbalancePct,
       topInstitutionalWalls,
       optionAdvisor,
+      vegaCombo,
     };
   }, [bookData, meta.canonical, meta.step, liveSpot, bookMode]);
+
+  const currentVegaDiff =
+    domAnalytics.vegaCombo?.vegaMetrics.difference ??
+    selectedIndex?.difference ??
+    marketDataHistory[marketDataHistory.length - 1]?.difference ??
+    0;
+
+  useEffect(() => {
+    if (!liveSpot) return;
+    const prev = prevTickRef.current;
+    const priceDelta = prev && prev.id === selectedIndexId ? Number((liveSpot - prev.price).toFixed(2)) : 0;
+    const vegaShift = prev && prev.id === selectedIndexId ? Number((currentVegaDiff - prev.vegaDiff).toFixed(2)) : 0;
+
+    if (!prev || prev.id !== selectedIndexId || priceDelta !== 0 || Math.abs(vegaShift) >= 0.5) {
+      const side: TickTapeEntry['side'] =
+        priceDelta > 0 || vegaShift < 0 ? 'BID_LIFT' : priceDelta < 0 || vegaShift > 0 ? 'ASK_HIT' : 'NEUTRAL';
+
+      const entry: TickTapeEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        time: new Date().toLocaleTimeString('en-IN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        }),
+        price: liveSpot,
+        delta: priceDelta,
+        vegaDiff: currentVegaDiff,
+        side,
+        note:
+          priceDelta !== 0
+            ? `${priceDelta > 0 ? 'Lifted' : 'Hit'} ${Math.abs(priceDelta).toFixed(2)} pts`
+            : vegaShift !== 0
+            ? `Vega Δ ${vegaShift > 0 ? '+' : ''}${vegaShift.toFixed(1)}`
+            : 'Snapshot Synced',
+      };
+
+      setTickTape((curr) => [entry, ...curr].slice(0, 14));
+      prevTickRef.current = { id: selectedIndexId, price: liveSpot, vegaDiff: currentVegaDiff };
+    }
+  }, [liveSpot, currentVegaDiff, selectedIndexId]);
 
   const hasLiveBook =
     bookData &&
@@ -621,12 +670,17 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
           </div>
 
           <div className="p-3 rounded-xl bg-black/5 dark:bg-white/[0.02] border border-black/5 dark:border-white/10">
-            <div className="text-[10px] text-slate-400">TICKER RANGE</div>
+            <div className="text-[10px] text-slate-400">VEGA × IV FUSION</div>
             <div className="text-sm font-black text-cyan-400 mt-0.5">
-              {activeYahooQuote ? `${activeYahooQuote.low.toFixed(0)}–${activeYahooQuote.high.toFixed(0)}` : '—'}
+              {domAnalytics.vegaCombo
+                ? `CE ${domAnalytics.vegaCombo.vegaMetrics.atmCallIv}% / PE ${domAnalytics.vegaCombo.vegaMetrics.atmPutIv}%`
+                : activeYahooQuote
+                ? `${activeYahooQuote.low.toFixed(0)}–${activeYahooQuote.high.toFixed(0)}`
+                : '—'}
             </div>
             <div className="text-[10px] text-slate-400 mt-0.5">
-              Vega Δ {currentVegaDiff >= 0 ? '+' : ''}{currentVegaDiff.toFixed(1)}
+              BS Vega Δ {currentVegaDiff >= 0 ? '+' : ''}{currentVegaDiff.toFixed(1)}
+              {domAnalytics.vegaCombo ? ` · ${domAnalytics.vegaCombo.vegaMetrics.regime.replace('IV_', '')}` : ''}
             </div>
           </div>
 
