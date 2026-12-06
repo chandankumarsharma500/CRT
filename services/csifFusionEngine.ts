@@ -147,7 +147,55 @@ export const EXTENDED_NSE_STOCKS: UniverseItem[] = [
   { symbol: 'SBILIFE.NS', shortCode: 'SBILIFE', name: 'SBI Life Insurance', sector: 'Financials', exchange: 'NSE' },
 ];
 
-export type FusionUniverseKey = 'STOCKS_NSE' | 'STOCKS_BSE' | 'ALL_INDEX';
+export const GLOBAL_11_UNIVERSE: UniverseItem[] = [
+  { symbol: 'BTCUSD', shortCode: 'BTCUSD', name: 'Bitcoin / USD Perp', sector: 'Cryptocurrency', exchange: 'GLOBAL' },
+  { symbol: 'SOLUSD', shortCode: 'SOLUSD', name: 'Solana / USD Perp', sector: 'Cryptocurrency', exchange: 'GLOBAL' },
+  { symbol: 'ETHUSDT.P', shortCode: 'ETHUSDT.P', name: 'Ethereum Perpetual', sector: 'Cryptocurrency', exchange: 'GLOBAL' },
+  { symbol: 'XAUUSDT.P', shortCode: 'XAUUSDT.P', name: 'Gold / USDT Perpetual', sector: 'Gold and Silver', exchange: 'GLOBAL' },
+  { symbol: 'XAUTUSD.P', shortCode: 'XAUTUSD.P', name: 'Tether Gold Perpetual', sector: 'Gold and Silver', exchange: 'GLOBAL' },
+  { symbol: 'XAGUSD', shortCode: 'XAGUSD', name: 'Silver / USD', sector: 'Gold and Silver', exchange: 'GLOBAL' },
+  { symbol: 'US30', shortCode: 'US30', name: 'Dow Jones Industrial 30', sector: 'Global Indices', exchange: 'GLOBAL' },
+  { symbol: 'DXY', shortCode: 'DXY', name: 'US Dollar Index', sector: 'Global Indices', exchange: 'GLOBAL' },
+  { symbol: 'NZDUSD', shortCode: 'NZDUSD', name: 'New Zealand Dollar / USD', sector: 'Forex', exchange: 'GLOBAL' },
+  { symbol: 'USDJPY', shortCode: 'USDJPY', name: 'USD / Japanese Yen', sector: 'Forex', exchange: 'GLOBAL' },
+  { symbol: 'NVDA', shortCode: 'NVDA', name: 'NVIDIA Corporation', sector: 'US Equities', exchange: 'GLOBAL' },
+];
+
+export const GLOBAL_11_SYMBOL_SET = new Set<string>(GLOBAL_11_UNIVERSE.map((u) => u.symbol));
+
+export function isGlobalSymbol(symbol: string, exchange?: string): boolean {
+  return exchange === 'GLOBAL' || exchange === 'US' || GLOBAL_11_SYMBOL_SET.has(symbol.trim().toUpperCase());
+}
+
+export function getAssetCurrencyPrefix(symbol: string, exchange?: string): string {
+  const clean = symbol.trim().toUpperCase();
+  if (clean === 'NZDUSD' || clean === 'USDJPY' || clean === 'DXY' || clean === 'US30') return '';
+  if (isGlobalSymbol(clean, exchange)) return '$';
+  return '₹';
+}
+
+export function formatAssetPrice(
+  value: number | null | undefined,
+  symbol: string,
+  exchange?: string,
+  tickSize?: number
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '--';
+  const pfx = getAssetCurrencyPrefix(symbol, exchange);
+  const step = tickSize && tickSize > 0 ? tickSize : isGlobalSymbol(symbol, exchange) ? getInstrumentTickSize(value, 'GLOBAL') : 0.05;
+  const decimals =
+    step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : step >= 0.001 ? 3 : step >= 0.0001 ? 4 : 5;
+  const rounded = roundToTick(value, step);
+  if (pfx === '₹') {
+    return `₹${rounded.toLocaleString('en-IN', { maximumFractionDigits: decimals })}`;
+  }
+  return `${pfx}${rounded.toLocaleString('en-US', {
+    minimumFractionDigits: Math.min(decimals, 5),
+    maximumFractionDigits: Math.min(decimals, 5),
+  })}`;
+}
+
+export type FusionUniverseKey = 'STOCKS_NSE' | 'STOCKS_BSE' | 'ALL_INDEX' | 'GLOBAL_11';
 export type FusionDirectionFilter = 'BOTH' | 'BULLISH' | 'BEARISH';
 export type FusionEntryModel = 'AUTO' | 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'BOTH_FVG_IFVG';
 export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB';
@@ -377,7 +425,12 @@ export interface FusionPaperTrade {
 }
 
 export function getInstrumentTickSize(price: number, exchange: string): number {
-  if (!Number.isFinite(price) || price <= 0) return 0.05;
+  if (!Number.isFinite(price) || price <= 0) return exchange === 'GLOBAL' ? 0.01 : 0.05;
+  if (exchange === 'GLOBAL') {
+    if (price < 5) return 0.00001;
+    if (price < 250) return 0.001;
+    return 0.01;
+  }
   if (exchange === 'INDEX') return 0.05;
   if (price < 100) return 0.01;
   if (price < 250) return 0.05;
@@ -390,11 +443,13 @@ export function roundToTick(value: number, tickSize: number): number {
   if (!Number.isFinite(value)) return 0;
   const step = tickSize > 0 ? tickSize : 0.05;
   const rounded = Math.round(value / step) * step;
-  const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+  const decimals =
+    step >= 1 ? 0 : step >= 0.1 ? 1 : step >= 0.01 ? 2 : step >= 0.001 ? 3 : step >= 0.0001 ? 4 : 5;
   return Number(rounded.toFixed(decimals));
 }
 
 export function getUniverseItems(universe: FusionUniverseKey): UniverseItem[] {
+  if (universe === 'GLOBAL_11') return GLOBAL_11_UNIVERSE;
   if (universe === 'ALL_INDEX') return ALL_41_INDIA_INDICES;
   if (universe === 'STOCKS_BSE') return BSE_UNIVERSE;
   return EXTENDED_NSE_STOCKS;
@@ -407,25 +462,34 @@ export function getSetupTier(score: number): SetupTier {
   return 'Reject / Wait';
 }
 
-export function aggregate1hTo4h(bars1h: ScannerBar[]): ScannerBar[] {
+export function aggregate1hTo4h(bars1h: ScannerBar[], useUtc4h = false): ScannerBar[] {
   if (!bars1h || bars1h.length === 0) return [];
   const buckets = new Map<string, ScannerBar[]>();
 
   for (const b of bars1h) {
     const dt = new Date(b.timestamp);
-    const istParts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Asia/Kolkata',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      hour12: false,
-    }).formatToParts(dt);
-    const getP = (t: string) => istParts.find((p) => p.type === t)?.value ?? '00';
-    const dayKey = `${getP('year')}-${getP('month')}-${getP('day')}`;
-    const hr = Number(getP('hour')) % 24;
-    const block = hr < 13 ? 'AM' : 'PM';
-    const key = `${dayKey}_${block}`;
+    let key: string;
+    if (useUtc4h) {
+      const y = dt.getUTCFullYear();
+      const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(dt.getUTCDate()).padStart(2, '0');
+      const block = Math.floor(dt.getUTCHours() / 4) * 4;
+      key = `${y}-${m}-${d}_UTC${String(block).padStart(2, '0')}`;
+    } else {
+      const istParts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        hour12: false,
+      }).formatToParts(dt);
+      const getP = (t: string) => istParts.find((p) => p.type === t)?.value ?? '00';
+      const dayKey = `${getP('year')}-${getP('month')}-${getP('day')}`;
+      const hr = Number(getP('hour')) % 24;
+      const block = hr < 13 ? 'AM' : 'PM';
+      key = `${dayKey}_${block}`;
+    }
     const arr = buckets.get(key) ?? [];
     arr.push(b);
     buckets.set(key, arr);
@@ -472,7 +536,7 @@ export async function fetchFusionCandlesBatch(
     const map = (data?.candlesBySymbol ?? {}) as Record<string, ScannerBar[]>;
     for (const sym of chunk) {
       const raw = Array.isArray(map[sym]) ? map[sym] : [];
-      out[sym] = interval === '4h' ? aggregate1hTo4h(raw) : raw;
+      out[sym] = interval === '4h' ? aggregate1hTo4h(raw, GLOBAL_11_SYMBOL_SET.has(sym)) : raw;
     }
   }
   return out;
@@ -1133,7 +1197,12 @@ function evaluateEntryTimeframe(
     let confirmIdx = -1;
     let confirmCandleTime: string | null = null;
     let touchedZone = false;
+    let deepestTouch = direction === 'BULLISH' ? Infinity : -Infinity;
+    let pendingDeeperReclaim = false;
+    let expandedAway = false;
     const midpoint = (zLow + zHigh) / 2;
+    const zoneSpan = Math.max(atrEntry * 0.2, zHigh - zLow);
+    const expansionLimit = Math.max(zoneSpan * 3.0, Math.abs(midpoint - m2Extreme) * 1.4);
 
     for (let i = formedIdx + 1; i < entryBars.length; i++) {
       const b = entryBars[i];
@@ -1143,14 +1212,22 @@ function evaluateEntryTimeframe(
           retestConfirmed = false;
           break;
         }
-        if (b.low <= zHigh) {
+        if (retestConfirmed && b.high > zHigh + expansionLimit) {
+          expandedAway = true;
+        }
+        if (!expandedAway && b.low <= zHigh) {
+          if (b.low < deepestTouch) {
+            deepestTouch = b.low;
+            if (retestConfirmed) pendingDeeperReclaim = true;
+          }
           touchedZone = true;
         }
-        if (!retestConfirmed && touchedZone && b.close > b.open && b.close >= midpoint) {
+        if (((!retestConfirmed && touchedZone) || pendingDeeperReclaim) && b.close > b.open && b.close >= midpoint) {
           retestConfirmed = true;
           confirmPrice = b.close;
           confirmIdx = i;
           confirmCandleTime = b.time;
+          pendingDeeperReclaim = false;
           if (!enforceFreshness) break;
         }
       } else {
@@ -1159,14 +1236,22 @@ function evaluateEntryTimeframe(
           retestConfirmed = false;
           break;
         }
-        if (b.high >= zLow) {
+        if (retestConfirmed && b.low < zLow - expansionLimit) {
+          expandedAway = true;
+        }
+        if (!expandedAway && b.high >= zLow) {
+          if (b.high > deepestTouch) {
+            deepestTouch = b.high;
+            if (retestConfirmed) pendingDeeperReclaim = true;
+          }
           touchedZone = true;
         }
-        if (!retestConfirmed && touchedZone && b.close < b.open && b.close <= midpoint) {
+        if (((!retestConfirmed && touchedZone) || pendingDeeperReclaim) && b.close < b.open && b.close <= midpoint) {
           retestConfirmed = true;
           confirmPrice = b.close;
           confirmIdx = i;
           confirmCandleTime = b.time;
+          pendingDeeperReclaim = false;
           if (!enforceFreshness) break;
         }
       }
@@ -1246,27 +1331,48 @@ function evaluateEntryTimeframe(
     }
   }
 
-  // 3C. Order Block (OB) Candidates anchored around sweep -> CISD
+  // 3C. Order Block (OB) Candidates anchored around sweep -> CISD -> CHoCH (supports 1-3 bar displacement across inside candles)
   const obCandidates: ZoneCandidate[] = [];
-  for (let i = Math.max(1, sweepIdx); i <= Math.min(entryBars.length - 2, cisdIndex + 3); i++) {
+  const obSearchEnd =
+    chochIdx > cisdIndex
+      ? Math.min(entryBars.length - 2, chochIdx + 1)
+      : Math.min(entryBars.length - 2, cisdIndex + 5);
+  for (let i = Math.max(1, sweepIdx); i <= obSearchEnd; i++) {
     const obBar = entryBars[i];
-    const next = entryBars[i + 1];
-    if (direction === 'BULLISH' && obBar.close < obBar.open && next.close > obBar.high) {
-      obCandidates.push({
-        low: obBar.low,
-        high: obBar.high,
-        formedIdx: i + 1,
-        formedAt: obBar.time,
-        evalResult: evalZoneCandidate(obBar.low, obBar.high, i + 1),
-      });
-    } else if (direction === 'BEARISH' && obBar.close > obBar.open && next.close < obBar.low) {
-      obCandidates.push({
-        low: obBar.low,
-        high: obBar.high,
-        formedIdx: i + 1,
-        formedAt: obBar.time,
-        evalResult: evalZoneCandidate(obBar.low, obBar.high, i + 1),
-      });
+    if (direction === 'BULLISH' && obBar.close < obBar.open) {
+      let dispIdx = -1;
+      for (let k = i + 1; k <= Math.min(entryBars.length - 1, i + 3); k++) {
+        if (entryBars[k].close > obBar.high) {
+          dispIdx = k;
+          break;
+        }
+      }
+      if (dispIdx !== -1) {
+        obCandidates.push({
+          low: obBar.low,
+          high: obBar.high,
+          formedIdx: dispIdx,
+          formedAt: obBar.time,
+          evalResult: evalZoneCandidate(obBar.low, obBar.high, dispIdx),
+        });
+      }
+    } else if (direction === 'BEARISH' && obBar.close > obBar.open) {
+      let dispIdx = -1;
+      for (let k = i + 1; k <= Math.min(entryBars.length - 1, i + 3); k++) {
+        if (entryBars[k].close < obBar.low) {
+          dispIdx = k;
+          break;
+        }
+      }
+      if (dispIdx !== -1) {
+        obCandidates.push({
+          low: obBar.low,
+          high: obBar.high,
+          formedIdx: dispIdx,
+          formedAt: obBar.time,
+          evalResult: evalZoneCandidate(obBar.low, obBar.high, dispIdx),
+        });
+      }
     }
   }
 
@@ -1306,18 +1412,16 @@ function evaluateEntryTimeframe(
 
   const pickBestZone = (list: ZoneCandidate[]): ZoneCandidate | null => {
     if (list.length === 0) return null;
+    // Always pick the earliest un-invalidated confirmed Origin OB/FVG inside this M2->M3 swing
+    for (let i = 0; i < list.length; i++) {
+      if (!list[i].evalResult.invalidated && list[i].evalResult.retestConfirmed) return list[i];
+    }
+    // If retest is still pending, prefer latest un-invalidated zone closest to current price (or earliest in backtest)
     if (!enforceFreshness) {
-      // Historical backtest: pick earliest confirmed setup inside this M2->M3 swing
-      for (let i = 0; i < list.length; i++) {
-        if (!list[i].evalResult.invalidated && list[i].evalResult.retestConfirmed) return list[i];
-      }
       for (let i = 0; i < list.length; i++) {
         if (!list[i].evalResult.invalidated) return list[i];
       }
       return list[0];
-    }
-    for (let i = list.length - 1; i >= 0; i--) {
-      if (!list[i].evalResult.invalidated && list[i].evalResult.retestConfirmed) return list[i];
     }
     for (let i = list.length - 1; i >= 0; i--) {
       if (!list[i].evalResult.invalidated) return list[i];
@@ -1444,16 +1548,14 @@ function evaluateEntryTimeframe(
 
   const validBarsWindow = Math.max(1, entryValidCandles);
   const lastIdx = entryBars.length - 1;
-  let fvgInvalidated = chosenZone.evalResult.invalidated;
-  let retestConfirmed = chosenZone.evalResult.retestConfirmed;
+  const fvgInvalidated = chosenZone.evalResult.invalidated;
+  const retestConfirmed = chosenZone.evalResult.retestConfirmed;
   let expiredReason: string | undefined;
 
-  if (enforceFreshness && retestConfirmed && chosenZone.evalResult.confirmIdx >= 0) {
+  if (enforceFreshness && !fvgInvalidated && retestConfirmed && chosenZone.evalResult.confirmIdx >= 0) {
     const barsSinceConfirm = lastIdx - chosenZone.evalResult.confirmIdx;
     if (barsSinceConfirm > validBarsWindow) {
-      fvgInvalidated = true;
-      retestConfirmed = false;
-      expiredReason = `Entry Window Expired (${barsSinceConfirm} > ${validBarsWindow} bars)`;
+      expiredReason = `Active Running (${barsSinceConfirm} bars since confirm)`;
     }
   }
 
@@ -1795,7 +1897,7 @@ export function analyzeSingleSymbolPair(
     applyScore(false, false);
     enriched.status = 'WAIT – FVG NOT FORMED';
     enriched.notes.push(
-      `${dir} CISD confirmed at ₹${enriched.cisdLevel}. Waiting for ${config.entryModel} zone formation.`
+      `${dir} CISD confirmed at ${formatAssetPrice(enriched.cisdLevel, item.symbol, item.exchange, tickSize)}. Waiting for ${config.entryModel} zone formation.`
     );
     return enriched;
   }
@@ -1860,7 +1962,7 @@ export function analyzeSingleSymbolPair(
   if (!entryEval.retestConfirmed) {
     enriched.status = 'FVG FORMED – RETEST PENDING';
     enriched.notes.push(
-      `${entryEval.matchedModel} Zone ₹${roundToTick(activeLow, tickSize)}–₹${roundToTick(activeHigh, tickSize)} formed (Score ${enriched.setupScore}/100 · ${enriched.setupTier}). Waiting for retest confirmation.`
+      `${entryEval.matchedModel} Zone ${formatAssetPrice(activeLow, item.symbol, item.exchange, tickSize)}–${formatAssetPrice(activeHigh, item.symbol, item.exchange, tickSize)} formed (Score ${enriched.setupScore}/100 · ${enriched.setupTier}). Waiting for retest confirmation.`
     );
     return enriched;
   }
@@ -1907,7 +2009,7 @@ export function analyzeSingleSymbolPair(
   enriched.confirmedEntry = confirmedPrice ?? midpoint;
   enriched.status = dir === 'BULLISH' ? 'BUY' : 'SELL';
   enriched.notes.push(
-    `Retest Confirmed (${enriched.setupScore}/100 · ${enriched.setupTier} · MF ${mf.moneyFlowBias} CMF ${mf.cmfValue}${ocSummaryNote}): ${enriched.status} @ ₹${enriched.confirmedEntry} · SL ₹${stopLoss} · T1(2R) ₹${t1} · T2(3R) ₹${t2}.`
+    `Retest Confirmed (${enriched.setupScore}/100 · ${enriched.setupTier} · MF ${mf.moneyFlowBias} CMF ${mf.cmfValue}${ocSummaryNote}): ${enriched.status} @ ${formatAssetPrice(enriched.confirmedEntry, item.symbol, item.exchange, tickSize)} · SL ${formatAssetPrice(stopLoss, item.symbol, item.exchange, tickSize)} · T1(2R) ${formatAssetPrice(t1, item.symbol, item.exchange, tickSize)} · T2(3R) ${formatAssetPrice(t2, item.symbol, item.exchange, tickSize)}.`
   );
   return enriched;
 }

@@ -42,6 +42,17 @@ const YAHOO_TO_TV_SYMBOL_MAP: Record<string, string> = {
   '^INDIAVIX': 'NSE:INDIAVIX',
   '^BSESN': 'BSE:SENSEX',
   'BSE-BANK.BO': 'BSE:BANKEX',
+  BTCUSD: 'BINANCE:BTCUSDT',
+  SOLUSD: 'BINANCE:SOLUSDT',
+  'ETHUSDT.P': 'BINANCE:ETHUSDT.P',
+  'XAUUSDT.P': 'BINANCE:XAUUSDT.P',
+  'XAUTUSD.P': 'BYBIT:XAUTUSDT.P',
+  XAGUSD: 'OANDA:XAGUSD',
+  US30: 'TVC:DJI',
+  DXY: 'TVC:DXY',
+  NZDUSD: 'FX:NZDUSD',
+  USDJPY: 'FX:USDJPY',
+  NVDA: 'NASDAQ:NVDA',
 };
 
 export function toTradingViewSymbol(yahooSymbol: string, exchangeHint?: string): string {

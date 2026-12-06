@@ -3,7 +3,7 @@ import {
   LayoutDashboard, BookOpen, BarChart, List, Layers, LogIn, TrendingUp, Menu, X, 
   Activity, Terminal, Shield, Zap, Moon, Sun, FlaskConical, AlertCircle, 
   Maximize2, RefreshCw, Bot, ExternalLink, Copy, Check, AlertOctagon,
-  ChevronRight, Radio, ShieldAlert, Cpu, Sparkles, Crosshair, Table2
+  ChevronRight, Radio, ShieldAlert, Cpu, Sparkles, Crosshair, Table2, Globe, Columns3
 } from 'lucide-react';
 import { Dashboard } from './components/Dashboard';
 import { StrategyRules } from './components/StrategyRules';
@@ -19,6 +19,8 @@ import { AlgosEngine } from './components/AlgosEngine';
 import { IndiaCrtDashboardPanel } from './components/IndiaCrtDashboardPanel';
 import { OptionChain } from './components/OptionChain';
 import { Scanner5Mode } from './components/Scanner5Mode';
+import { GlobalMarketIntelligence } from './components/GlobalMarketIntelligence';
+import { UnifiedCommandCenter } from './components/UnifiedCommandCenter';
 import { upstoxService } from './services/upstoxService';
 import { yahooFinanceService, YahooQuote } from './services/yahooFinanceService';
 import { ClaudeService } from './services/claudeService';
@@ -26,13 +28,14 @@ import { marketHoursService, MarketHoursStatus } from './services/marketHoursSer
 import { brokerRegistry } from './services/brokerRegistry';
 import { getBrokerService } from './services/brokerFactory';
 
-type WorkspaceMode = 'SMC_TERMINAL' | 'SCANNER_5';
-type View = 'dashboard' | 'algos' | 'india-crt' | 'crt' | 'indices' | 'option-chain' | 'smart-money' | 'analyst' | 'lab' | 'backtest' | 'rules' | 'login';
+type WorkspaceMode = 'UNIFIED' | 'SMC_TERMINAL' | 'SCANNER_5';
+type View = 'dashboard' | 'global-intel' | 'algos' | 'india-crt' | 'crt' | 'indices' | 'option-chain' | 'smart-money' | 'analyst' | 'lab' | 'backtest' | 'rules' | 'login';
 
 export const App: React.FC = () => {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
-    const saved = localStorage.getItem('app_workspace_mode');
-    return saved === 'SCANNER_5' ? 'SCANNER_5' : 'SMC_TERMINAL';
+    const saved = localStorage.getItem('app_workspace_mode_v2');
+    if (saved === 'SMC_TERMINAL' || saved === 'SCANNER_5' || saved === 'UNIFIED') return saved;
+    return 'UNIFIED';
   });
   const [currentView, setCurrentView] = useState<View>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -65,8 +68,32 @@ export const App: React.FC = () => {
   };
 
   useEffect(() => {
-    localStorage.setItem('app_workspace_mode', workspaceMode);
+    localStorage.setItem('app_workspace_mode_v2', workspaceMode);
   }, [workspaceMode]);
+
+  // Quick Alt+1..4 keyboard switcher across Unified / Terminal / Global / Algos 5.0
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey) return;
+      if (e.key === '1') {
+        e.preventDefault();
+        setWorkspaceMode('UNIFIED');
+      } else if (e.key === '2') {
+        e.preventDefault();
+        setWorkspaceMode('SMC_TERMINAL');
+        setCurrentView((prev) => (prev === 'global-intel' ? 'dashboard' : prev));
+      } else if (e.key === '3') {
+        e.preventDefault();
+        setWorkspaceMode('SMC_TERMINAL');
+        setCurrentView('global-intel');
+      } else if (e.key === '4') {
+        e.preventDefault();
+        setWorkspaceMode('SCANNER_5');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     const unsubHours = marketHoursService.subscribe((status) => {
@@ -243,6 +270,7 @@ export const App: React.FC = () => {
         />
       );
       case 'crt': return <CRTStrategy />;
+      case 'global-intel': return <GlobalMarketIntelligence darkMode={darkMode} />;
       case 'india-crt': return <IndiaCrtDashboardPanel darkMode={darkMode} />;
       case 'indices': return <IndicesTracker darkMode={darkMode} />;
       case 'option-chain': return (
@@ -265,6 +293,7 @@ export const App: React.FC = () => {
       title: 'QUANT EXECUTION',
       items: [
         { view: 'dashboard' as View, icon: LayoutDashboard, label: 'MISSION CONTROL', badge: 'ACTIVE' },
+        { view: 'global-intel' as View, icon: Globe, label: 'GLOBAL INTEL', badge: 'ACTIVE' },
         { view: 'algos' as View, icon: Zap, label: 'ALGO BOTS', badge: 'ACTIVE' },
         { view: 'crt' as View, icon: Maximize2, label: 'CRT RANGE MAP', badge: 'AYUB RANA' },
       ]
@@ -297,12 +326,43 @@ export const App: React.FC = () => {
 
   const primaryTickers = ['nifty', 'bank_nifty', 'sensex', 'fin_nifty', 'midcap'];
 
+  const openAlgos5Target = (
+    tab?: 'scanner' | 'global' | 'paper',
+    triggerScan?: 'india' | 'global',
+    setupId?: string
+  ) => {
+    setWorkspaceMode('SCANNER_5');
+    window.setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent('smc-scanner5-navigate', {
+          detail: { tab, triggerScan, setupId },
+        })
+      );
+    }, 30);
+  };
+
   const renderModeSwitcher = () => (
     <div className="flex items-center p-0.5 rounded-lg bg-black/10 dark:bg-slate-950 border border-black/10 dark:border-slate-800 font-mono text-[10px] font-extrabold shrink-0">
       <button
-        onClick={() => setWorkspaceMode('SMC_TERMINAL')}
-        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 ${
-          workspaceMode === 'SMC_TERMINAL'
+        onClick={() => setWorkspaceMode('UNIFIED')}
+        title="Unified 3-Terminal Command Desk (Alt+1)"
+        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
+          workspaceMode === 'UNIFIED'
+            ? 'bg-amber-400 text-slate-950 shadow-sm'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+        }`}
+      >
+        <Columns3 size={11} />
+        <span>ALL-IN-ONE</span>
+      </button>
+      <button
+        onClick={() => {
+          setWorkspaceMode('SMC_TERMINAL');
+          if (currentView === 'global-intel') setCurrentView('dashboard');
+        }}
+        title="India CRT + SMC Terminal (Alt+2)"
+        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
+          workspaceMode === 'SMC_TERMINAL' && currentView !== 'global-intel'
             ? 'bg-cyan-500 text-slate-950 shadow-sm'
             : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
         }`}
@@ -311,8 +371,24 @@ export const App: React.FC = () => {
         <span>TERMINAL</span>
       </button>
       <button
+        onClick={() => {
+          setWorkspaceMode('SMC_TERMINAL');
+          setCurrentView('global-intel');
+        }}
+        title="Global Market Intelligence (Alt+3)"
+        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
+          workspaceMode === 'SMC_TERMINAL' && currentView === 'global-intel'
+            ? 'bg-indigo-500 text-white shadow-sm'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+        }`}
+      >
+        <Globe size={11} />
+        <span>GLOBAL</span>
+      </button>
+      <button
         onClick={() => setWorkspaceMode('SCANNER_5')}
-        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 ${
+        title="Algos 5.0 CSIF Fusion (Alt+4)"
+        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
           workspaceMode === 'SCANNER_5'
             ? 'bg-emerald-500 text-slate-950 shadow-sm'
             : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -326,6 +402,71 @@ export const App: React.FC = () => {
 
   return (
     <>
+      {/* Unified All-in-One 3-Terminal Command Desk */}
+      {workspaceMode === 'UNIFIED' && (
+        <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 transition-colors duration-300">
+          <header className="sticky top-0 z-40 border-b border-black/10 dark:border-slate-800 bg-white/95 dark:bg-[#060b18]/95 backdrop-blur px-4 lg:px-6 py-2.5 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 shrink-0">
+              <SMCLogo size={32} showText={true} variant="header" />
+            </div>
+
+            <div className="hidden xl:flex items-center gap-2 overflow-x-auto no-scrollbar py-0.5">
+              {primaryTickers.slice(0, 4).map((key) => {
+                const q = quotes[key];
+                if (!q) return null;
+                const isUp = q.change >= 0;
+                return (
+                  <div
+                    key={key}
+                    className="flex items-center gap-2 px-2.5 py-1 rounded bg-slate-100/80 dark:bg-[#070c1d]/90 border border-black/5 dark:border-white/10 text-[11px] font-mono tracking-tight shrink-0"
+                  >
+                    <span className="font-bold text-slate-700 dark:text-slate-300">{q.name}</span>
+                    <span className={`font-black tabular-nums ${isUp ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      ₹{q.price.toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
+                    </span>
+                    <span className={`text-[10px] font-bold tabular-nums ${isUp ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      {isUp ? '+' : ''}{q.changePercent.toFixed(2)}%
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2.5 shrink-0">
+              {renderModeSwitcher()}
+              <button
+                onClick={() => setDarkMode(!darkMode)}
+                className="p-2 rounded-lg bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 border border-black/5 dark:border-white/10 transition-all"
+                title={darkMode ? 'Light Theme' : 'Dark Theme'}
+              >
+                {darkMode ? <Sun size={15} /> : <Moon size={15} />}
+              </button>
+            </div>
+          </header>
+
+          <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8 custom-scrollbar">
+            <UnifiedCommandCenter
+              darkMode={darkMode}
+              quotes={quotes}
+              marketHours={marketHours}
+              activeBrokerId={activeBrokerId}
+              executionMode={executionMode}
+              isSyncingIndia={isSyncingYahoo}
+              onRefreshIndiaQuotes={handleManualYahooSync}
+              onOpenTerminal={(view) => {
+                setWorkspaceMode('SMC_TERMINAL');
+                setCurrentView(view || 'dashboard');
+              }}
+              onOpenGlobalIntel={() => {
+                setWorkspaceMode('SMC_TERMINAL');
+                setCurrentView('global-intel');
+              }}
+              onOpenAlgos5={openAlgos5Target}
+            />
+          </main>
+        </div>
+      )}
+
       {/* Isolated Standalone Mode: When SCANNER_5 (Algos 5.0) is active, show ONLY Algos 5.0 */}
       <div className={workspaceMode === 'SCANNER_5' ? 'min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 transition-colors duration-300' : 'hidden'}>
         <header className="sticky top-0 z-40 border-b border-black/10 dark:border-slate-800 bg-white/90 dark:bg-[#060b18]/95 backdrop-blur px-4 lg:px-6 py-2.5 flex items-center justify-between gap-3">
@@ -680,6 +821,7 @@ export const App: React.FC = () => {
       <div className="lg:hidden hud-panel border-t border-black/5 dark:border-white/10 flex items-center justify-around py-2.5 px-3 z-30">
         {[
           { id: 'dashboard' as View, icon: LayoutDashboard, label: 'Dashboard' },
+          { id: 'global-intel' as View, icon: Globe, label: 'Global' },
           { id: 'india-crt' as View, icon: Crosshair, label: 'India CRT' },
           { id: 'algos' as View, icon: Zap, label: 'Algos' },
           { id: 'analyst' as View, icon: TrendingUp, label: 'Copilot' },

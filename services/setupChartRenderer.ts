@@ -1,14 +1,29 @@
-import { APPROVED_MTF_PAIRS, FusionScannerResult, roundToTick } from './csifFusionEngine';
+import {
+  APPROVED_MTF_PAIRS,
+  FusionScannerResult,
+  getAssetCurrencyPrefix,
+  roundToTick,
+} from './csifFusionEngine';
 import { ScannerBar } from './scanner5Service';
 
 export function getPairConfigForSetup(setup: FusionScannerResult) {
   return APPROVED_MTF_PAIRS.find((p) => p.id === setup.pairId) ?? APPROVED_MTF_PAIRS[0];
 }
 
-function fmtPrice(v: number | null, tickSize: number): string {
+function fmtPrice(v: number | null, tickSize: number, symbol?: string, exchange?: string): string {
   if (v === null || !Number.isFinite(v)) return '--';
   const rounded = roundToTick(v, tickSize);
-  return `₹${rounded.toLocaleString('en-IN')}`;
+  const pfx = getAssetCurrencyPrefix(symbol || '', exchange);
+  const decimals =
+    tickSize >= 1 ? 0 : tickSize >= 0.1 ? 1 : tickSize >= 0.01 ? 2 : tickSize >= 0.001 ? 3 : tickSize >= 0.0001 ? 4 : 5;
+  const formatted =
+    pfx === '₹'
+      ? rounded.toLocaleString('en-IN', { maximumFractionDigits: decimals })
+      : rounded.toLocaleString('en-US', {
+          minimumFractionDigits: Math.min(decimals, 5),
+          maximumFractionDigits: Math.min(decimals, 5),
+        });
+  return `${pfx}${formatted}`;
 }
 
 export function drawSetupChartToCanvas(
@@ -89,14 +104,14 @@ export function drawSetupChartToCanvas(
   const entryVal = setup.confirmedEntry ?? setup.plannedEntry;
   ctx.font = 'bold 13px monospace';
   ctx.fillStyle = '#e2e8f0';
-  ctx.fillText(`LTP: ${fmtPrice(setup.ltp, setup.tickSize)}`, 24, H - 22);
+  ctx.fillText(`LTP: ${fmtPrice(setup.ltp, setup.tickSize, setup.symbol, setup.exchange)}`, 24, H - 22);
   ctx.fillStyle = '#38bdf8';
-  ctx.fillText(`Entry: ${fmtPrice(entryVal, setup.tickSize)}`, 190, H - 22);
+  ctx.fillText(`Entry: ${fmtPrice(entryVal, setup.tickSize, setup.symbol, setup.exchange)}`, 190, H - 22);
   ctx.fillStyle = '#fb7185';
-  ctx.fillText(`SL: ${fmtPrice(setup.stopLoss, setup.tickSize)}`, 390, H - 22);
+  ctx.fillText(`SL: ${fmtPrice(setup.stopLoss, setup.tickSize, setup.symbol, setup.exchange)}`, 390, H - 22);
   ctx.fillStyle = '#34d399';
-  ctx.fillText(`T1(2R): ${fmtPrice(setup.target1_2R, setup.tickSize)}`, 575, H - 22);
-  ctx.fillText(`T2(3R): ${fmtPrice(setup.target2_3R, setup.tickSize)}`, 775, H - 22);
+  ctx.fillText(`T1(2R): ${fmtPrice(setup.target1_2R, setup.tickSize, setup.symbol, setup.exchange)}`, 575, H - 22);
+  ctx.fillText(`T2(3R): ${fmtPrice(setup.target2_3R, setup.tickSize, setup.symbol, setup.exchange)}`, 775, H - 22);
   ctx.fillStyle = '#94a3b8';
   ctx.fillText(
     `MF: ${setup.moneyFlowAligned ? 'Aligned✓' : setup.moneyFlowBias.slice(0, 6)}`,
@@ -163,7 +178,7 @@ export function drawSetupChartToCanvas(
     ctx.moveTo(padL, y);
     ctx.lineTo(padL + plotW, y);
     ctx.stroke();
-    ctx.fillText(fmtPrice(p, setup.tickSize), padL + plotW + 8, y + 4);
+    ctx.fillText(fmtPrice(p, setup.tickSize, setup.symbol, setup.exchange), padL + plotW + 8, y + 4);
   }
 
   // Shaded Active Zone Box (OB / FVG / BOB / IFVG)

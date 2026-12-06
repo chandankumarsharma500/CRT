@@ -185,9 +185,25 @@ function calcEmaLast(values: number[], period: number): number[] {
 const PERM_AUTO_STORAGE_KEY = 'smc_algos_perm_auto_v1';
 
 export const AlgosEngine: React.FC = () => {
-  // Master Algo Engine Controls (Always Auto-Started on Every Load)
-  const [permanentAuto, setPermanentAuto] = useState<boolean>(true);
-  const [masterAlgoRunning, setMasterAlgoRunning] = useState<boolean>(true);
+  // Master Algo Engine Controls (Respects persisted user preference, defaults to auto-armed)
+  const [permanentAuto, setPermanentAuto] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(PERM_AUTO_STORAGE_KEY);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [masterAlgoRunning, setMasterAlgoRunning] = useState<boolean>(() => {
+    try {
+      const perm = localStorage.getItem(PERM_AUTO_STORAGE_KEY);
+      if (perm === null || perm === 'true') return true;
+      const savedRun = localStorage.getItem('smc_algos_running_v1');
+      return savedRun === null ? true : savedRun === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>(() => {
     const saved = localStorage.getItem('smc_algos_exec_mode_v1');
     const brokerConfigured = brokerRegistry.isConfigured(brokerRegistry.getActiveBrokerId());
@@ -264,8 +280,8 @@ export const AlgosEngine: React.FC = () => {
 
   // Terminal Logs
   const [logs, setLogs] = useState<AlgoLog[]>([
-    { id: 'init-1', timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }), type: 'INFO', message: 'Algo Engine Deduplicated: 4 unique strategies loaded (1 CRT Master, 1 SMC OB/FVG, 1 VWAP+EMA, 1 Manual Theta).' },
-    { id: 'init-2', timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }), type: 'INFO', message: 'Risk Guard Armed: Max Daily Loss, Profit Target Lock & Trailing SL active on real Yahoo OHLCV evaluations.' },
+    { id: 'init-1', timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }), type: 'INFO', message: 'Algo Engine Armed: 4 real-data bots loaded (CRT Master, SMC OB/FVG, Intraday VWAP+EMA, Vega × Order Flow Fusion).' },
+    { id: 'init-2', timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }), type: 'INFO', message: 'Risk Guard Active: Real Option Chain LTP pricing, Max Daily Loss, Profit Target Lock & Trailing SL armed.' },
   ]);
   const logContainerRef = useRef<HTMLDivElement>(null);
 
@@ -452,25 +468,116 @@ export const AlgosEngine: React.FC = () => {
         time: b.time, open: b.open, high: b.high, low: b.low, close: b.close
       }));
 
-      // 1. Ayub Rana CRT Master (CRT + Key Levels) on real Daily + 5m OHLCV
+      const dhanCfg = dhanService.getConfig();
+      const ocHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (dhanCfg?.accessToken && dhanCfg?.clientId) {
+        ocHeaders['access-token'] = dhanCfg.accessToken;
+        ocHeaders['client-id'] = dhanCfg.clientId;
+      }
+
+      // Fetch live Option Chain ONCE per scan cycle so all 4 strategies use real Option LTP + Vega × Order Flow trap guard
+      let niftyBook: OptionBookPayload | null = null;
+      let niftyComboVerdict: string | null = null;
+      let niftyNetImbPct = 0;
+      let niftyVegaDiff = 0;
+      try {
+        const ocResp = await fetch('/api/option-chain', {
+          method: 'POST',
+          headers: ocHeaders,
+          body: JSON.stringify({ symbol: 'NIFTY', force: false }),
+        });
+        if (ocResp.ok) {
+          const book = (await ocResp.json()) as OptionBookPayload;
+          if (book && book.source !== 'UNAVAILABLE' && Array.isArray(book.rows) && book.rows.length > 0) {
+            niftyBook = book;
+            const { analysis, nextRefills } = analyzeExchangeOrderFlow(
+              book,
+              prevOcBookRef.current,
+              ocRefillRef.current,
+              'NEUTRAL'
+            );
+            prevOcBookRef.current = book;
+            ocRefillRef.current = nextRefills;
+            niftyComboVerdict = analysis.vegaFlowCombo?.verdict ?? null;
+            niftyNetImbPct = analysis.netImbalancePct;
+            niftyVegaDiff = analysis.vegaFlowCombo?.vegaMetrics.difference ?? 0;
+
+            const vegaStrat = activeStrats.find(s => s.id === 'vega_straddle_decay');
+            const combo = analysis.vegaFlowCombo;
+            if (
+              vegaStrat &&
+              combo &&
+              (combo.verdict === 'BUY CALL (CE)' || combo.verdict === 'BUY PUT (PE)') &&
+              combo.convictionScore >= 78
+            ) {
+              const isCall = combo.verdict === 'BUY CALL (CE)';
+              const strike = combo.vegaMetrics.atmStrike || Math.round((book.spotPrice || 25700) / 50) * 50;
+              const atmRow = book.rows.find(r => r.strike === strike);
+              const rawLtp = isCall ? atmRow?.call?.ltp : atmRow?.put?.ltp;
+              const entryPremium = rawLtp && rawLtp > 5 ? Number(rawLtp.toFixed(1)) : Math.max(65, Math.round((book.spotPrice || 25700) * 0.0055));
+              const riskPts = Math.max(15, Math.round(entryPremium * 0.18));
+              const rewardPts = Math.round(riskPts * 2.5);
+              if (dispatchAlgoOrder({
+                strategy: vegaStrat,
+                symbol: `NIFTY ${strike} ${isCall ? 'CE' : 'PE'}`,
+                side: 'BUY',
+                entryPrice: entryPremium,
+                stopLoss: Math.max(5, Number((entryPremium - riskPts).toFixed(1))),
+                targetPrice: Number((entryPremium + rewardPts).toFixed(1)),
+                lotSize: 65,
+                reason: `Vega×Flow ${combo.verdict} (${combo.convictionScore}%) · BS Δ ${combo.vegaMetrics.difference.toFixed(0)} · DOM ${analysis.netImbalancePct > 0 ? '+' : ''}${analysis.netImbalancePct}%`
+              })) {
+                triggeredCount += 1;
+              }
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: OHLCV strategies can still evaluate below
+      }
+
+      const resolveNiftyOptionLtp = (strike: number, optType: 'CE' | 'PE', fallbackSpot: number): number => {
+        if (niftyBook?.rows?.length) {
+          const exact = niftyBook.rows.find(r => r.strike === strike);
+          const ltp = optType === 'CE' ? exact?.call?.ltp : exact?.put?.ltp;
+          if (ltp && ltp > 5) return Number(ltp.toFixed(1));
+        }
+        return Math.max(65, Math.round(fallbackSpot * 0.0055));
+      };
+
+      const isBlockedByVegaOrderFlow = (side: 'BUY' | 'SELL'): boolean => {
+        if (!niftyComboVerdict) return false;
+        if (niftyComboVerdict === 'AVOID · IV CRUSH') return true;
+        if (side === 'BUY' && niftyComboVerdict === 'BUY PUT (PE)') return true;
+        if (side === 'SELL' && niftyComboVerdict === 'BUY CALL (CE)') return true;
+        return false;
+      };
+
+      // 1. Ayub Rana CRT Master (CRT + Key Levels) on real Daily + 5m OHLCV + Vega/Flow Anti-Trap
       const crtStrat = activeStrats.find(s => s.id === 'crt_05_eq');
       if (crtStrat) {
         const crtNifty = analyzeMonthlyDailyCRT('^NSEI', 'NIFTY 50', dailyMap['^NSEI'] ?? []);
-        if ((crtNifty.setup === 'BUY' || crtNifty.setup === 'SELL') && crtNifty.entry && crtNifty.sl && crtNifty.target) {
+        if (
+          (crtNifty.setup === 'BUY' || crtNifty.setup === 'SELL') &&
+          crtNifty.entry &&
+          crtNifty.sl &&
+          crtNifty.target &&
+          !isBlockedByVegaOrderFlow(crtNifty.setup)
+        ) {
           const strike = Math.round(crtNifty.ltp / 50) * 50;
           const optType = crtNifty.setup === 'BUY' ? 'CE' : 'PE';
           const riskPts = Math.max(12, Math.round(Math.abs(crtNifty.entry - crtNifty.sl) * 0.45));
           const rewardPts = Math.max(25, Math.round(Math.abs(crtNifty.target - crtNifty.entry) * 0.45));
-          const estPremium = Math.max(65, Math.round(crtNifty.ltp * 0.0055));
+          const optLtp = resolveNiftyOptionLtp(strike, optType, crtNifty.ltp);
           if (dispatchAlgoOrder({
             strategy: crtStrat,
             symbol: `NIFTY ${strike} ${optType}`,
             side: 'BUY',
-            entryPrice: estPremium,
-            stopLoss: Math.max(10, estPremium - riskPts),
-            targetPrice: estPremium + rewardPts,
-            lotSize: 50,
-            reason: `CRT ${crtNifty.setup} (${crtNifty.entryZoneType || 'Sweep'}) on NIFTY spot ₹${crtNifty.ltp.toFixed(1)}`
+            entryPrice: optLtp,
+            stopLoss: Math.max(10, Number((optLtp - riskPts).toFixed(1))),
+            targetPrice: Number((optLtp + rewardPts).toFixed(1)),
+            lotSize: 65,
+            reason: `CRT ${crtNifty.setup} (${crtNifty.entryZoneType || 'Sweep'}) · DOM ${niftyNetImbPct > 0 ? '+' : ''}${niftyNetImbPct}% · BS Δ ${niftyVegaDiff.toFixed(0)}`
           })) {
             triggeredCount += 1;
           }
@@ -489,20 +596,23 @@ export const AlgosEngine: React.FC = () => {
           latestClose <= z.top * 1.0025
         );
         if (activeZone) {
-          const strike = Math.round(latestClose / 50) * 50;
           const isBull = activeZone.trend === 'Bullish';
-          const estPremium = Math.max(65, Math.round(latestClose * 0.0055));
-          if (dispatchAlgoOrder({
-            strategy: smcStrat,
-            symbol: `NIFTY ${strike} ${isBull ? 'CE' : 'PE'}`,
-            side: 'BUY',
-            entryPrice: estPremium,
-            stopLoss: Math.max(10, estPremium - 22),
-            targetPrice: estPremium + 55,
-            lotSize: 50,
-            reason: `5m ${activeZone.pattern} ${activeZone.trend} zone (${activeZone.bottom.toFixed(0)}–${activeZone.top.toFixed(0)}) retest`
-          })) {
-            triggeredCount += 1;
+          if (!isBlockedByVegaOrderFlow(isBull ? 'BUY' : 'SELL')) {
+            const strike = Math.round(latestClose / 50) * 50;
+            const optType: 'CE' | 'PE' = isBull ? 'CE' : 'PE';
+            const optLtp = resolveNiftyOptionLtp(strike, optType, latestClose);
+            if (dispatchAlgoOrder({
+              strategy: smcStrat,
+              symbol: `NIFTY ${strike} ${optType}`,
+              side: 'BUY',
+              entryPrice: optLtp,
+              stopLoss: Math.max(10, Number((optLtp - 22).toFixed(1))),
+              targetPrice: Number((optLtp + 55).toFixed(1)),
+              lotSize: 65,
+              reason: `5m ${activeZone.pattern} ${activeZone.trend} (${activeZone.bottom.toFixed(0)}–${activeZone.top.toFixed(0)})`
+            })) {
+              triggeredCount += 1;
+            }
           }
         } else if (bank5m.length >= 20) {
           const bClose = bank5m[bank5m.length - 1].close;
@@ -533,17 +643,28 @@ export const AlgosEngine: React.FC = () => {
         }
       }
 
-      // 3. Intraday VWAP + EMA 9/21 Scalper on real 5m OHLCV
+      // 3. Intraday VWAP + EMA 9/21 Scalper on real SAME-DAY IST session 5m OHLCV
       const vwapStrat = activeStrats.find(s => s.id === 'vwap_micro_scalper');
       const bars5m = intradayMap['^NSEI'] ?? [];
       if (vwapStrat && bars5m.length >= 25) {
-        const recent = bars5m.slice(-60);
+        const recent = bars5m.slice(-78);
+        const toIstDate = (t: string | number): string => {
+          const ms = typeof t === 'number' ? (t < 1e12 ? t * 1000 : t) : Date.parse(String(t));
+          if (!Number.isFinite(ms)) return '';
+          return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(ms));
+        };
+        const latestDayKey = toIstDate(recent[recent.length - 1].time);
+        const todaySessionBars = latestDayKey
+          ? recent.filter(b => toIstDate(b.time) === latestDayKey)
+          : recent;
+        const vwapBars = todaySessionBars.length >= 3 ? todaySessionBars : recent.slice(-24);
+
         const closes = recent.map(b => b.close);
         const ema9 = calcEmaLast(closes, 9);
         const ema21 = calcEmaLast(closes, 21);
         let cumPV = 0;
         let cumV = 0;
-        for (const b of recent) {
+        for (const b of vwapBars) {
           const tp = (b.high + b.low + b.close) / 3;
           const v = Math.max(b.volume, 1);
           cumPV += tp * v;
@@ -553,80 +674,22 @@ export const AlgosEngine: React.FC = () => {
         const i = recent.length - 1;
         const bullishCross = ema9[i - 1] <= ema21[i - 1] && ema9[i] > ema21[i] && closes[i] > vwap;
         const bearishCross = ema9[i - 1] >= ema21[i - 1] && ema9[i] < ema21[i] && closes[i] < vwap;
-        if (bullishCross || bearishCross) {
+        if ((bullishCross || bearishCross) && !isBlockedByVegaOrderFlow(bullishCross ? 'BUY' : 'SELL')) {
           const strike = Math.round(closes[i] / 50) * 50;
-          const estPremium = Math.max(65, Math.round(closes[i] * 0.0055));
+          const optType: 'CE' | 'PE' = bullishCross ? 'CE' : 'PE';
+          const optLtp = resolveNiftyOptionLtp(strike, optType, closes[i]);
           if (dispatchAlgoOrder({
             strategy: vwapStrat,
-            symbol: `NIFTY ${strike} ${bullishCross ? 'CE' : 'PE'}`,
+            symbol: `NIFTY ${strike} ${optType}`,
             side: 'BUY',
-            entryPrice: estPremium,
-            stopLoss: Math.max(10, estPremium - 18),
-            targetPrice: estPremium + 36,
-            lotSize: 50,
-            reason: `5m EMA 9/21 ${bullishCross ? 'Bullish' : 'Bearish'} cross + VWAP ₹${vwap.toFixed(1)}`
+            entryPrice: optLtp,
+            stopLoss: Math.max(10, Number((optLtp - 18).toFixed(1))),
+            targetPrice: Number((optLtp + 36).toFixed(1)),
+            lotSize: 65,
+            reason: `5m EMA 9/21 ${bullishCross ? 'Bullish' : 'Bearish'} cross + Session VWAP ₹${vwap.toFixed(1)}`
           })) {
             triggeredCount += 1;
           }
-        }
-      }
-      // 4. Vega × Order Flow Fusion Sniper on Live Option Chain + Exchange DOM Book
-      const vegaStrat = activeStrats.find(s => s.id === 'vega_straddle_decay');
-      if (vegaStrat) {
-        try {
-          const dhanCfg = dhanService.getConfig();
-          const ocHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-          if (dhanCfg?.accessToken && dhanCfg?.clientId) {
-            ocHeaders['access-token'] = dhanCfg.accessToken;
-            ocHeaders['client-id'] = dhanCfg.clientId;
-          }
-          const ocResp = await fetch('/api/option-chain', {
-            method: 'POST',
-            headers: ocHeaders,
-            body: JSON.stringify({ symbol: 'NIFTY', force: false }),
-          });
-          if (ocResp.ok) {
-            const book = (await ocResp.json()) as OptionBookPayload;
-            if (book && book.source !== 'UNAVAILABLE' && Array.isArray(book.rows) && book.rows.length > 0) {
-              const { analysis, nextRefills } = analyzeExchangeOrderFlow(
-                book,
-                prevOcBookRef.current,
-                ocRefillRef.current,
-                'NEUTRAL'
-              );
-              prevOcBookRef.current = book;
-              ocRefillRef.current = nextRefills;
-
-              const combo = analysis.vegaFlowCombo;
-              if (
-                combo &&
-                (combo.verdict === 'BUY CALL (CE)' || combo.verdict === 'BUY PUT (PE)') &&
-                combo.convictionScore >= 78
-              ) {
-                const isCall = combo.verdict === 'BUY CALL (CE)';
-                const strike = combo.vegaMetrics.atmStrike || Math.round((book.spotPrice || 25700) / 50) * 50;
-                const atmRow = book.rows.find(r => r.strike === strike);
-                const rawLtp = isCall ? atmRow?.call?.ltp : atmRow?.put?.ltp;
-                const entryPremium = rawLtp && rawLtp > 5 ? Number(rawLtp.toFixed(1)) : Math.max(65, Math.round((book.spotPrice || 25700) * 0.0055));
-                const riskPts = Math.max(15, Math.round(entryPremium * 0.18));
-                const rewardPts = Math.round(riskPts * 2.5);
-                if (dispatchAlgoOrder({
-                  strategy: vegaStrat,
-                  symbol: `NIFTY ${strike} ${isCall ? 'CE' : 'PE'}`,
-                  side: 'BUY',
-                  entryPrice: entryPremium,
-                  stopLoss: Math.max(5, Number((entryPremium - riskPts).toFixed(1))),
-                  targetPrice: Number((entryPremium + rewardPts).toFixed(1)),
-                  lotSize: 50,
-                  reason: `Vega×Flow ${combo.verdict} (${combo.convictionScore}%) · BS Δ ${combo.vegaMetrics.difference.toFixed(0)} · DOM ${analysis.netImbalancePct > 0 ? '+' : ''}${analysis.netImbalancePct}%`
-                })) {
-                  triggeredCount += 1;
-                }
-              }
-            }
-          }
-        } catch {
-          // Non-fatal: continue returning results from other active strategies
         }
       }
 
@@ -656,90 +719,102 @@ export const AlgosEngine: React.FC = () => {
 
       const liveNifty = yahooFinanceService.getQuote('nifty');
       const liveBank = yahooFinanceService.getQuote('bank_nifty');
-      const liveSpot = liveNifty?.price || 25897.60;
-      const liveBankSpot = liveBank?.price || 55569.30;
-      const niftyDelta = lastNiftySpotRef.current !== null ? liveSpot - lastNiftySpotRef.current : 0;
-      const bankDelta = lastBankNiftySpotRef.current !== null ? liveBankSpot - lastBankNiftySpotRef.current : 0;
-      lastNiftySpotRef.current = liveSpot;
-      lastBankNiftySpotRef.current = liveBankSpot;
+      const liveSpot = liveNifty?.price && liveNifty.price > 0 ? liveNifty.price : null;
+      const liveBankSpot = liveBank?.price && liveBank.price > 0 ? liveBank.price : null;
+      const niftyDelta = liveSpot !== null && lastNiftySpotRef.current !== null ? liveSpot - lastNiftySpotRef.current : 0;
+      const bankDelta = liveBankSpot !== null && lastBankNiftySpotRef.current !== null ? liveBankSpot - lastBankNiftySpotRef.current : 0;
+      if (liveSpot !== null) lastNiftySpotRef.current = liveSpot;
+      if (liveBankSpot !== null) lastBankNiftySpotRef.current = liveBankSpot;
 
       // Outside NSE trading hours: halt BOTH Paper & Live execution and auto-close any open intraday positions
       if (!currentMH.isOpen) {
-        setOrders(prev => prev.some(o => o.status === 'OPEN')
-          ? prev.map(ord => ord.status === 'OPEN' ? { ...ord, status: 'SQUARED_OFF' } : ord)
-          : prev
-        );
+        if (ordersRef.current.some(o => o.status === 'OPEN')) {
+          const closed = ordersRef.current.map(ord => ord.status === 'OPEN' ? { ...ord, status: 'SQUARED_OFF' as const } : ord);
+          ordersRef.current = closed;
+          setOrders(closed);
+        }
         return;
       }
 
-      // Update open order MTM, Trailing SL, SL/TP triggers & Daily Loss / Profit Target enforcement
-      setOrders(prev => {
-        let changed = false;
-        const updated = prev.map(ord => {
-          if (ord.status !== 'OPEN') return ord;
+      // Compute MTM, Trailing SL, SL/TP triggers & Daily Loss / Profit Target cleanly outside setState updater
+      const prevOrders = ordersRef.current;
+      const pendingLogs: Array<{ type: AlgoLog['type']; message: string }> = [];
+      let changed = false;
+      let updated = prevOrders.map(ord => {
+        if (ord.status !== 'OPEN') return ord;
 
-          // Auto square-off BOTH Paper & Live intraday positions during NSE 03:15-03:30 PM close window
-          if (currentMH.status === 'AUTO_SQUARE_OFF') {
-            changed = true;
-            addLog('RISK', `⏰ NSE 03:15 PM AUTO SQUARE-OFF: Closing ${ord.symbol} at ₹${ord.currentPrice.toFixed(2)}.`);
-            return { ...ord, status: 'SQUARED_OFF' as const };
-          }
-
-          const relevantSpotDelta = ord.symbol.startsWith('BANKNIFTY') ? bankDelta : niftyDelta;
-          if (relevantSpotDelta === 0) return ord;
-
-          const isCallOption = ord.symbol.includes('CE');
-          const optionDelta = (isCallOption ? 0.55 : -0.55) * relevantSpotDelta;
-          const newPrice = Math.max(1, Number((ord.currentPrice + optionDelta).toFixed(2)));
-          const pnlDelta = (newPrice - ord.entryPrice) * ord.quantity * (ord.side === 'BUY' ? 1 : -1);
-
-          // Trailing SL enforcement
-          let nextSl = ord.stopLoss;
-          const trailPts = trailingSlPointsRef.current;
-          if (trailPts > 0) {
-            if (ord.side === 'BUY' && newPrice - trailPts > nextSl) {
-              nextSl = Number((newPrice - trailPts).toFixed(2));
-            } else if (ord.side === 'SELL' && newPrice + trailPts < nextSl) {
-              nextSl = Number((newPrice + trailPts).toFixed(2));
-            }
-          }
-
-          if ((ord.side === 'BUY' && newPrice >= ord.targetPrice) || (ord.side === 'SELL' && newPrice <= ord.targetPrice)) {
-            changed = true;
-            addLog('EXECUTION', `🎯 TARGET HIT: ${ord.symbol} hit ₹${ord.targetPrice}. P&L: +₹${Math.round(pnlDelta)}.`);
-            return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta), status: 'TARGET_HIT' as const };
-          }
-          if ((ord.side === 'BUY' && newPrice <= nextSl) || (ord.side === 'SELL' && newPrice >= nextSl)) {
-            changed = true;
-            addLog('RISK', `🛑 SL HIT: ${ord.symbol} hit ₹${nextSl}. P&L: ₹${Math.round(pnlDelta)}.`);
-            return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta), status: 'SL_HIT' as const };
-          }
-
+        // Auto square-off BOTH Paper & Live intraday positions during NSE 03:15-03:30 PM close window
+        if (currentMH.status === 'AUTO_SQUARE_OFF') {
           changed = true;
-          return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta) };
-        });
-
-        // Enforce Max Daily Loss & Daily Profit Target scoped strictly to TODAY'S IST orders
-        const todayKey = getTodayIstKey();
-        const todayTotalPnl = updated
-          .filter(o => o.tradeDate === todayKey)
-          .reduce((s, o) => s + o.pnl, 0);
-        const hasOpen = updated.some(o => o.status === 'OPEN');
-        if (hasOpen && todayTotalPnl <= -Math.abs(maxDailyLossRef.current)) {
-          dailyGuardLockedDateRef.current = todayKey;
-          setMasterAlgoRunning(false);
-          addLog('RISK', `🚨 MAX DAILY LOSS (-₹${maxDailyLossRef.current}) BREACHED TODAY! Auto squaring off open positions until tomorrow.`);
-          return updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
-        }
-        if (hasOpen && todayTotalPnl >= Math.abs(dailyProfitTargetRef.current)) {
-          dailyGuardLockedDateRef.current = todayKey;
-          setMasterAlgoRunning(false);
-          addLog('EXECUTION', `🏆 DAILY PROFIT TARGET (+₹${dailyProfitTargetRef.current}) ACHIEVED TODAY! Locking profit until tomorrow.`);
-          return updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
+          pendingLogs.push({ type: 'RISK', message: `⏰ NSE 03:15 PM AUTO SQUARE-OFF: Closing ${ord.symbol} at ₹${ord.currentPrice.toFixed(2)}.` });
+          return { ...ord, status: 'SQUARED_OFF' as const };
         }
 
-        return changed ? updated : prev;
+        const relevantSpotDelta = ord.symbol.startsWith('BANKNIFTY') ? bankDelta : niftyDelta;
+        if (relevantSpotDelta === 0) return ord;
+
+        const isCallOption = ord.symbol.includes('CE');
+        const optionDelta = (isCallOption ? 0.55 : -0.55) * relevantSpotDelta;
+        const newPrice = Math.max(1, Number((ord.currentPrice + optionDelta).toFixed(2)));
+        const pnlDelta = (newPrice - ord.entryPrice) * ord.quantity * (ord.side === 'BUY' ? 1 : -1);
+
+        // Trailing SL enforcement
+        let nextSl = ord.stopLoss;
+        const trailPts = trailingSlPointsRef.current;
+        if (trailPts > 0) {
+          if (ord.side === 'BUY' && newPrice - trailPts > nextSl) {
+            nextSl = Number((newPrice - trailPts).toFixed(2));
+          } else if (ord.side === 'SELL' && newPrice + trailPts < nextSl) {
+            nextSl = Number((newPrice + trailPts).toFixed(2));
+          }
+        }
+
+        if ((ord.side === 'BUY' && newPrice >= ord.targetPrice) || (ord.side === 'SELL' && newPrice <= ord.targetPrice)) {
+          changed = true;
+          pendingLogs.push({ type: 'EXECUTION', message: `🎯 TARGET HIT: ${ord.symbol} hit ₹${ord.targetPrice}. P&L: +₹${Math.round(pnlDelta)}.` });
+          return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta), status: 'TARGET_HIT' as const };
+        }
+        if ((ord.side === 'BUY' && newPrice <= nextSl) || (ord.side === 'SELL' && newPrice >= nextSl)) {
+          changed = true;
+          pendingLogs.push({ type: 'RISK', message: `🛑 SL HIT: ${ord.symbol} hit ₹${nextSl}. P&L: ₹${Math.round(pnlDelta)}.` });
+          return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta), status: 'SL_HIT' as const };
+        }
+
+        changed = true;
+        return { ...ord, currentPrice: newPrice, stopLoss: nextSl, pnl: Math.round(pnlDelta) };
       });
+
+      // Enforce Max Daily Loss & Daily Profit Target scoped strictly to TODAY'S IST orders
+      const todayKey = getTodayIstKey();
+      const todayTotalPnl = updated
+        .filter(o => o.tradeDate === todayKey)
+        .reduce((s, o) => s + o.pnl, 0);
+      const hasOpen = updated.some(o => o.status === 'OPEN');
+      let triggerDailyLock = false;
+      if (hasOpen && todayTotalPnl <= -Math.abs(maxDailyLossRef.current)) {
+        dailyGuardLockedDateRef.current = todayKey;
+        triggerDailyLock = true;
+        changed = true;
+        pendingLogs.push({ type: 'RISK', message: `🚨 MAX DAILY LOSS (-₹${maxDailyLossRef.current}) BREACHED TODAY! Auto squaring off open positions until tomorrow.` });
+        updated = updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
+      } else if (hasOpen && todayTotalPnl >= Math.abs(dailyProfitTargetRef.current)) {
+        dailyGuardLockedDateRef.current = todayKey;
+        triggerDailyLock = true;
+        changed = true;
+        pendingLogs.push({ type: 'EXECUTION', message: `🏆 DAILY PROFIT TARGET (+₹${dailyProfitTargetRef.current}) ACHIEVED TODAY! Locking profit until tomorrow.` });
+        updated = updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
+      }
+
+      if (changed) {
+        ordersRef.current = updated;
+        setOrders(updated);
+      }
+      if (triggerDailyLock) {
+        setMasterAlgoRunning(false);
+      }
+      for (const pl of pendingLogs) {
+        addLog(pl.type, pl.message);
+      }
 
       // Auto-resume on new IST trading day if Permanent Auto is ON and yesterday hit daily guard
       const nowIstKey = getTodayIstKey();
@@ -826,14 +901,11 @@ export const AlgosEngine: React.FC = () => {
 
   // Toggle individual strategy
   const toggleStrategy = (id: string) => {
-    setStrategies(prev => prev.map(s => {
-      if (s.id === id) {
-        const nextState = !s.active;
-        addLog(nextState ? 'INFO' : 'RISK', `${s.name} ${nextState ? 'STARTED' : 'PAUSED'}.`);
-        return { ...s, active: nextState };
-      }
-      return s;
-    }));
+    const target = strategiesRef.current.find(s => s.id === id);
+    if (!target) return;
+    const nextState = !target.active;
+    setStrategies(prev => prev.map(s => (s.id === id ? { ...s, active: nextState } : s)));
+    addLog(nextState ? 'INFO' : 'RISK', `${target.name} ${nextState ? 'STARTED' : 'PAUSED'}.`);
   };
 
   // Master Kill Switch: Square Off all open positions
@@ -1028,10 +1100,10 @@ export const AlgosEngine: React.FC = () => {
       return;
     }
     setIsSimulating(true);
-    addLog('INFO', 'Running live Yahoo Finance OHLCV scan across active bots (CRT Master, SMC OB/FVG, VWAP+EMA)...');
+    addLog('INFO', 'Running live OHLCV & Option Chain scan across all 4 bots (CRT Master, SMC OB/FVG, VWAP+EMA, Vega × Order Flow)...');
     const triggeredCount = await evaluateRealAlgoSignals();
     if (triggeredCount === 0) {
-      addLog('INFO', 'Live Scan Complete: No fresh CRT Sweep, unmitigated OB/FVG, or VWAP+EMA crossover matched right now.');
+      addLog('INFO', 'Live Scan Complete: No fresh CRT Sweep, unmitigated OB/FVG, VWAP+EMA cross, or aligned Vega×Flow signal matched right now.');
     }
     setIsSimulating(false);
   };

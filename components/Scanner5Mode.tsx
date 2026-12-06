@@ -24,6 +24,7 @@ import {
   Flame,
   ExternalLink,
   Copy,
+  Globe,
 } from 'lucide-react';
 import {
   APPROVED_MTF_PAIRS,
@@ -42,6 +43,10 @@ import {
   FusionPaperTrade,
   OptionChainSummaryRaw,
   CORE_OPTION_CHAIN_INDICES,
+  GLOBAL_11_UNIVERSE,
+  GLOBAL_11_SYMBOL_SET,
+  isGlobalSymbol,
+  formatAssetPrice,
   getUniverseItems,
   fetchFusionCandlesBatch,
   fetchOptionChainSummaries,
@@ -53,6 +58,7 @@ import {
 } from '../services/csifFusionEngine';
 import { marketHoursService, MarketHoursStatus } from '../services/marketHoursService';
 import { ScannerBar } from '../services/scanner5Service';
+import { globalLiveTickerService, GlobalLiveTick } from '../services/globalLiveTickerService';
 import {
   drawSetupChartToCanvas,
   renderSetupChartDataUrl,
@@ -75,7 +81,7 @@ import {
 } from '../services/tradingViewHelper';
 import { dhanService } from '../services/dhanService';
 
-type FusionTab = 'scanner' | 'watchlist' | 'backtest' | 'paper' | 'orderflow' | 'alerts';
+type FusionTab = 'scanner' | 'global' | 'watchlist' | 'backtest' | 'paper' | 'orderflow' | 'alerts';
 
 const WATCHLIST_STORAGE_KEY = 'csif_fusion_watchlist_v1';
 const PAPER_TRADES_STORAGE_KEY = 'csif_fusion_paper_v1';
@@ -148,6 +154,9 @@ function getSetupActionPlan(row: FusionScannerResult): {
     .filter(Boolean)
     .join(' ');
 
+  const p = (v: number | null | undefined) =>
+    formatAssetPrice(v, row.symbol, row.exchange, row.tickSize);
+
   if (row.status === 'BUY' || row.status === 'SELL') {
     const mfRule = row.moneyFlowAligned
       ? 'MF Aligned ✓ → Target 2 (3R) tak hold + SL trail karein'
@@ -157,7 +166,7 @@ function getSetupActionPlan(row: FusionScannerResult): {
       ? ` · NSE PCR ${oc.pcr} (${oc.alignedWithSetup ? 'OI Aligned✓' : oc.oiBias}, MP ₹${oc.maxPain ?? '--'})`
       : '';
     return {
-      headline: `ENTER ${row.status} @ ₹${row.confirmedEntry ?? row.plannedEntry}`,
+      headline: `ENTER ${row.status} @ ${p(row.confirmedEntry ?? row.plannedEntry)}`,
       conditions: `${smcFlags} · ${row.entryModelMatched} Retest✓${oc ? ` · PCR ${oc.pcr}` : ''}`,
       guidance: `${mfRule}${ocRule}`,
       tone:
@@ -173,7 +182,7 @@ function getSetupActionPlan(row: FusionScannerResult): {
       ? ` · PutSup ₹${oc.putSupport ?? '--'} / CallRes ₹${oc.callResistance ?? '--'}`
       : '';
     return {
-      headline: `WAIT RETEST (Plan ₹${row.plannedEntry ?? '--'})`,
+      headline: `WAIT RETEST (Plan ${p(row.plannedEntry)})`,
       conditions: `${smcFlags} · ${row.entryModelMatched} Ready${oc ? ` · PCR ${oc.pcr}` : ''}`,
       guidance: `Price ${row.entryModelMatched} zone touch karke ${dirLabel} candle close kare tab entry lein${oiRange}`,
       tone: 'text-amber-700 dark:text-amber-300',
@@ -202,7 +211,7 @@ function getSetupActionPlan(row: FusionScannerResult): {
     return {
       headline: 'WAIT M2 RECLAIM',
       conditions: `${row.sweepType} hua · M1 Close Pending`,
-      guidance: `${row.crtTimeframe} candle M1 range (₹${row.m1Low ?? '--'}–₹${row.m1High ?? '--'}) ke andar close ho`,
+      guidance: `${row.crtTimeframe} candle M1 range (${p(row.m1Low)}–${p(row.m1High)}) ke andar close ho`,
       tone: 'text-slate-600 dark:text-slate-300',
     };
   }
@@ -210,7 +219,7 @@ function getSetupActionPlan(row: FusionScannerResult): {
   if (row.status === 'WAIT – SWEEP') {
     return {
       headline: 'WATCH M1 SWEEP',
-      conditions: `M1 Range: ₹${row.m1Low ?? '--'}–₹${row.m1High ?? '--'}`,
+      conditions: `M1 Range: ${p(row.m1Low)}–${p(row.m1High)}`,
       guidance: 'M1 High ya Low ke bahar liquidity sweep ka intezaar karein',
       tone: 'text-slate-500 dark:text-slate-400',
     };
@@ -413,6 +422,18 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const watchlistRef = React.useRef<FusionScannerResult[]>([]);
   const paperTradesRef = React.useRef<FusionPaperTrade[]>([]);
   const lastPricesRef = React.useRef<Record<string, number>>({});
+
+  // Dedicated Global 11 CSIF Panel state (runs exact same 5.0 CSIF strategy + sub-second live WS/poll ticks)
+  const [globalResults, setGlobalResults] = useState<FusionScannerResult[]>([]);
+  const [isScanningGlobal, setIsScanningGlobal] = useState<boolean>(false);
+  const [globalScanError, setGlobalScanError] = useState<string | null>(null);
+  const [globalScannedAt, setGlobalScannedAt] = useState<string>('--');
+  const [globalLiveTicks, setGlobalLiveTicks] = useState<Record<string, GlobalLiveTick>>({});
+  const globalCachedBarsRef = React.useRef<{
+    cacheKey: string;
+    intervalBars: Record<string, Record<string, ScannerBar[]>>;
+  } | null>(null);
+  const globalResultsRef = React.useRef<FusionScannerResult[]>([]);
 
   // Filters
   const [pairFilter, setPairFilter] = useState<'ALL' | MtfPairId>('ALL');
@@ -650,14 +671,19 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     const oc = s.optionChainConfluence
       ? ` | NSE PCR ${s.optionChainConfluence.pcr} (${s.optionChainConfluence.oiBias}, MP ₹${s.optionChainConfluence.maxPain ?? '--'})`
       : '';
-    return `*${s.status}* ${s.shortCode} (${s.pairLabel}) · ${s.entryModelMatched} · Score ${s.setupScore}/100${oc}\nEntry: ₹${s.confirmedEntry ?? s.plannedEntry ?? '--'} | SL: ₹${s.stopLoss ?? '--'} | T1(2R): ₹${s.target1_2R ?? '--'} | T2(3R): ₹${s.target2_3R ?? '--'}`;
+    const pf = (v: number | null | undefined) => formatAssetPrice(v, s.symbol, s.exchange, s.tickSize);
+    return `*${s.status}* ${s.shortCode} (${s.pairLabel}) · ${s.entryModelMatched} · Score ${s.setupScore}/100${oc}\nEntry: ${pf(s.confirmedEntry ?? s.plannedEntry)} | SL: ${pf(s.stopLoss)} | T1(2R): ${pf(s.target1_2R)} | T2(3R): ${pf(s.target2_3R)}`;
   }, []);
 
   const getEntryBarsForSetup = useCallback(
     (setup: FusionScannerResult, overrideBars?: Record<string, Record<string, ScannerBar[]>>): ScannerBar[] => {
       const pair = getPairConfigForSetup(setup);
       const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
-      const source = overrideBars ?? cachedBarsRef.current?.intervalBars;
+      const source =
+        overrideBars ??
+        (isGlobalSymbol(setup.symbol, setup.exchange) && globalCachedBarsRef.current?.intervalBars?.[entryKey]?.[setup.symbol]
+          ? globalCachedBarsRef.current.intervalBars
+          : cachedBarsRef.current?.intervalBars);
       return source?.[entryKey]?.[setup.symbol] ?? [];
     },
     [config.dailyHistoryRange]
@@ -959,7 +985,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       });
 
       // Update open Paper Trades mark-to-market & T1(2R)/T2(3R)/SL simulation (only within market hours)
-      if (marketHours.isOpen) {
+      if (marketHours.isOpen || config.universe === 'GLOBAL_11') {
         const ltpMap = new Map<string, number>();
         allSetups.forEach((s) => {
           if (s.ltp > 0) ltpMap.set(s.symbol, s.ltp);
@@ -967,9 +993,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         setPaperTrades((prev) =>
           prev.map((pt) => {
             if (pt.status !== 'OPEN') return pt;
+            const ptGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
+            if (!ptGlobal && !marketHours.isOpen) return pt;
             const live = ltpMap.get(pt.symbol);
             if (!live) return pt;
-            const risk = Math.max(0.05, Math.abs(pt.entry - pt.stopLoss));
+            const risk = Math.max(ptGlobal ? 0.00001 : 0.05, Math.abs(pt.entry - pt.stopLoss));
             const dir = pt.side === 'BUY' ? 1 : -1;
             const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
             const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
@@ -993,7 +1021,8 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             const ocTxt = s.optionChainConfluence
               ? ` · NSE PCR ${s.optionChainConfluence.pcr} (${s.optionChainConfluence.oiBias}, MP ₹${s.optionChainConfluence.maxPain ?? '--'})`
               : '';
-            return `<b>${s.status}</b> ${s.shortCode} (${s.pairLabel}) · ${s.entryModelMatched} · Score: ${s.setupScore}/100 (${s.setupTier})${ocTxt}\nEntry: ₹${s.confirmedEntry ?? s.plannedEntry} | SL: ₹${s.stopLoss} | T1(2R): ₹${s.target1_2R} | T2(3R): ₹${s.target2_3R}`;
+            const pf = (v: number | null | undefined) => formatAssetPrice(v, s.symbol, s.exchange, s.tickSize);
+            return `<b>${s.status}</b> ${s.shortCode} (${s.pairLabel}) · ${s.entryModelMatched} · Score: ${s.setupScore}/100 (${s.setupTier})${ocTxt}\nEntry: ${pf(s.confirmedEntry ?? s.plannedEntry)} | SL: ${pf(s.stopLoss)} | T1(2R): ${pf(s.target1_2R)} | T2(3R): ${pf(s.target2_3R)}`;
           });
           const primaryBars = getEntryBarsForSetup(confirmed[0], intervalBars);
           const chartImageBase64 =
@@ -1037,17 +1066,142 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     }
   }, [config, isScanning, marketHours.isOpen, tgAutoNotify, tgBotToken, tgChatId, sendTelegramAlert, waAutoNotify, hasWaProviderCreds, normalizedWaPhone, waAlertScope, formatWhatsAppSetupText, sendWhatsAppAlert, getEntryBarsForSetup]);
 
+  // Dedicated Global 11 CSIF Fusion Scan (exact same Layer 1-3 CSIF engine across all 11 Global symbols)
+  const runGlobalFusionScan = useCallback(async (forceRefresh = false) => {
+    if (isScanningGlobal) return;
+    setIsScanningGlobal(true);
+    setGlobalScanError(null);
+    try {
+      const symbols = GLOBAL_11_UNIVERSE.map((u) => u.symbol);
+      const selectedPairs = APPROVED_MTF_PAIRS.filter((p) => config.pairIds.includes(p.id));
+      if (selectedPairs.length === 0) {
+        setGlobalScanError('Kam se kam 1 Approved MTF Pair select karein.');
+        setIsScanningGlobal(false);
+        return;
+      }
+
+      const neededIntervals = new Map<string, { interval: '1mo' | '1wk' | '1d' | '4h' | '1h' | '30m' | '5m'; range: string }>();
+      for (const pair of selectedPairs) {
+        const crtKey = `${pair.crtInterval}|${pair.crtInterval === '1d' ? config.dailyHistoryRange : pair.crtRange}`;
+        if (!neededIntervals.has(crtKey)) {
+          neededIntervals.set(crtKey, {
+            interval: pair.crtInterval,
+            range: pair.crtInterval === '1d' ? config.dailyHistoryRange : pair.crtRange,
+          });
+        }
+        const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
+        if (!neededIntervals.has(entryKey)) {
+          neededIntervals.set(entryKey, {
+            interval: pair.entryInterval,
+            range: pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange,
+          });
+        }
+      }
+
+      const intervalBars: Record<string, Record<string, ScannerBar[]>> = {};
+      const entries = Array.from(neededIntervals.entries());
+      for (let idx = 0; idx < entries.length; idx += 2) {
+        const pairBatch = entries.slice(idx, idx + 2);
+        await Promise.all(
+          pairBatch.map(async ([key, req]) => {
+            const batchMap = await fetchFusionCandlesBatch(symbols, req.interval, req.range, forceRefresh);
+            intervalBars[key] = batchMap;
+          })
+        );
+      }
+
+      const liveSnap = globalLiveTickerService.getSnapshot();
+      for (const barsMap of Object.values(intervalBars)) {
+        for (const [sym, bars] of Object.entries(barsMap)) {
+          const tick = liveSnap[sym];
+          if (tick?.price > 0 && bars.length > 0) {
+            const last = bars[bars.length - 1];
+            last.close = tick.price;
+            if (tick.price > last.high) last.high = tick.price;
+            if (tick.price < last.low) last.low = tick.price;
+          }
+        }
+      }
+
+      globalCachedBarsRef.current = {
+        cacheKey: `GLOBAL_11|${config.dailyHistoryRange}|${config.pairIds.join(',')}`,
+        intervalBars,
+      };
+
+      const allSetups: FusionScannerResult[] = [];
+      for (const item of GLOBAL_11_UNIVERSE) {
+        for (const pair of selectedPairs) {
+          const crtKey = `${pair.crtInterval}|${pair.crtInterval === '1d' ? config.dailyHistoryRange : pair.crtRange}`;
+          const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
+          const crtBars = intervalBars[crtKey]?.[item.symbol] ?? [];
+          const entryBars = intervalBars[entryKey]?.[item.symbol] ?? [];
+          const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config);
+          if (liveSnap[item.symbol]?.price > 0) {
+            res.ltp = roundToTick(liveSnap[item.symbol].price, res.tickSize);
+          }
+          if (config.directionFilter === 'BULLISH' && res.direction === 'BEARISH') continue;
+          if (config.directionFilter === 'BEARISH' && res.direction === 'BULLISH') continue;
+          allSetups.push(res);
+        }
+      }
+
+      const priority: Record<FusionSetupStatus, number> = {
+        BUY: 1,
+        SELL: 1,
+        'FVG FORMED – RETEST PENDING': 2,
+        'WAIT – FVG NOT FORMED': 3,
+        'WAIT – CISD PENDING': 4,
+        'WAIT – RECLAIM': 5,
+        'WAIT – SWEEP': 6,
+        'WAIT – CRT HISTORY': 7,
+        REJECTED: 8,
+      };
+      allSetups.sort((a, b) => priority[a.status] - priority[b.status] || b.setupScore - a.setupScore);
+
+      setGlobalResults(allSetups);
+      const nowTime = new Date().toLocaleTimeString('en-IN', { hour12: false });
+      setGlobalScannedAt(nowTime);
+      setLiveTickAt(nowTime);
+
+      allSetups.forEach((s) => {
+        if (s.ltp > 0) lastPricesRef.current[s.symbol] = s.ltp;
+      });
+
+      setWatchlist((prev) => {
+        if (prev.length === 0) return prev;
+        const freshMap = new Map(allSetups.map((s) => [s.id, s]));
+        return prev.map((w) => freshMap.get(w.id) ?? w);
+      });
+    } catch (err: any) {
+      setGlobalScanError(err?.message || 'Global 11 scan failed.');
+    } finally {
+      setIsScanningGlobal(false);
+    }
+  }, [config, isScanningGlobal]);
+
   // Run initial scan automatically on mount and whenever universe/history/pairs change
   useEffect(() => {
     runFusionScan();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.universe, config.dailyHistoryRange]);
 
+  // Auto-run Global 11 CSIF scan when user opens Global 11 tab or changes Global history range
+  useEffect(() => {
+    if (activeTab === 'global' && globalResultsRef.current.length === 0 && !isScanningGlobal) {
+      runGlobalFusionScan(false);
+    }
+  }, [activeTab, isScanningGlobal, runGlobalFusionScan]);
+
   // Automatic periodic live scanner (re-scans OHLCV + NSE Option Chain OI + Money Flow automatically)
   const runFusionScanRef = React.useRef(runFusionScan);
   useEffect(() => {
     runFusionScanRef.current = runFusionScan;
   }, [runFusionScan]);
+
+  const runGlobalFusionScanRef = React.useRef(runGlobalFusionScan);
+  useEffect(() => {
+    runGlobalFusionScanRef.current = runGlobalFusionScan;
+  }, [runGlobalFusionScan]);
 
   useEffect(() => {
     const intervalSec = config.autoScanIntervalSec ?? 60;
@@ -1058,25 +1212,33 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     const intervalSec = config.autoScanIntervalSec ?? 60;
     if (intervalSec <= 0) return;
     const timer = window.setInterval(() => {
-      if (isScanning) return;
+      if (isScanning || isScanningGlobal) return;
       setNextAutoScanIn((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [config.autoScanIntervalSec, isScanning]);
+  }, [config.autoScanIntervalSec, isScanning, isScanningGlobal]);
 
   useEffect(() => {
     const intervalSec = config.autoScanIntervalSec ?? 60;
-    if (intervalSec > 0 && nextAutoScanIn === 0 && !isScanning) {
+    if (intervalSec > 0 && nextAutoScanIn === 0 && !isScanning && !isScanningGlobal) {
       setNextAutoScanIn(intervalSec);
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        runFusionScanRef.current();
+        if (activeTab === 'global') {
+          runGlobalFusionScanRef.current();
+        } else {
+          runFusionScanRef.current();
+        }
       }
     }
-  }, [nextAutoScanIn, config.autoScanIntervalSec, isScanning]);
+  }, [nextAutoScanIn, config.autoScanIntervalSec, isScanning, isScanningGlobal, activeTab]);
 
   useEffect(() => {
     resultsRef.current = results;
   }, [results]);
+
+  useEffect(() => {
+    globalResultsRef.current = globalResults;
+  }, [globalResults]);
 
   useEffect(() => {
     watchlistRef.current = watchlist;
@@ -1084,7 +1246,193 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
   useEffect(() => {
     paperTradesRef.current = paperTrades;
+    window.dispatchEvent(new CustomEvent('csif-fusion-snapshot-updated'));
   }, [paperTrades]);
+
+  useEffect(() => {
+    if (results.length === 0) return;
+    try {
+      localStorage.setItem(
+        'csif_fusion_india_snapshot_v1',
+        JSON.stringify({ updatedAt: Date.now(), scannedAt: lastScannedAt, rows: results.slice(0, 60) })
+      );
+      window.dispatchEvent(new CustomEvent('csif-fusion-snapshot-updated'));
+    } catch {}
+  }, [results, lastScannedAt]);
+
+  useEffect(() => {
+    if (globalResults.length === 0) return;
+    try {
+      localStorage.setItem(
+        'csif_fusion_global_snapshot_v1',
+        JSON.stringify({ updatedAt: Date.now(), scannedAt: globalScannedAt, rows: globalResults.slice(0, 60) })
+      );
+      window.dispatchEvent(new CustomEvent('csif-fusion-snapshot-updated'));
+    } catch {}
+  }, [globalResults, globalScannedAt]);
+
+  // Background warm-up for Global 11 CSIF setups so Unified Command Desk has live 5.0 Global signals immediately
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      if (globalResultsRef.current.length === 0) {
+        runGlobalFusionScanRef.current(false);
+      }
+    }, 2200);
+    return () => window.clearTimeout(t);
+  }, []);
+
+  // Cross-terminal deep-link & remote scan listener from Unified Command Desk
+  useEffect(() => {
+    const onNavigate = (e: Event) => {
+      const detail = (e as CustomEvent<{ tab?: FusionTab; triggerScan?: 'india' | 'global'; setupId?: string }>).detail;
+      if (!detail) return;
+      if (detail.tab) setActiveTab(detail.tab);
+      if (detail.triggerScan === 'global') {
+        runGlobalFusionScanRef.current(true);
+      } else if (detail.triggerScan === 'india') {
+        runFusionScanRef.current(true);
+      }
+      if (detail.setupId) {
+        const found =
+          globalResultsRef.current.find((r) => r.id === detail.setupId) ||
+          resultsRef.current.find((r) => r.id === detail.setupId);
+        if (found) setSelectedSetup(found);
+      }
+    };
+    window.addEventListener('smc-scanner5-navigate', onNavigate);
+    return () => window.removeEventListener('smc-scanner5-navigate', onNavigate);
+  }, []);
+
+  // Real-time sub-second WebSocket (Binance Futures / Bybit) + 2s Polling Stream for Global 11 Symbols
+  useEffect(() => {
+    let throttleTimer: number | null = null;
+    let lastAppliedMs = 0;
+
+    const applyGlobalTicks = (ticks: Record<string, GlobalLiveTick>) => {
+      setGlobalLiveTicks(ticks);
+      const tickUpdates: Record<string, { dir: 'UP' | 'DOWN' | 'FLAT'; changePct?: number }> = {};
+      let anyPrice = false;
+      for (const [sym, t] of Object.entries(ticks)) {
+        if (!t || t.price <= 0) continue;
+        anyPrice = true;
+        lastPricesRef.current[sym] = t.price;
+        tickUpdates[sym] = { dir: t.direction, changePct: t.changePercent };
+      }
+      if (!anyPrice) return;
+
+      const patchRowsAndBars = () => {
+        lastAppliedMs = Date.now();
+        setLtpTicks((prev) => ({ ...prev, ...tickUpdates }));
+        setLiveTickAt(new Date().toLocaleTimeString('en-IN', { hour12: false }));
+
+        for (const cacheHolder of [cachedBarsRef.current, globalCachedBarsRef.current]) {
+          if (!cacheHolder) continue;
+          for (const barsMap of Object.values(cacheHolder.intervalBars)) {
+            for (const [sym, bars] of Object.entries(barsMap)) {
+              const live = ticks[sym]?.price;
+              if (live && live > 0 && bars.length > 0) {
+                const last = bars[bars.length - 1];
+                last.close = live;
+                if (live > last.high) last.high = live;
+                if (live < last.low) last.low = live;
+              }
+            }
+          }
+        }
+
+        setGlobalResults((prev) => {
+          if (prev.length === 0) return prev;
+          let changed = false;
+          const next = prev.map((row) => {
+            const live = ticks[row.symbol]?.price;
+            if (!live || live <= 0) return row;
+            const nextLtp = roundToTick(live, row.tickSize);
+            if (nextLtp === row.ltp) return row;
+            changed = true;
+            return { ...row, ltp: nextLtp };
+          });
+          return changed ? next : prev;
+        });
+
+        setResults((prev) => {
+          if (prev.length === 0) return prev;
+          let changed = false;
+          const next = prev.map((row) => {
+            const live = ticks[row.symbol]?.price;
+            if (!live || live <= 0) return row;
+            const nextLtp = roundToTick(live, row.tickSize);
+            if (nextLtp === row.ltp) return row;
+            changed = true;
+            return { ...row, ltp: nextLtp };
+          });
+          return changed ? next : prev;
+        });
+
+        setSelectedSetup((prev) => {
+          if (!prev) return prev;
+          const live = ticks[prev.symbol]?.price;
+          if (!live || live <= 0) return prev;
+          const nextLtp = roundToTick(live, prev.tickSize);
+          return nextLtp === prev.ltp ? prev : { ...prev, ltp: nextLtp };
+        });
+
+        setWatchlist((prev) => {
+          if (prev.length === 0) return prev;
+          let changed = false;
+          const next = prev.map((w) => {
+            const live = ticks[w.symbol]?.price;
+            if (!live || live <= 0) return w;
+            const nextLtp = roundToTick(live, w.tickSize);
+            if (nextLtp === w.ltp) return w;
+            changed = true;
+            return { ...w, ltp: nextLtp };
+          });
+          return changed ? next : prev;
+        });
+
+        setPaperTrades((prev) => {
+          if (!prev.some((pt) => pt.status === 'OPEN' && GLOBAL_11_SYMBOL_SET.has(pt.symbol))) return prev;
+          let changed = false;
+          const next = prev.map((pt) => {
+            if (pt.status !== 'OPEN' || !GLOBAL_11_SYMBOL_SET.has(pt.symbol)) return pt;
+            const live = ticks[pt.symbol]?.price;
+            if (!live || live <= 0) return pt;
+            const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
+            const dir = pt.side === 'BUY' ? 1 : -1;
+            const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+            const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
+            if (live === pt.ltp && pnl === pt.realizedPnl) return pt;
+            changed = true;
+            if (pt.side === 'BUY') {
+              if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+              if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            } else {
+              if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+              if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            }
+            return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+          });
+          return changed ? next : prev;
+        });
+      };
+
+      const elapsed = Date.now() - lastAppliedMs;
+      if (elapsed >= 300) {
+        patchRowsAndBars();
+      } else if (throttleTimer === null) {
+        throttleTimer = window.setTimeout(() => {
+          throttleTimer = null;
+          patchRowsAndBars();
+        }, 300 - elapsed);
+      }
+    };
+
+    const unsub = globalLiveTickerService.subscribe(applyGlobalTicks);
+    return () => {
+      unsub();
+      if (throttleTimer !== null) window.clearTimeout(throttleTimer);
+    };
+  }, []);
 
   // Continuous 4s live LTP streaming (/api/quotes/batch) for Scanner table, Inspector, Chart, Watchlist & Paper Trades
   const refreshLiveQuotes = useCallback(async () => {
@@ -1389,17 +1737,6 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
   // Instantly re-evaluate Entry Model, Direction, Pivot L/R, Entry Valid Candles, or Pairs using cached bars
   useEffect(() => {
-    const cached = cachedBarsRef.current;
-    if (!cached) return;
-    const expectedKey = `${config.universe}|${config.dailyHistoryRange}|${config.pairIds.join(',')}`;
-    if (cached.cacheKey !== expectedKey) {
-      runFusionScan();
-      return;
-    }
-    const universeItems = getUniverseItems(config.universe);
-    const selectedPairs = APPROVED_MTF_PAIRS.filter((p) => config.pairIds.includes(p.id));
-    if (selectedPairs.length === 0) return;
-
     const priority: Record<FusionSetupStatus, number> = {
       BUY: 1,
       SELL: 1,
@@ -1412,23 +1749,62 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       REJECTED: 8,
     };
 
-    const allSetups: FusionScannerResult[] = [];
-    for (const item of universeItems) {
-      for (const pair of selectedPairs) {
-        const crtKey = `${pair.crtInterval}|${pair.crtInterval === '1d' ? config.dailyHistoryRange : pair.crtRange}`;
-        const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
-        const crtBars = cached.intervalBars[crtKey]?.[item.symbol] ?? [];
-        const entryBars = cached.intervalBars[entryKey]?.[item.symbol] ?? [];
-        const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config, optionChainMapRef.current);
-        if (config.directionFilter === 'BULLISH' && res.direction === 'BEARISH') continue;
-        if (config.directionFilter === 'BEARISH' && res.direction === 'BULLISH') continue;
-        allSetups.push(res);
+    const cached = cachedBarsRef.current;
+    if (cached) {
+      const expectedKey = `${config.universe}|${config.dailyHistoryRange}|${config.pairIds.join(',')}`;
+      if (cached.cacheKey !== expectedKey) {
+        runFusionScan();
+      } else {
+        const universeItems = getUniverseItems(config.universe);
+        const selectedPairs = APPROVED_MTF_PAIRS.filter((p) => config.pairIds.includes(p.id));
+        if (selectedPairs.length > 0) {
+          const allSetups: FusionScannerResult[] = [];
+          for (const item of universeItems) {
+            for (const pair of selectedPairs) {
+              const crtKey = `${pair.crtInterval}|${pair.crtInterval === '1d' ? config.dailyHistoryRange : pair.crtRange}`;
+              const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
+              const crtBars = cached.intervalBars[crtKey]?.[item.symbol] ?? [];
+              const entryBars = cached.intervalBars[entryKey]?.[item.symbol] ?? [];
+              const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config, optionChainMapRef.current);
+              if (config.directionFilter === 'BULLISH' && res.direction === 'BEARISH') continue;
+              if (config.directionFilter === 'BEARISH' && res.direction === 'BULLISH') continue;
+              allSetups.push(res);
+            }
+          }
+          allSetups.sort((a, b) => priority[a.status] - priority[b.status] || b.setupScore - a.setupScore);
+          setResults(allSetups);
+        }
       }
     }
-    allSetups.sort((a, b) => priority[a.status] - priority[b.status] || b.setupScore - a.setupScore);
-    setResults(allSetups);
+
+    const gCached = globalCachedBarsRef.current;
+    if (gCached) {
+      const expectedGlobalKey = `GLOBAL_11|${config.dailyHistoryRange}|${config.pairIds.join(',')}`;
+      if (gCached.cacheKey !== expectedGlobalKey) {
+        if (activeTab === 'global') runGlobalFusionScan();
+      } else {
+        const selectedPairs = APPROVED_MTF_PAIRS.filter((p) => config.pairIds.includes(p.id));
+        if (selectedPairs.length > 0) {
+          const gSetups: FusionScannerResult[] = [];
+          for (const item of GLOBAL_11_UNIVERSE) {
+            for (const pair of selectedPairs) {
+              const crtKey = `${pair.crtInterval}|${pair.crtInterval === '1d' ? config.dailyHistoryRange : pair.crtRange}`;
+              const entryKey = `${pair.entryInterval}|${pair.entryInterval === '1d' ? config.dailyHistoryRange : pair.entryRange}`;
+              const crtBars = gCached.intervalBars[crtKey]?.[item.symbol] ?? [];
+              const entryBars = gCached.intervalBars[entryKey]?.[item.symbol] ?? [];
+              const res = analyzeSingleSymbolPair(item, pair, crtBars, entryBars, config);
+              if (config.directionFilter === 'BULLISH' && res.direction === 'BEARISH') continue;
+              if (config.directionFilter === 'BEARISH' && res.direction === 'BULLISH') continue;
+              gSetups.push(res);
+            }
+          }
+          gSetups.sort((a, b) => priority[a.status] - priority[b.status] || b.setupScore - a.setupScore);
+          setGlobalResults(gSetups);
+        }
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.entryModel, config.directionFilter, config.pivotLeft, config.pivotRight, config.entryValidCandles, config.pairIds, config.highAccuracyFilter, config.moneyFlowFilter, config.nseOptionChainFilter]);
+  }, [config.entryModel, config.directionFilter, config.pivotLeft, config.pivotRight, config.entryValidCandles, config.pairIds, config.highAccuracyFilter, config.moneyFlowFilter, config.nseOptionChainFilter, config.dailyHistoryRange]);
 
   // On-demand NSE Option Chain fetch when inspecting an NSE/BSE F&O stock not yet cached
   useEffect(() => {
@@ -1474,7 +1850,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     setIsBacktesting(true);
     setBacktestError(null);
     try {
-      const items = getUniverseItems(config.universe);
+      const items =
+        activeTab === 'global' || config.universe === 'GLOBAL_11'
+          ? GLOBAL_11_UNIVERSE
+          : getUniverseItems(config.universe);
       const res = await runFusionBacktest(items, config);
       setPairPerformance(res.pairPerformance);
       setModelPerformance(res.modelPerformance);
@@ -1496,11 +1875,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     );
   };
 
-  // Paper trade helper (Strictly gated to NSE trading hours + NO auto broker orders)
+  // Paper trade helper (Indian assets strictly gated to NSE hours; Global 24/7 assets active anytime; NO auto broker orders)
   const openPaperTrade = (setup: FusionScannerResult) => {
-    if (!marketHours.isOpen) {
+    const isGlobal = isGlobalSymbol(setup.symbol, setup.exchange);
+    if (!isGlobal && !marketHours.isOpen) {
       setPaperNotice(
-        `Market Band Hai (${marketHours.statusText}): Paper Trading sirf trading hours (09:15 AM – 03:15 PM IST) me open hoti hai.`
+        `Market Band Hai (${marketHours.statusText}): Indian Paper Trading sirf trading hours (09:15 AM – 03:15 PM IST) me open hoti hai. Global 11 Paper Trades 24/7 active hain.`
       );
       return;
     }
@@ -1510,8 +1890,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       return;
     }
     const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - setup.stopLoss));
-    const maxRiskRs = paperCapital * 0.01; // 1% risk per paper trade
-    const qty = Math.max(1, Math.floor(maxRiskRs / riskPerUnit));
+    const maxRisk = isGlobal ? 250 : paperCapital * 0.01;
+    const rawQty = maxRisk / riskPerUnit;
+    const qty = isGlobal
+      ? Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4))
+      : Math.max(1, Math.floor(rawQty));
     const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
 
     const matchedModel: CoreEntryZoneModel =
@@ -1537,7 +1920,9 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       openedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
     };
     setPaperTrades((prev) => [newTrade, ...prev]);
-    setPaperNotice(`Paper Trade recorded (Research Only · No Broker Order): ${side} ${qty} ${setup.shortCode} @ ₹${newTrade.entry}`);
+    setPaperNotice(
+      `Paper Trade recorded (Research Only · No Broker Order): ${side} ${qty} ${setup.shortCode} @ ${formatAssetPrice(newTrade.entry, setup.symbol, setup.exchange, setup.tickSize)}`
+    );
     setActiveTab('paper');
   };
 
@@ -1551,38 +1936,52 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     );
   };
 
-  const filteredResults = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return results.filter((r) => {
-      if (config.showOnlyActiveOrConfirmed) {
+  const filterRows = useCallback(
+    (source: FusionScannerResult[]) => {
+      const q = searchQuery.trim().toLowerCase();
+      return source.filter((r) => {
+        if (config.showOnlyActiveOrConfirmed) {
+          if (
+            r.status !== 'BUY' &&
+            r.status !== 'SELL' &&
+            r.status !== 'FVG FORMED – RETEST PENDING'
+          ) {
+            return false;
+          }
+        }
+        if (pairFilter !== 'ALL' && r.pairId !== pairFilter) return false;
+        if (statusFilter !== 'ALL' && r.status !== statusFilter) return false;
+        if (tierFilter !== 'ALL' && r.setupTier !== tierFilter) return false;
         if (
-          r.status !== 'BUY' &&
-          r.status !== 'SELL' &&
-          r.status !== 'FVG FORMED – RETEST PENDING'
+          q &&
+          !r.shortCode.toLowerCase().includes(q) &&
+          !r.symbol.toLowerCase().includes(q) &&
+          !r.name.toLowerCase().includes(q)
         ) {
           return false;
         }
-      }
-      if (pairFilter !== 'ALL' && r.pairId !== pairFilter) return false;
-      if (statusFilter !== 'ALL' && r.status !== statusFilter) return false;
-      if (tierFilter !== 'ALL' && r.setupTier !== tierFilter) return false;
-      if (q && !r.shortCode.toLowerCase().includes(q) && !r.name.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-  }, [results, config.showOnlyActiveOrConfirmed, pairFilter, statusFilter, tierFilter, searchQuery]);
+        return true;
+      });
+    },
+    [config.showOnlyActiveOrConfirmed, pairFilter, statusFilter, tierFilter, searchQuery]
+  );
 
-  const kpis = useMemo(() => {
-    const confirmed = results.filter((r) => r.status === 'BUY' || r.status === 'SELL').length;
-    const fvgPending = results.filter((r) => r.status === 'FVG FORMED – RETEST PENDING').length;
-    const aPlusSetups = results.filter((r) => r.setupScore >= 80 && r.status !== 'REJECTED').length;
-    const cisdOrFvgWait = results.filter(
+  const filteredResults = useMemo(() => filterRows(results), [filterRows, results]);
+  const filteredGlobalResults = useMemo(() => filterRows(globalResults), [filterRows, globalResults]);
+
+  const computeKpis = useCallback((rows: FusionScannerResult[]) => {
+    const confirmed = rows.filter((r) => r.status === 'BUY' || r.status === 'SELL').length;
+    const fvgPending = rows.filter((r) => r.status === 'FVG FORMED – RETEST PENDING').length;
+    const aPlusSetups = rows.filter((r) => r.setupScore >= 80 && r.status !== 'REJECTED').length;
+    const cisdOrFvgWait = rows.filter(
       (r) => r.status === 'WAIT – CISD PENDING' || r.status === 'WAIT – FVG NOT FORMED'
     ).length;
-    const rejected = results.filter((r) => r.status === 'REJECTED').length;
-    return { total: results.length, confirmed, fvgPending, aPlusSetups, cisdOrFvgWait, rejected };
-  }, [results]);
+    const rejected = rows.filter((r) => r.status === 'REJECTED').length;
+    return { total: rows.length, confirmed, fvgPending, aPlusSetups, cisdOrFvgWait, rejected };
+  }, []);
+
+  const kpis = useMemo(() => computeKpis(results), [computeKpis, results]);
+  const globalKpis = useMemo(() => computeKpis(globalResults), [computeKpis, globalResults]);
 
   const exportCsv = (rows: FusionScannerResult[], filenamePrefix: string) => {
     const headers = [
@@ -1707,20 +2106,38 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
           <div className="flex flex-wrap items-center gap-3 shrink-0">
             <button
-              onClick={() => exportCsv(filteredResults, 'csif_fusion_scan')}
-              disabled={filteredResults.length === 0}
+              onClick={() =>
+                exportCsv(
+                  activeTab === 'global' ? filteredGlobalResults : filteredResults,
+                  activeTab === 'global' ? 'csif_global_11_scan' : 'csif_fusion_scan'
+                )
+              }
+              disabled={(activeTab === 'global' ? filteredGlobalResults : filteredResults).length === 0}
               className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-40"
             >
               <Download size={14} />
               <span>Export CSV</span>
             </button>
             <button
-              onClick={() => runFusionScan(true)}
-              disabled={isScanning}
+              onClick={() =>
+                activeTab === 'global' ? runGlobalFusionScan(true) : runFusionScan(true)
+              }
+              disabled={activeTab === 'global' ? isScanningGlobal : isScanning}
               className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white text-xs font-semibold transition-colors flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
-              <RefreshCw size={14} className={isScanning ? 'animate-spin' : ''} />
-              <span>{isScanning ? 'Scanning Market...' : 'Scan Fusion Setups'}</span>
+              <RefreshCw
+                size={14}
+                className={(activeTab === 'global' ? isScanningGlobal : isScanning) ? 'animate-spin' : ''}
+              />
+              <span>
+                {activeTab === 'global'
+                  ? isScanningGlobal
+                    ? 'Scanning Global 11...'
+                    : 'Scan Global 11 (CSIF)'
+                  : isScanning
+                  ? 'Scanning Market...'
+                  : 'Scan Fusion Setups'}
+              </span>
             </button>
           </div>
         </div>
@@ -1731,6 +2148,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             {(
               [
                 { id: 'scanner', label: 'Fusion Scanner', icon: Layers },
+                { id: 'global', label: 'Global 11 (Live CSIF)', icon: Globe },
                 { id: 'watchlist', label: `Qualified Watchlist (${watchlist.length})`, icon: Bookmark },
                 { id: 'backtest', label: '5-Pair MTF Backtest', icon: BarChart3 },
                 { id: 'paper', label: `Paper Trading (${paperTrades.filter((p) => p.status === 'OPEN').length} Open)`, icon: Briefcase },
@@ -1760,12 +2178,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
-              {liveFeedSource === 'DHAN_LIVE' ? 'Dhan' : liveFeedSource === 'MULTI_SITE_LIVE' ? 'Multi-Site Live' : 'Live'} LTP: {liveTickAt}
+              {activeTab === 'global'
+                ? `Global Stream (WS+2s): ${liveTickAt}`
+                : `${liveFeedSource === 'DHAN_LIVE' ? 'Dhan' : liveFeedSource === 'MULTI_SITE_LIVE' ? 'Multi-Site Live' : 'Live'} LTP: ${liveTickAt}`}
             </span>
-            <span>· Scan: {scannedSymbolCount}/{getUniverseItems(config.universe).length} ({lastScannedAt}) ·</span>
+            <span>
+              · Scan:{' '}
+              {activeTab === 'global'
+                ? `${GLOBAL_11_UNIVERSE.length}/11 (${globalScannedAt})`
+                : `${scannedSymbolCount}/${getUniverseItems(config.universe).length} (${lastScannedAt})`}{' '}
+              ·
+            </span>
             <span className={(config.autoScanIntervalSec ?? 60) > 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
               {(config.autoScanIntervalSec ?? 60) > 0
-                ? isScanning
+                ? isScanning || isScanningGlobal
                   ? 'Auto-Scan: Scanning...'
                   : `Auto-Scan: ${nextAutoScanIn}s`
                 : 'Auto-Scan: OFF'}
@@ -1792,6 +2218,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               <option value="ALL_INDEX">All Index (41 Symbols)</option>
               <option value="STOCKS_NSE">NSE Stocks (45 Symbols)</option>
               <option value="STOCKS_BSE">BSE Stocks (20 Symbols)</option>
+              <option value="GLOBAL_11">Global 11 (Crypto · FX · Metals · US)</option>
             </select>
           </label>
 
@@ -2278,7 +2705,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                                       }`}
                                     >
                                       {dir === 'UP' ? '▲ ' : dir === 'DOWN' ? '▼ ' : ''}
-                                      ₹{row.ltp.toLocaleString('en-IN')}
+                                      {formatAssetPrice(row.ltp, row.symbol, row.exchange, row.tickSize)}
                                     </div>
                                     <div className="text-[10px] text-slate-500">
                                       {typeof pct === 'number' ? (
@@ -2286,7 +2713,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                                           {pct >= 0 ? '+' : ''}{pct.toFixed(2)}%
                                         </span>
                                       ) : (
-                                        <>Tick ₹{row.tickSize}</>
+                                        <>Tick {row.tickSize}</>
                                       )}
                                     </div>
                                   </>
@@ -2296,27 +2723,27 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                             <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                               {row.confirmedEntry !== null ? (
                                 <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                  Conf: ₹{row.confirmedEntry}
+                                  Conf: {formatAssetPrice(row.confirmedEntry, row.symbol, row.exchange, row.tickSize)}
                                 </div>
                               ) : row.plannedEntry !== null ? (
                                 <div className="font-semibold text-amber-700 dark:text-amber-300">
-                                  Plan: ₹{row.plannedEntry}
+                                  Plan: {formatAssetPrice(row.plannedEntry, row.symbol, row.exchange, row.tickSize)}
                                 </div>
                               ) : (
                                 <span className="text-slate-400">--</span>
                               )}
                             </td>
                             <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap text-rose-700 dark:text-rose-400">
-                              {row.stopLoss !== null ? `₹${row.stopLoss}` : '--'}
+                              {row.stopLoss !== null ? formatAssetPrice(row.stopLoss, row.symbol, row.exchange, row.tickSize) : '--'}
                             </td>
                             <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                               {row.target1_2R !== null && row.target2_3R !== null ? (
                                 <>
                                   <div className="text-emerald-700 dark:text-emerald-400">
-                                    2R: ₹{row.target1_2R}
+                                    2R: {formatAssetPrice(row.target1_2R, row.symbol, row.exchange, row.tickSize)}
                                   </div>
                                   <div className="text-[11px] text-slate-500">
-                                    3R: ₹{row.target2_3R}
+                                    3R: {formatAssetPrice(row.target2_3R, row.symbol, row.exchange, row.tickSize)}
                                   </div>
                                 </>
                               ) : (
@@ -2393,7 +2820,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       {selectedSetup.shortCode} · {selectedSetup.pairLabel}
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {selectedSetup.name} · Tick ₹{selectedSetup.tickSize} · ATR ₹{selectedSetup.atr}
+                      {selectedSetup.name} · Tick {selectedSetup.tickSize} · ATR {formatAssetPrice(selectedSetup.atr, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}
                     </p>
                   </div>
                   <button
@@ -2528,10 +2955,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     Layer 1 · CRT Engine (M1 → M2 → M3)
                   </div>
                   <div className="grid grid-cols-2 gap-2 font-mono tabular-nums text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
-                    <div>M1 High: ₹{selectedSetup.m1High ?? '--'}</div>
-                    <div>M1 Low: ₹{selectedSetup.m1Low ?? '--'}</div>
-                    <div>M2 High: ₹{selectedSetup.m2High ?? '--'}</div>
-                    <div>M2 Low: ₹{selectedSetup.m2Low ?? '--'}</div>
+                    <div>M1 High: {formatAssetPrice(selectedSetup.m1High, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
+                    <div>M1 Low: {formatAssetPrice(selectedSetup.m1Low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
+                    <div>M2 High: {formatAssetPrice(selectedSetup.m2High, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
+                    <div>M2 Low: {formatAssetPrice(selectedSetup.m2Low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
                     <div>Sweep: {selectedSetup.sweepType}</div>
                     <div>Reclaim: {selectedSetup.reclaimed ? 'YES' : 'NO'}</div>
                   </div>
@@ -2543,7 +2970,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     Layer 2 · SMC & ICT 11-Module Check ({selectedSetup.entryTimeframe})
                   </div>
                   <div className="space-y-1.5 font-mono tabular-nums text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
-                    <div>CISD: {selectedSetup.cisdConfirmed ? `Confirmed @ ₹${selectedSetup.cisdLevel}` : 'Pending'}</div>
+                    <div>CISD: {selectedSetup.cisdConfirmed ? `Confirmed @ ${formatAssetPrice(selectedSetup.cisdLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}` : 'Pending'}</div>
                     <div>CHoCH / BOS: {selectedSetup.chochConfirmed ? 'CHoCH✓' : 'CHoCH–'} / {selectedSetup.bosConfirmed ? 'BOS✓' : 'BOS–'}</div>
                     <div>
                       Displacement:{' '}
@@ -2559,35 +2986,35 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     <div>
                       FVG Zone:{' '}
                       {selectedSetup.fvgLow !== null && selectedSetup.fvgHigh !== null
-                        ? `₹${selectedSetup.fvgLow} – ₹${selectedSetup.fvgHigh}`
+                        ? `${formatAssetPrice(selectedSetup.fvgLow, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.fvgHigh, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'Not Formed'}
                     </div>
                     <div>
                       IFVG Zone:{' '}
                       {selectedSetup.ifvgLow !== null && selectedSetup.ifvgHigh !== null
-                        ? `₹${selectedSetup.ifvgLow} – ₹${selectedSetup.ifvgHigh}`
+                        ? `${formatAssetPrice(selectedSetup.ifvgLow, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.ifvgHigh, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'None'}
                     </div>
                     <div>
                       Order Block (OB):{' '}
                       {selectedSetup.obZone
-                        ? `₹${roundToTick(selectedSetup.obZone.low, selectedSetup.tickSize)} – ₹${roundToTick(selectedSetup.obZone.high, selectedSetup.tickSize)}`
+                        ? `${formatAssetPrice(selectedSetup.obZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.obZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'None'}
                     </div>
                     <div>
                       Breaker Block (BOB):{' '}
                       {selectedSetup.bobZone
-                        ? `₹${roundToTick(selectedSetup.bobZone.low, selectedSetup.tickSize)} – ₹${roundToTick(selectedSetup.bobZone.high, selectedSetup.tickSize)}`
+                        ? `${formatAssetPrice(selectedSetup.bobZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.bobZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'None'}
                     </div>
                     <div>
                       HTF Demand / Supply:{' '}
                       {selectedSetup.demandZone
-                        ? `D ₹${roundToTick(selectedSetup.demandZone.low, selectedSetup.tickSize)}`
+                        ? `D ${formatAssetPrice(selectedSetup.demandZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'D --'}{' '}
                       /{' '}
                       {selectedSetup.supplyZone
-                        ? `S ₹${roundToTick(selectedSetup.supplyZone.high, selectedSetup.tickSize)}`
+                        ? `S ${formatAssetPrice(selectedSetup.supplyZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'S --'}{' '}
                       ({selectedSetup.sdAligned ? 'Aligned✓' : 'Neutral'})
                     </div>
@@ -2712,25 +3139,29 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                     <div>
                       <span className="text-slate-500 block text-[10px]">Planned Entry (Midpoint)</span>
                       <strong className="text-amber-700 dark:text-amber-300">
-                        {selectedSetup.plannedEntry !== null ? `₹${selectedSetup.plannedEntry}` : '--'}
+                        {formatAssetPrice(selectedSetup.plannedEntry, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}
                       </strong>
                     </div>
                     <div>
                       <span className="text-slate-500 block text-[10px]">Confirmed Entry</span>
                       <strong className="text-emerald-700 dark:text-emerald-400">
-                        {selectedSetup.confirmedEntry !== null ? `₹${selectedSetup.confirmedEntry}` : 'Retest Pending'}
+                        {selectedSetup.confirmedEntry !== null
+                          ? formatAssetPrice(selectedSetup.confirmedEntry, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)
+                          : 'Retest Pending'}
                       </strong>
                     </div>
                     <div>
                       <span className="text-slate-500 block text-[10px]">SL (M2 + ATR Buffer)</span>
                       <strong className="text-rose-700 dark:text-rose-400">
-                        {selectedSetup.stopLoss !== null ? `₹${selectedSetup.stopLoss}` : '--'}
+                        {formatAssetPrice(selectedSetup.stopLoss, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}
                       </strong>
                     </div>
                     <div>
                       <span className="text-slate-500 block text-[10px]">Target 1 (2R) / T2 (3R)</span>
                       <strong className="text-emerald-700 dark:text-emerald-400">
-                        {selectedSetup.target1_2R !== null ? `₹${selectedSetup.target1_2R} / ₹${selectedSetup.target2_3R}` : '--'}
+                        {selectedSetup.target1_2R !== null
+                          ? `${formatAssetPrice(selectedSetup.target1_2R, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} / ${formatAssetPrice(selectedSetup.target2_3R, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                          : '--'}
                       </strong>
                     </div>
                   </div>
@@ -2775,8 +3206,10 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       const bars = getEntryBarsForSetup(selectedSetup);
                       const chartImageBase64 =
                         bars.length > 0 ? renderSetupChartDataUrl(selectedSetup, bars) : undefined;
+                      const pf = (v: number | null | undefined) =>
+                        formatAssetPrice(v, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize);
                       sendTelegramAlert(
-                        `<b>${selectedSetup.status}</b> ${selectedSetup.shortCode} (${selectedSetup.pairLabel}) · Score: ${selectedSetup.setupScore}/100 (${selectedSetup.setupTier})\nPlanned Entry: ₹${selectedSetup.plannedEntry ?? '--'} | SL: ₹${selectedSetup.stopLoss ?? '--'}\nT1 (2R): ₹${selectedSetup.target1_2R ?? '--'} | T2 (3R): ₹${selectedSetup.target2_3R ?? '--'}${ocTxt}`,
+                        `<b>${selectedSetup.status}</b> ${selectedSetup.shortCode} (${selectedSetup.pairLabel}) · Score: ${selectedSetup.setupScore}/100 (${selectedSetup.setupTier})\nPlanned Entry: ${pf(selectedSetup.plannedEntry)} | SL: ${pf(selectedSetup.stopLoss)}\nT1 (2R): ${pf(selectedSetup.target1_2R)} | T2 (3R): ${pf(selectedSetup.target2_3R)}${ocTxt}`,
                         false,
                         { chartImageBase64 }
                       );
@@ -2816,6 +3249,556 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   >
                     <span>wa.me</span>
                   </a>
+                </div>
+              </aside>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 1B: DEDICATED GLOBAL 11 PANEL (LIVE STREAMING + EXACT CSIF 5.0 STRATEGY) */}
+      {activeTab === 'global' && (
+        <div className="space-y-5">
+          {globalScanError && (
+            <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+              <AlertCircle size={15} />
+              <span>{globalScanError}</span>
+            </div>
+          )}
+
+          {/* Live 11-Asset Streaming Strip (Binance WS + Bybit WS + 2s Live Ticks) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <Globe size={15} className="text-emerald-500" />
+                <span className="font-bold text-slate-900 dark:text-white">
+                  Global 11 Live Stream (CSIF 5.0 · M1→M2→M3 · CISD · FVG/OB · 5 MTF Pairs)
+                </span>
+              </div>
+              <div className="flex items-center gap-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
+                  {Object.values(globalLiveTicks).filter((t) => t.isLive).length}/11 Live Streaming
+                </span>
+                <span>· Last Tick: {liveTickAt}</span>
+                {searchQuery && (
+                  <button
+                    onClick={() => setSearchQuery('')}
+                    className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-sans"
+                  >
+                    Show All ({GLOBAL_11_UNIVERSE.length})
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-6 gap-2.5">
+              {GLOBAL_11_UNIVERSE.map((item) => {
+                const tick = globalLiveTicks[item.symbol];
+                const fallbackPrice = globalResults.find((r) => r.symbol === item.symbol)?.ltp ?? 0;
+                const price = tick?.price && tick.price > 0 ? tick.price : fallbackPrice;
+                const chgPct = tick?.changePercent ?? 0;
+                const dir = tick?.direction ?? 'FLAT';
+                const activeSearch = searchQuery.trim().toUpperCase() === item.symbol.toUpperCase();
+                return (
+                  <button
+                    key={item.symbol}
+                    onClick={() => setSearchQuery(activeSearch ? '' : item.symbol)}
+                    className={`p-2.5 rounded-lg border text-left transition-colors ${
+                      activeSearch
+                        ? 'bg-emerald-500/10 border-emerald-500/60'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-mono font-bold text-xs text-slate-900 dark:text-white truncate">
+                        {item.symbol}
+                      </span>
+                      <span className={`text-[10px] font-mono font-semibold ${tick?.isLive ? 'text-emerald-500' : 'text-amber-500'}`}>
+                        {tick?.source.includes('_WS_') ? 'WS LIVE' : tick?.isLive ? 'LIVE' : 'CLOSED'}
+                      </span>
+                    </div>
+                    <div
+                      className={`mt-1 font-mono font-bold text-sm tabular-nums ${
+                        dir === 'UP'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : dir === 'DOWN'
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-slate-900 dark:text-white'
+                      }`}
+                    >
+                      {dir === 'UP' ? '▲ ' : dir === 'DOWN' ? '▼ ' : ''}
+                      {price > 0 ? formatAssetPrice(price, item.symbol, 'GLOBAL') : '--'}
+                    </div>
+                    <div className="mt-0.5 flex items-center justify-between text-[10px] font-mono tabular-nums">
+                      <span className="text-slate-500 truncate">{item.sector}</span>
+                      <span className={chgPct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                        {chgPct >= 0 ? '+' : ''}{chgPct.toFixed(2)}%
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* 5 Global KPI Cards */}
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-slate-500 dark:text-slate-400">Global Evaluations</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
+                {globalKpis.total}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-emerald-700 dark:text-emerald-400">Retest Confirmed (BUY/SELL)</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400 mt-1">
+                {globalKpis.confirmed}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-amber-700 dark:text-amber-400">FVG Formed · Retest Pending</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400 mt-1">
+                {globalKpis.fvgPending}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-sky-700 dark:text-sky-400">CISD / FVG Wait</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-sky-700 dark:text-sky-400 mt-1">
+                {globalKpis.cisdOrFvgWait}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-rose-700 dark:text-rose-400">Rejected (Double Sweep / Inv.)</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-rose-700 dark:text-rose-400 mt-1">
+                {globalKpis.rejected}
+              </div>
+            </div>
+          </div>
+
+          {/* Search & Status Filters for Global 11 */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="relative">
+                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter global symbol..."
+                  className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                />
+              </div>
+              <select
+                value={pairFilter}
+                onChange={(e) => setPairFilter(e.target.value as any)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="ALL">All 5 MTF Pairs</option>
+                {APPROVED_MTF_PAIRS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as any)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="ALL">All 9 Stages</option>
+                <option value="BUY">BUY (Retest Confirmed)</option>
+                <option value="SELL">SELL (Retest Confirmed)</option>
+                <option value="FVG FORMED – RETEST PENDING">FVG FORMED – RETEST PENDING</option>
+                <option value="WAIT – FVG NOT FORMED">WAIT – FVG NOT FORMED</option>
+                <option value="WAIT – CISD PENDING">WAIT – CISD PENDING</option>
+                <option value="WAIT – RECLAIM">WAIT – RECLAIM</option>
+                <option value="WAIT – SWEEP">WAIT – SWEEP</option>
+                <option value="WAIT – CRT HISTORY">WAIT – CRT HISTORY</option>
+                <option value="REJECTED">REJECTED</option>
+              </select>
+              <select
+                value={tierFilter}
+                onChange={(e) => setTierFilter(e.target.value as any)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="ALL">All Score Tiers</option>
+                <option value="A+ Setup">A+ Setup (80–100)</option>
+                <option value="A Setup">A Setup (70–79)</option>
+                <option value="Watchlist">Watchlist (60–69)</option>
+                <option value="Reject / Wait">Reject / Wait (&lt;60)</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              <span>Showing {filteredGlobalResults.length} Global setups · A+ (80+): {globalKpis.aPlusSetups}</span>
+              <button
+                onClick={() => downloadTradingViewWatchlist(filteredGlobalResults, 'algos5_global11_tv')}
+                disabled={filteredGlobalResults.length === 0}
+                className="px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-sans font-semibold text-[11px] hover:bg-sky-500/20 disabled:opacity-40 flex items-center gap-1"
+              >
+                <ExternalLink size={12} />
+                <span>TV Watchlist (.txt)</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Global 11 CSIF Scanner Grid + Setup Inspector */}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+            <div className={`${selectedSetup ? 'xl:col-span-8' : 'xl:col-span-12'} bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden`}>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      <th className="py-3 px-4">Instrument</th>
+                      <th className="py-3 px-3">CRT → Entry</th>
+                      <th className="py-3 px-3">Stage / SMC Confluence</th>
+                      <th className="py-3 px-3 text-center">Score</th>
+                      <th className="py-3 px-3 text-right">Live Price</th>
+                      <th className="py-3 px-3 text-right">Entry (Plan / Conf)</th>
+                      <th className="py-3 px-3 text-right">SL (ATR Buf)</th>
+                      <th className="py-3 px-3 text-right">T1 (2R) / T2 (3R)</th>
+                      <th className="py-3 px-3">Conditions &amp; Kya Karna Hai</th>
+                      <th className="py-3 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                    {isScanningGlobal && globalResults.length === 0 ? (
+                      Array.from({ length: 6 }).map((_, i) => (
+                        <tr key={i} className="animate-pulse">
+                          <td colSpan={10} className="py-4 px-4">
+                            <div className="h-4 bg-slate-200 dark:bg-slate-800 rounded w-full" />
+                          </td>
+                        </tr>
+                      ))
+                    ) : filteredGlobalResults.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="py-12 px-4 text-center text-slate-500 dark:text-slate-400">
+                          <p className="font-medium text-sm">Koi matching Global setup nahi mila.</p>
+                          <p className="text-xs mt-1">
+                            Filters reset karein ya "Scan Global 11 (CSIF)" click karein.
+                          </p>
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredGlobalResults.slice(0, 120).map((row) => {
+                        const isSaved = watchlistIds.has(row.id);
+                        const isSelected = selectedSetup?.id === row.id;
+                        const plan = getSetupActionPlan(row);
+                        const gTick = globalLiveTicks[row.symbol];
+                        const lTick = ltpTicks[row.symbol];
+                        const dir = gTick?.direction ?? lTick?.dir;
+                        const pct = gTick?.changePercent ?? lTick?.changePct;
+                        return (
+                          <tr
+                            key={row.id}
+                            onClick={() => setSelectedSetup(row)}
+                            className={`cursor-pointer transition-colors ${
+                              isSelected
+                                ? 'bg-slate-100 dark:bg-slate-800/80'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                            }`}
+                          >
+                            <td className="py-3 px-4">
+                              <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                                <span>{row.shortCode}</span>
+                                {row.direction === 'BULLISH' && (
+                                  <TrendingUp size={13} className="text-emerald-600 dark:text-emerald-400" />
+                                )}
+                                {row.direction === 'BEARISH' && (
+                                  <TrendingDown size={13} className="text-rose-600 dark:text-rose-400" />
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[150px]">
+                                {row.sector}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                              <div>{row.crtTimeframe} → {row.entryTimeframe}</div>
+                              <div className="text-[10px] text-slate-500">
+                                {row.entryModelMatched !== 'NONE' ? row.entryModelMatched : row.sweepType} · {row.locationZone}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 whitespace-nowrap">
+                              <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-semibold ${statusTone(row.status)}`}>
+                                {row.status}
+                              </span>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-mono">
+                                {row.cisdConfirmed ? 'CISD✓' : 'CISD·'} {row.chochConfirmed ? 'CHoCH✓' : ''} {row.bosConfirmed ? 'BOS✓' : ''} {row.displacementConfirmed ? 'Disp✓' : ''}
+                                {row.direction !== 'NEUTRAL' && (
+                                  <span
+                                    className={
+                                      row.moneyFlowAligned
+                                        ? 'text-emerald-600 dark:text-emerald-400 ml-1 font-semibold'
+                                        : row.moneyFlowBias === 'NEUTRAL'
+                                        ? 'text-slate-400 ml-1'
+                                        : 'text-amber-600 dark:text-amber-400 ml-1 font-semibold'
+                                    }
+                                  >
+                                    · {row.moneyFlowBias === 'ACCUMULATION' ? 'INFLOW↑' : row.moneyFlowBias === 'DISTRIBUTION' ? 'OUTFLOW↓' : 'MF·'}
+                                    {row.moneyFlowAligned ? '✓' : row.moneyFlowBias !== 'NEUTRAL' ? '⚠' : ''}
+                                  </span>
+                                )}
+                              </div>
+                              {row.rejectionReason && (
+                                <div className="text-[10px] text-rose-600 dark:text-rose-400 mt-0.5">
+                                  {row.rejectionReason}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-center whitespace-nowrap">
+                              <div className="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                                {row.setupScore}/100
+                              </div>
+                              <span className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium ${tierTone(row.setupTier)}`}>
+                                {row.setupTier}
+                              </span>
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              <div
+                                className={`font-semibold transition-colors ${
+                                  dir === 'UP'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : dir === 'DOWN'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-slate-900 dark:text-white'
+                                }`}
+                              >
+                                {dir === 'UP' ? '▲ ' : dir === 'DOWN' ? '▼ ' : ''}
+                                {formatAssetPrice(row.ltp, row.symbol, row.exchange, row.tickSize)}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                {typeof pct === 'number' ? (
+                                  <span className={pct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                                    {pct >= 0 ? '+' : ''}{pct.toFixed(2)}%
+                                  </span>
+                                ) : (
+                                  <>Tick {row.tickSize}</>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              {row.confirmedEntry !== null ? (
+                                <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                  Conf: {formatAssetPrice(row.confirmedEntry, row.symbol, row.exchange, row.tickSize)}
+                                </div>
+                              ) : row.plannedEntry !== null ? (
+                                <div className="font-semibold text-amber-700 dark:text-amber-300">
+                                  Plan: {formatAssetPrice(row.plannedEntry, row.symbol, row.exchange, row.tickSize)}
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">--</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap text-rose-700 dark:text-rose-400">
+                              {row.stopLoss !== null ? formatAssetPrice(row.stopLoss, row.symbol, row.exchange, row.tickSize) : '--'}
+                            </td>
+                            <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                              {row.target1_2R !== null && row.target2_3R !== null ? (
+                                <>
+                                  <div className="text-emerald-700 dark:text-emerald-400">
+                                    2R: {formatAssetPrice(row.target1_2R, row.symbol, row.exchange, row.tickSize)}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500">
+                                    3R: {formatAssetPrice(row.target2_3R, row.symbol, row.exchange, row.tickSize)}
+                                  </div>
+                                </>
+                              ) : (
+                                <span className="text-slate-400">--</span>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 min-w-[230px] max-w-[300px]">
+                              <div className={`font-semibold text-[11px] leading-snug ${plan.tone}`}>
+                                {plan.headline}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300 mt-0.5 truncate">
+                                {plan.conditions}
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                                {plan.guidance}
+                              </div>
+                            </td>
+                            <td
+                              className="py-3 px-4 text-right whitespace-nowrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex items-center gap-1.5">
+                                <a
+                                  href={getTradingViewChartUrl(row, 'ENTRY')}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={`px-2 py-1 rounded text-[11px] font-semibold inline-flex items-center gap-1 border transition-colors ${
+                                    row.status === 'BUY' || row.status === 'SELL' || row.status === 'FVG FORMED – RETEST PENDING'
+                                      ? 'bg-sky-600 hover:bg-sky-500 text-white border-sky-500'
+                                      : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  <span>TV</span>
+                                  <ExternalLink size={11} />
+                                </a>
+                                <button
+                                  onClick={() => toggleWatchlist(row)}
+                                  className={`p-1.5 rounded border transition-colors ${
+                                    isSaved
+                                      ? 'bg-emerald-600/15 border-emerald-500/40 text-emerald-600 dark:text-emerald-400'
+                                      : 'border-slate-300 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-white'
+                                  }`}
+                                >
+                                  {isSaved ? <BookmarkCheck size={14} /> : <Bookmark size={14} />}
+                                </button>
+                                {(row.plannedEntry !== null || row.confirmedEntry !== null) && (
+                                  <button
+                                    onClick={() => openPaperTrade(row)}
+                                    className="px-2.5 py-1 rounded bg-slate-900 dark:bg-slate-800 hover:bg-slate-700 text-white text-[11px] font-medium"
+                                  >
+                                    Paper
+                                  </button>
+                                )}
+                                <ChevronRight size={14} className="text-slate-400" />
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Global Setup Inspector */}
+            {selectedSetup && (
+              <aside className="xl:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                      {selectedSetup.shortCode} · {selectedSetup.pairLabel}
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {selectedSetup.name} · Tick {selectedSetup.tickSize} · ATR {formatAssetPrice(selectedSetup.atr, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setSelectedSetup(null)}
+                    className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`inline-block px-2.5 py-1 rounded text-xs font-semibold ${statusTone(selectedSetup.status)}`}>
+                    {selectedSetup.status}
+                  </span>
+                  <span className={`inline-block px-2.5 py-1 rounded text-xs font-mono font-bold ${tierTone(selectedSetup.setupTier)}`}>
+                    {selectedSetup.setupScore}/100 · {selectedSetup.setupTier}
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  <SetupChartPreview setup={selectedSetup} bars={getEntryBarsForSetup(selectedSetup)} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={getTradingViewChartUrl(selectedSetup, 'ENTRY')}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <ExternalLink size={13} />
+                      <span>Open TradingView ({selectedSetup.entryTimeframe})</span>
+                    </a>
+                    <button
+                      onClick={() => copyPineSetupLevels(selectedSetup)}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+                    >
+                      <Copy size={12} />
+                      <span>Pine Levels</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <div className="font-semibold text-slate-900 dark:text-slate-200">
+                    Layer 1 · CRT Engine (M1 → M2 → M3)
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 font-mono tabular-nums text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                    <div>M1 High: {formatAssetPrice(selectedSetup.m1High, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
+                    <div>M1 Low: {formatAssetPrice(selectedSetup.m1Low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
+                    <div>M2 High: {formatAssetPrice(selectedSetup.m2High, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
+                    <div>M2 Low: {formatAssetPrice(selectedSetup.m2Low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}</div>
+                    <div>Sweep: {selectedSetup.sweepType}</div>
+                    <div>Reclaim: {selectedSetup.reclaimed ? 'YES' : 'NO'}</div>
+                  </div>
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <div className="font-semibold text-slate-900 dark:text-slate-200">
+                    Layer 2 · SMC & ICT Modules ({selectedSetup.entryTimeframe})
+                  </div>
+                  <div className="space-y-1.5 font-mono tabular-nums text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                    <div>CISD: {selectedSetup.cisdConfirmed ? `Confirmed @ ${formatAssetPrice(selectedSetup.cisdLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}` : 'Pending'}</div>
+                    <div>CHoCH / BOS: {selectedSetup.chochConfirmed ? 'CHoCH✓' : 'CHoCH–'} / {selectedSetup.bosConfirmed ? 'BOS✓' : 'BOS–'}</div>
+                    <div>Displacement: {selectedSetup.displacementConfirmed ? `YES (${selectedSetup.displacementRatio}x ATR)` : 'NO'}</div>
+                    <div>Location: {selectedSetup.locationZone} ({selectedSetup.premiumDiscountAligned ? 'Aligned✓' : 'Unaligned'})</div>
+                    <div>Money Flow: {selectedSetup.moneyFlowBias} · CMF {selectedSetup.cmfValue} · MFI {selectedSetup.mfiValue}</div>
+                    <div>
+                      FVG Zone:{' '}
+                      {selectedSetup.fvgLow !== null && selectedSetup.fvgHigh !== null
+                        ? `${formatAssetPrice(selectedSetup.fvgLow, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.fvgHigh, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'Not Formed'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2 text-xs">
+                  <div className="font-semibold text-slate-900 dark:text-slate-200">
+                    Layer 3 · Risk Plan & Score
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 font-mono tabular-nums bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                    <div>
+                      <span className="text-slate-500 block text-[10px]">Planned Entry</span>
+                      <strong className="text-amber-700 dark:text-amber-300">
+                        {formatAssetPrice(selectedSetup.plannedEntry, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block text-[10px]">Confirmed Entry</span>
+                      <strong className="text-emerald-700 dark:text-emerald-400">
+                        {selectedSetup.confirmedEntry !== null
+                          ? formatAssetPrice(selectedSetup.confirmedEntry, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)
+                          : 'Retest Pending'}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block text-[10px]">Stop Loss</span>
+                      <strong className="text-rose-700 dark:text-rose-400">
+                        {formatAssetPrice(selectedSetup.stopLoss, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block text-[10px]">T1 (2R) / T2 (3R)</span>
+                      <strong className="text-emerald-700 dark:text-emerald-400">
+                        {selectedSetup.target1_2R !== null
+                          ? `${formatAssetPrice(selectedSetup.target1_2R, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} / ${formatAssetPrice(selectedSetup.target2_3R, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                          : '--'}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    onClick={() => toggleWatchlist(selectedSetup)}
+                    className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    {watchlistIds.has(selectedSetup.id) ? 'Remove Watchlist' : 'Save to Watchlist'}
+                  </button>
+                  {(selectedSetup.plannedEntry !== null || selectedSetup.confirmedEntry !== null) && (
+                    <button
+                      onClick={() => openPaperTrade(selectedSetup)}
+                      className="flex-1 px-3 py-2 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-xs font-semibold hover:bg-slate-800 dark:hover:bg-emerald-500"
+                    >
+                      Paper Trade (24/7)
+                    </button>
+                  )}
                 </div>
               </aside>
             )}
@@ -2901,15 +3884,21 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                           {w.status}
                         </span>
                       </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums">₹{w.ltp}</td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums">
-                        {w.confirmedEntry ?? w.plannedEntry ? `₹${w.confirmedEntry ?? w.plannedEntry}` : '--'}
+                        {formatAssetPrice(w.ltp, w.symbol, w.exchange, w.tickSize)}
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono tabular-nums">
+                        {w.confirmedEntry ?? w.plannedEntry
+                          ? formatAssetPrice(w.confirmedEntry ?? w.plannedEntry, w.symbol, w.exchange, w.tickSize)
+                          : '--'}
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400">
-                        {w.stopLoss ? `₹${w.stopLoss}` : '--'}
+                        {w.stopLoss ? formatAssetPrice(w.stopLoss, w.symbol, w.exchange, w.tickSize) : '--'}
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                        {w.target1_2R && w.target2_3R ? `₹${w.target1_2R} / ₹${w.target2_3R}` : '--'}
+                        {w.target1_2R && w.target2_3R
+                          ? `${formatAssetPrice(w.target1_2R, w.symbol, w.exchange, w.tickSize)} / ${formatAssetPrice(w.target2_3R, w.symbol, w.exchange, w.tickSize)}`
+                          : '--'}
                       </td>
                       <td className="py-3 px-3 text-right space-x-2">
                         <a
@@ -2952,7 +3941,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 5-Pair Multi-Timeframe Backtest & Performance Analysis
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Teeno universes par sabhi 5 Approved CRT → Entry Pairs ki alag-alag historical win rate, 2R/3R expectancy aur profit factor audit karta hai.
+                Sabhi universes (Indices, NSE, BSE aur Global 11) par sabhi 5 Approved CRT → Entry Pairs ki alag-alag historical win rate, 2R/3R expectancy aur profit factor audit karta hai.
               </p>
             </div>
             <button
@@ -3099,9 +4088,9 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                         </td>
                         <td className="py-2.5 px-3 font-sans">{t.pairLabel}</td>
                         <td className="py-2.5 px-3">{t.entryModel} · {t.direction}</td>
-                        <td className="py-2.5 px-3 text-right">₹{t.entry}</td>
-                        <td className="py-2.5 px-3 text-right text-rose-600 dark:text-rose-400">₹{t.stopLoss}</td>
-                        <td className="py-2.5 px-3 text-right">₹{t.exitPrice}</td>
+                        <td className="py-2.5 px-3 text-right">{formatAssetPrice(t.entry, t.symbol)}</td>
+                        <td className="py-2.5 px-3 text-right text-rose-600 dark:text-rose-400">{formatAssetPrice(t.stopLoss, t.symbol)}</td>
+                        <td className="py-2.5 px-3 text-right">{formatAssetPrice(t.exitPrice, t.symbol)}</td>
                         <td className={`py-2.5 px-4 text-right font-semibold ${t.rMultiple > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {t.outcome} ({t.rMultiple > 0 ? `+${t.rMultiple}R` : `${t.rMultiple}R`})
                         </td>
@@ -3124,7 +4113,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 Paper Trading Ledger (Research Only · No Auto Broker Order)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Trading Hours Lock: {marketHours.isOpen ? 'Market Open — Paper Trades Active' : `${marketHours.statusText} — Naye Paper Trades Band Hain`}
+                Indian Markets: {marketHours.isOpen ? 'Market Open — Active' : `${marketHours.statusText} (Band)`} · Global 11 Paper Trades: 24/7 Live Active
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3">
@@ -3163,7 +4152,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               <Clock size={24} className="mx-auto mb-2 opacity-60" />
               <p className="text-sm font-medium">Abhi koi Paper Trade record nahi hai.</p>
               <p className="text-xs mt-1">
-                Market hours (09:15–15:15 IST) me Fusion Scanner se kisi bhi Planned/Confirmed setup par "Paper" click karein.
+                Fusion Scanner ya Global 11 tab se kisi bhi Planned/Confirmed setup par "Paper" click karein.
               </p>
             </div>
           ) : (
@@ -3183,39 +4172,43 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
-                  {paperTrades.map((pt) => (
-                    <tr key={pt.id}>
-                      <td className="py-3 px-3 font-sans">
-                        <div className="font-semibold text-slate-900 dark:text-white">{pt.shortCode}</div>
-                        <div className="text-[11px] text-slate-500">{pt.pairLabel}</div>
-                      </td>
-                      <td className="py-3 px-3">
-                        {pt.side} · {pt.entryModel}
-                      </td>
-                      <td className="py-3 px-3 text-right">{pt.quantity}</td>
-                      <td className="py-3 px-3 text-right">₹{pt.entry}</td>
-                      <td className="py-3 px-3 text-right">₹{pt.ltp}</td>
-                      <td className="py-3 px-3 text-right text-rose-600 dark:text-rose-400">₹{pt.stopLoss}</td>
-                      <td className="py-3 px-3 text-right text-emerald-700 dark:text-emerald-400">
-                        ₹{pt.target1_2R} / ₹{pt.target2_3R}
-                      </td>
-                      <td className={`py-3 px-3 text-right font-semibold ${pt.realizedPnl >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                        {pt.realizedPnl >= 0 ? '+' : ''}₹{pt.realizedPnl} ({pt.rMultiple}R)
-                      </td>
-                      <td className="py-3 px-3 text-right">
-                        {pt.status === 'OPEN' ? (
-                          <button
-                            onClick={() => closePaperTrade(pt.id)}
-                            className="px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] font-sans font-medium"
-                          >
-                            Square Off
-                          </button>
-                        ) : (
-                          <span className="text-slate-500">{pt.status}</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {paperTrades.map((pt) => {
+                    const isGl = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
+                    const pnlSym = isGl ? '$' : '₹';
+                    return (
+                      <tr key={pt.id}>
+                        <td className="py-3 px-3 font-sans">
+                          <div className="font-semibold text-slate-900 dark:text-white">{pt.shortCode}</div>
+                          <div className="text-[11px] text-slate-500">{pt.pairLabel}</div>
+                        </td>
+                        <td className="py-3 px-3">
+                          {pt.side} · {pt.entryModel}
+                        </td>
+                        <td className="py-3 px-3 text-right">{pt.quantity}</td>
+                        <td className="py-3 px-3 text-right">{formatAssetPrice(pt.entry, pt.symbol)}</td>
+                        <td className="py-3 px-3 text-right">{formatAssetPrice(pt.ltp, pt.symbol)}</td>
+                        <td className="py-3 px-3 text-right text-rose-600 dark:text-rose-400">{formatAssetPrice(pt.stopLoss, pt.symbol)}</td>
+                        <td className="py-3 px-3 text-right text-emerald-700 dark:text-emerald-400">
+                          {formatAssetPrice(pt.target1_2R, pt.symbol)} / {formatAssetPrice(pt.target2_3R, pt.symbol)}
+                        </td>
+                        <td className={`py-3 px-3 text-right font-semibold ${pt.realizedPnl >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {pt.realizedPnl >= 0 ? '+' : ''}{pnlSym}{pt.realizedPnl} ({pt.rMultiple}R)
+                        </td>
+                        <td className="py-3 px-3 text-right">
+                          {pt.status === 'OPEN' ? (
+                            <button
+                              onClick={() => closePaperTrade(pt.id)}
+                              className="px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] font-sans font-medium"
+                            >
+                              Square Off
+                            </button>
+                          ) : (
+                            <span className="text-slate-500">{pt.status}</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

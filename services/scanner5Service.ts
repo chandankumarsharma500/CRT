@@ -13,7 +13,7 @@ export interface UniverseItem {
   shortCode: string;
   name: string;
   sector: string;
-  exchange: 'NSE' | 'BSE' | 'US' | 'INDEX' | 'COMMODITY';
+  exchange: 'NSE' | 'BSE' | 'US' | 'INDEX' | 'COMMODITY' | 'GLOBAL';
 }
 
 export const US_UNIVERSE: UniverseItem[] = [
