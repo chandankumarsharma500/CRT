@@ -166,31 +166,57 @@ export const yahooFinanceService = {
     return quoteCache[key]?.price ?? quoteCache['nifty']?.price ?? 25897.60;
   },
 
+  isBrokerFeedSource(source?: string): boolean {
+    if (!source) return false;
+    const s = source.toUpperCase();
+    return s.includes('DHAN') || s.includes('UPSTOX') || s.includes('ZERODHA') || s.includes('ANGEL') || s.includes('BROKER_FEED') || s.includes('(WS LIVE)') || s.includes('(REST LIVE)');
+  },
+
+  hasFreshBrokerFeed(id: string): boolean {
+    const q = quoteCache[id];
+    if (!q || !this.isBrokerFeedSource(q.source)) return false;
+    return Date.now() - q.timestamp < 25000;
+  },
+
+  clearBrokerQuotes() {
+    let changed = false;
+    for (const [id, q] of Object.entries(quoteCache)) {
+      if (this.isBrokerFeedSource(q.source)) {
+        quoteCache[id] = { ...q, source: 'YAHOO_FINANCE_FALLBACK' };
+        changed = true;
+      }
+    }
+    if (changed) notifyListeners();
+    this.fetchRealQuotesInBackground(undefined, true).catch(() => {});
+  },
+
   /**
    * Directly inject or override quote data from active connected broker feed
    */
   injectBrokerQuote(id: string, quote: Partial<YahooQuote> & { price: number; name?: string }) {
     const existing = quoteCache[id];
     const prev = existing ? existing.price : quote.price;
-    const price = quote.price;
+    const price = Number(quote.price.toFixed(2));
     const change = quote.change !== undefined ? quote.change : Number((price - prev).toFixed(2));
     const changePercent = quote.changePercent !== undefined ? quote.changePercent : (prev > 0 ? Number(((change / prev) * 100).toFixed(2)) : 0);
+    const direction: 'UP' | 'DOWN' | 'EQUAL' =
+      price > prev ? 'UP' : price < prev ? 'DOWN' : (change >= 0 ? 'UP' : 'DOWN');
 
     quoteCache[id] = {
       id,
       symbol: existing?.symbol || id.toUpperCase(),
       name: quote.name || existing?.name || id.toUpperCase(),
-      price: Number(price.toFixed(2)),
+      price,
       change: Number(change.toFixed(2)),
       changePercent: Number(changePercent.toFixed(2)),
-      high: quote.high || Math.max(existing?.high || price, price),
-      low: quote.low || Math.min(existing?.low || price, price),
-      open: quote.open || existing?.open || price,
-      previousClose: quote.previousClose || existing?.previousClose || prev,
-      volume: quote.volume || existing?.volume || 1000000,
+      high: quote.high && quote.high > 0 ? Number(quote.high.toFixed(2)) : Math.max(existing?.high || price, price),
+      low: quote.low && quote.low > 0 ? Number(quote.low.toFixed(2)) : Math.min(existing?.low || price, price),
+      open: quote.open && quote.open > 0 ? Number(quote.open.toFixed(2)) : (existing?.open || price),
+      previousClose: quote.previousClose && quote.previousClose > 0 ? Number(quote.previousClose.toFixed(2)) : (existing?.previousClose || prev),
+      volume: quote.volume !== undefined && quote.volume > 0 ? quote.volume : (existing?.volume || 0),
       timestamp: Date.now(),
       lastUpdated: new Date().toLocaleTimeString('en-US', { hour12: false }),
-      tickDirection: change >= 0 ? 'UP' : 'DOWN',
+      tickDirection: direction,
       source: quote.source || 'BROKER_FEED'
     };
 
@@ -236,7 +262,7 @@ export const yahooFinanceService = {
         const ticker = row?.s;
         const d = row?.d;
         const id = reverseMap[ticker];
-        if (!id || !Array.isArray(d)) continue;
+        if (!id || !Array.isArray(d) || this.hasFreshBrokerFeed(id)) continue;
         const price = Number(d[0]);
         if (!Number.isFinite(price) || price <= 0) continue;
 
@@ -322,6 +348,7 @@ export const yahooFinanceService = {
           let updatedAny = false;
           for (const [id, q] of Object.entries<any>(remoteQuotes)) {
             if (!q || typeof q.price !== 'number' || q.price <= 0) continue;
+            if (this.hasFreshBrokerFeed(id)) continue;
             const prevPrice = quoteCache[id]?.price ?? q.price;
             const direction: 'UP' | 'DOWN' | 'EQUAL' =
               q.price > prevPrice ? 'UP' : q.price < prevPrice ? 'DOWN' : (q.change >= 0 ? 'UP' : 'DOWN');
@@ -381,6 +408,7 @@ export const yahooFinanceService = {
           const data = await res.json();
           const m = data?.chart?.result?.[0]?.meta;
           if (!m || typeof m.regularMarketPrice !== 'number' || m.regularMarketPrice <= 0) return;
+          if (this.hasFreshBrokerFeed(id)) return;
 
           const price = m.regularMarketPrice;
           const prev = m.chartPreviousClose ?? m.previousClose ?? price;

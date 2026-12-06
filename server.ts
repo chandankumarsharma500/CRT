@@ -1616,9 +1616,73 @@ async function startServer() {
 
   const liveBatchQuoteCache = new Map<
     string,
-    { timestamp: number; price: number; previousClose: number; change: number; changePercent: number; marketTime: number }
+    { timestamp: number; price: number; previousClose: number; change: number; changePercent: number; marketTime: number; source?: string }
   >();
-  const LIVE_BATCH_QUOTE_TTL_MS = 2_500;
+  const LIVE_BATCH_QUOTE_TTL_MS = 2_000;
+
+  const DHAN_BATCH_INDEX_MAP: Record<string, number> = {
+    '^NSEI': 13,
+    'NIFTY': 13,
+    'NIFTY 50': 13,
+    '^NSEBANK': 25,
+    'BANKNIFTY': 25,
+    'NIFTY_FIN_SERVICE.NS': 27,
+    'FINNIFTY': 27,
+    '^NSEMDCP50': 43,
+    'MIDCPNIFTY': 43,
+    '^BSESN': 51,
+    'SENSEX': 51,
+    'BSE-BANK.BO': 52,
+    'BANKEX': 52,
+    '^NSMIDCP': 14,
+    '^CNXIT': 29,
+    '^CNXAUTO': 30,
+    '^CNXFMCG': 31,
+    '^CNXPHARMA': 32,
+    '^CNXMETAL': 33,
+  };
+
+  let dhanNseEqScripMap: Map<string, number> | null = null;
+  let dhanScripMapFetchedAt = 0;
+
+  async function getDhanNseEqScripMap(): Promise<Map<string, number>> {
+    const now = Date.now();
+    if (dhanNseEqScripMap && now - dhanScripMapFetchedAt < 12 * 3600 * 1000) {
+      return dhanNseEqScripMap;
+    }
+    const map = new Map<string, number>();
+    try {
+      const resp = await fetch('https://api.dhan.co/v2/instrument/NSE_EQ', {
+        headers: { 'User-Agent': BROWSER_USER_AGENT },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (resp.ok) {
+        const csv = await resp.text();
+        const lines = csv.split(/\r?\n/);
+        for (let i = 1; i < lines.length; i++) {
+          const line = lines[i];
+          if (!line) continue;
+          const cols = line.split(',');
+          if (cols.length < 11) continue;
+          // EXCH_ID=0, SEGMENT=1, SECURITY_ID=2, INSTRUMENT=4, UNDERLYING_SYMBOL=6, SERIES=10
+          if (cols[0] === 'NSE' && cols[4] === 'EQUITY' && cols[10] === 'EQ') {
+            const sym = cols[6]?.trim().toUpperCase();
+            const secId = Number(cols[2]);
+            if (sym && Number.isFinite(secId) && secId > 0 && !map.has(sym)) {
+              map.set(sym, secId);
+            }
+          }
+        }
+        if (map.size > 100) {
+          dhanNseEqScripMap = map;
+          dhanScripMapFetchedAt = now;
+        }
+      }
+    } catch {
+      // Fall back cleanly if scrip master CDN unreachable
+    }
+    return dhanNseEqScripMap || map;
+  }
 
   app.post('/api/quotes/batch', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -1646,14 +1710,21 @@ async function startServer() {
       }
 
       const now = Date.now();
+      const { accessToken, clientId } = resolveDhanHeaders(req);
+      const hasLiveDhan =
+        Boolean(accessToken && clientId) &&
+        !clientId.toLowerCase().includes('demo') &&
+        !clientId.toLowerCase().includes('_live_key_');
+
+      const cachePrefix = hasLiveDhan ? 'DHAN:' : 'YAHOO:';
       const quotes: Record<
         string,
-        { price: number; previousClose: number; change: number; changePercent: number; marketTime: number }
+        { price: number; previousClose: number; change: number; changePercent: number; marketTime: number; source?: string }
       > = {};
       const toFetch: string[] = [];
 
       for (const sym of cleanSymbols) {
-        const hit = liveBatchQuoteCache.get(sym);
+        const hit = liveBatchQuoteCache.get(`${cachePrefix}${sym}`);
         if (hit && now - hit.timestamp < LIVE_BATCH_QUOTE_TTL_MS) {
           quotes[sym] = {
             price: hit.price,
@@ -1661,15 +1732,114 @@ async function startServer() {
             change: hit.change,
             changePercent: hit.changePercent,
             marketTime: hit.marketTime,
+            source: hit.source,
           };
         } else {
           toFetch.push(sym);
         }
       }
 
+      let dhanResolvedCount = 0;
+
+      // 1. Broker Priority: Query DhanHQ v2 MarketFeed Quote when user has connected Dhan
+      if (hasLiveDhan && toFetch.length > 0) {
+        try {
+          const idxInstruments: number[] = [];
+          const idxSymBySecId = new Map<number, string[]>();
+          const eqInstruments: number[] = [];
+          const eqSymBySecId = new Map<number, string[]>();
+
+          const needEq = toFetch.some((s) => !DHAN_BATCH_INDEX_MAP[s] && s.endsWith('.NS'));
+          const scripMap = needEq ? await getDhanNseEqScripMap() : null;
+
+          for (const sym of toFetch) {
+            const idxId = DHAN_BATCH_INDEX_MAP[sym];
+            if (idxId) {
+              if (!idxSymBySecId.has(idxId)) idxInstruments.push(idxId);
+              idxSymBySecId.set(idxId, [...(idxSymBySecId.get(idxId) || []), sym]);
+              continue;
+            }
+            if (scripMap && sym.endsWith('.NS')) {
+              const bare = sym.replace(/\.NS$/i, '');
+              const secId = scripMap.get(bare);
+              if (secId) {
+                if (!eqSymBySecId.has(secId)) eqInstruments.push(secId);
+                eqSymBySecId.set(secId, [...(eqSymBySecId.get(secId) || []), sym]);
+              }
+            }
+          }
+
+          const instrumentsBody: Record<string, number[]> = {};
+          if (idxInstruments.length > 0) instrumentsBody.IDX_I = idxInstruments;
+          if (eqInstruments.length > 0) instrumentsBody.NSE_EQ = eqInstruments;
+
+          if (Object.keys(instrumentsBody).length > 0) {
+            const dhanResp = await fetch('https://api.dhan.co/v2/marketfeed/quote', {
+              method: 'POST',
+              headers: {
+                'access-token': accessToken,
+                'client-id': clientId,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify(instrumentsBody),
+              signal: AbortSignal.timeout(4500),
+            });
+
+            if (dhanResp.ok) {
+              const dhanJson = (await dhanResp.json()) as {
+                data?: Record<string, Record<string, { last_price?: number; net_change?: number; ohlc?: { close?: number } }>>;
+              };
+              const segData = dhanJson?.data || {};
+
+              const applySegment = (segKey: string, mapRef: Map<number, string[]>) => {
+                const segBucket = segData[segKey];
+                if (!segBucket || typeof segBucket !== 'object') return;
+                for (const [secId, syms] of mapRef.entries()) {
+                  const q = segBucket[String(secId)] || segBucket[secId as unknown as string];
+                  const price = Number(q?.last_price ?? 0);
+                  if (!Number.isFinite(price) || price <= 0) continue;
+                  const netChg = typeof q?.net_change === 'number' ? q.net_change : null;
+                  const ohlcClose = Number(q?.ohlc?.close ?? 0);
+                  const prevClose =
+                    netChg !== null
+                      ? Number((price - netChg).toFixed(2))
+                      : ohlcClose > 0
+                      ? ohlcClose
+                      : price;
+                  const change = netChg !== null ? Number(netChg.toFixed(2)) : Number((price - prevClose).toFixed(2));
+                  const changePercent = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+
+                  for (const s of syms) {
+                    const entry = {
+                      price: Number(price.toFixed(2)),
+                      previousClose: prevClose,
+                      change,
+                      changePercent,
+                      marketTime: now,
+                      source: 'DHAN_LIVE',
+                    };
+                    liveBatchQuoteCache.set(`DHAN:${s}`, { timestamp: now, ...entry });
+                    quotes[s] = entry;
+                    dhanResolvedCount++;
+                  }
+                }
+              };
+
+              applySegment('IDX_I', idxSymBySecId);
+              applySegment('NSE_EQ', eqSymBySecId);
+            }
+          }
+        } catch {
+          // Graceful fallback to Yahoo Finance for remaining unresolved symbols
+        }
+      }
+
+      // 2. Fallback: Yahoo Finance for any symbol not already resolved by connected Dhan feed
+      const remainingToFetch = toFetch.filter((sym) => !quotes[sym]);
       const CHUNK_SIZE = 10;
-      for (let i = 0; i < toFetch.length; i += CHUNK_SIZE) {
-        const chunk = toFetch.slice(i, i + CHUNK_SIZE);
+      for (let i = 0; i < remainingToFetch.length; i += CHUNK_SIZE) {
+        const chunk = remainingToFetch.slice(i, i + CHUNK_SIZE);
         await Promise.allSettled(
           chunk.map(async (sym) => {
             const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1d&_=${now}`;
@@ -1706,19 +1876,25 @@ async function startServer() {
               change: Number(change.toFixed(2)),
               changePercent: Number(changePercent.toFixed(2)),
               marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : now,
+              source: 'YAHOO_LIVE',
             };
-            liveBatchQuoteCache.set(sym, { timestamp: now, ...entry });
+            liveBatchQuoteCache.set(`YAHOO:${sym}`, { timestamp: now, ...entry });
             quotes[sym] = entry;
           })
         );
       }
 
-      if (liveBatchQuoteCache.size > 200) {
+      if (liveBatchQuoteCache.size > 300) {
         const oldest = liveBatchQuoteCache.keys().next().value;
         if (oldest) liveBatchQuoteCache.delete(oldest);
       }
 
-      res.json({ ok: true, timestamp: now, count: Object.keys(quotes).length, quotes });
+      const feedSource =
+        dhanResolvedCount > 0 || Object.values(quotes).some((q) => q.source === 'DHAN_LIVE')
+          ? 'DHAN_LIVE'
+          : 'YAHOO_LIVE';
+
+      res.json({ ok: true, feedSource, timestamp: now, count: Object.keys(quotes).length, quotes });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(500).json({ ok: false, error: message });

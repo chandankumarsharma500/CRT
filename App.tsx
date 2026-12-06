@@ -24,6 +24,7 @@ import { yahooFinanceService, YahooQuote } from './services/yahooFinanceService'
 import { ClaudeService } from './services/claudeService';
 import { marketHoursService, MarketHoursStatus } from './services/marketHoursService';
 import { brokerRegistry } from './services/brokerRegistry';
+import { getBrokerService } from './services/brokerFactory';
 
 type WorkspaceMode = 'SMC_TERMINAL' | 'SCANNER_5';
 type View = 'dashboard' | 'algos' | 'india-crt' | 'crt' | 'indices' | 'option-chain' | 'smart-money' | 'analyst' | 'lab' | 'backtest' | 'rules' | 'login';
@@ -103,7 +104,18 @@ export const App: React.FC = () => {
     localStorage.setItem('smc_theme', darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
-  // Subscribe to Yahoo Finance Live Quotes
+  // Activate global broker live stream whenever configured broker loads or switches
+  useEffect(() => {
+    const svc = getBrokerService(activeBrokerId);
+    if (svc.isConfigured()) {
+      svc.fetchLastAvailableClosingPricesViaRest().catch(() => {});
+      if (svc.getWebSocketState() === 'DISCONNECTED') {
+        svc.connectWebSocket();
+      }
+    }
+  }, [activeBrokerId]);
+
+  // Subscribe to Yahoo Finance + Broker Injected Live Quotes
   useEffect(() => {
     const unsubscribe = yahooFinanceService.subscribe((updatedQuotes) => {
       setQuotes({ ...updatedQuotes });
@@ -113,6 +125,10 @@ export const App: React.FC = () => {
 
   const handleManualYahooSync = async () => {
     setIsSyncingYahoo(true);
+    const svc = getBrokerService(activeBrokerId);
+    if (svc.isConfigured()) {
+      await svc.fetchLastAvailableClosingPricesViaRest().catch(() => {});
+    }
     await yahooFinanceService.refreshAll();
     setTimeout(() => setIsSyncingYahoo(false), 600);
   };
@@ -359,11 +375,21 @@ export const App: React.FC = () => {
             <button
               onClick={handleManualYahooSync}
               disabled={isSyncingYahoo}
-              className="px-2.5 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-[10px] font-mono font-bold flex items-center gap-1 shrink-0"
-              title="Refresh live index prices"
+              className={`px-2.5 py-1 rounded text-[10px] font-mono font-bold flex items-center gap-1 shrink-0 border ${
+                yahooFinanceService.isBrokerFeedSource(quotes['nifty']?.source)
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-500 dark:text-emerald-300'
+                  : 'bg-cyan-500/10 hover:bg-cyan-500/20 border-cyan-500/30 text-cyan-600 dark:text-cyan-400'
+              }`}
+              title={`Refresh live market prices (${quotes['nifty']?.source || 'LIVE'} · ${quotes['nifty']?.lastUpdated || '--:--:--'})`}
             >
               <RefreshCw size={11} className={isSyncingYahoo ? 'animate-spin' : ''} />
-              <span>{isSyncingYahoo ? 'SYNC' : 'LIVE'}</span>
+              <span>
+                {isSyncingYahoo
+                  ? 'SYNC'
+                  : yahooFinanceService.isBrokerFeedSource(quotes['nifty']?.source)
+                  ? `${activeBrokerId} LIVE`
+                  : 'YAHOO LIVE'}
+              </span>
             </button>
           </div>
 
@@ -441,11 +467,21 @@ export const App: React.FC = () => {
           <button
             onClick={handleManualYahooSync}
             disabled={isSyncingYahoo}
-            className="px-2.5 py-1 rounded bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-400 text-[10px] font-mono font-bold flex items-center gap-1.5 shrink-0 transition-all"
+            className={`px-2.5 py-1 rounded text-[10px] font-mono font-bold flex items-center gap-1.5 shrink-0 transition-all border ${
+              yahooFinanceService.isBrokerFeedSource(quotes['nifty']?.source)
+                ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-400'
+                : 'bg-cyan-500/10 hover:bg-cyan-500/20 border-cyan-500/30 text-cyan-400'
+            }`}
             title={`Force refresh live market quotes (${quotes['nifty']?.source || 'LIVE'} · ${quotes['nifty']?.lastUpdated || '--:--:--'})`}
           >
             <RefreshCw size={11} className={isSyncingYahoo ? 'animate-spin' : ''} />
-            <span>{isSyncingYahoo ? 'SYNCING' : 'SYNC LIVE'}</span>
+            <span>
+              {isSyncingYahoo
+                ? 'SYNCING'
+                : yahooFinanceService.isBrokerFeedSource(quotes['nifty']?.source)
+                ? `${activeBrokerId} LIVE`
+                : 'SYNC LIVE'}
+            </span>
           </button>
         </div>
 
@@ -570,8 +606,10 @@ export const App: React.FC = () => {
                   <span className="font-extrabold text-cyan-400">{executionMode}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[9px]">YAHOO FEED</span>
-                  <span className="font-extrabold text-emerald-400">SYNCED</span>
+                  <span className="text-slate-400 block text-[9px]">PRICE FEED</span>
+                  <span className="font-extrabold text-emerald-400">
+                    {yahooFinanceService.isBrokerFeedSource(quotes['nifty']?.source) ? `${activeBrokerId} LIVE` : 'YAHOO SYNC'}
+                  </span>
                 </div>
               </div>
             </div>

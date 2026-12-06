@@ -118,6 +118,7 @@ export interface BrokerClosingPrice {
   open?: number;
   high?: number;
   low?: number;
+  volume?: number;
   lastPrice: number;
   timestamp: number;
   source: 'WEBSOCKET' | 'REST_API' | 'REST_FALLBACK_CACHE';

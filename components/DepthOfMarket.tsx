@@ -38,10 +38,16 @@ interface OptionBookResponse {
   spotPrice: number;
   spotChange?: number;
   spotChangePercent?: number;
+  expiryDates?: string[];
   activeExpiry: string;
   pcr: number | null;
   totalCallOi: number;
   totalPutOi: number;
+  totalCallOiChange?: number;
+  totalPutOiChange?: number;
+  maxPain?: number | null;
+  maxCallOiStrike?: number | null;
+  maxPutOiStrike?: number | null;
   rows: OptionBookRow[];
   timestamp: number;
 }
@@ -82,13 +88,16 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
 }) => {
   const meta = INDEX_DOM_META[selectedIndexId] || INDEX_DOM_META.nifty;
   const [bookMode, setBookMode] = useState<BookViewMode>('COMBINED');
+  const [selectedExpiry, setSelectedExpiry] = useState<string>('');
+  const selectedExpiryRef = useRef<string>('');
   const [bookData, setBookData] = useState<OptionBookResponse | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string>('--');
   const [tickTape, setTickTape] = useState<TickTapeEntry[]>([]);
   const prevTickRef = useRef<{ id: string; price: number; vegaDiff: number } | null>(null);
 
   const fetchOrderBook = useCallback(
-    async (force = false) => {
+    async (force = false, expiryOverride?: string) => {
       setIsLoading(true);
       try {
         const dhanCfg = dhanService.getConfig();
@@ -97,14 +106,31 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
           headers['access-token'] = dhanCfg.accessToken;
           headers['client-id'] = dhanCfg.clientId;
         }
+        const expiryToUse = expiryOverride !== undefined ? expiryOverride : selectedExpiryRef.current;
         const resp = await fetch('/api/option-chain', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ symbol: meta.canonical, force }),
+          body: JSON.stringify({
+            symbol: meta.canonical,
+            ...(expiryToUse ? { expiry: expiryToUse } : {}),
+            force,
+          }),
         });
         if (resp.ok) {
           const json = (await resp.json()) as OptionBookResponse;
           setBookData(json);
+          if (json.activeExpiry && !expiryToUse) {
+            selectedExpiryRef.current = json.activeExpiry;
+            setSelectedExpiry(json.activeExpiry);
+          }
+          setLastSyncedAt(
+            new Date().toLocaleTimeString('en-IN', {
+              hour: '2-digit',
+              minute: '2-digit',
+              second: '2-digit',
+              hour12: false,
+            })
+          );
         }
       } catch {
         // Keep last valid snapshot if transient network glitch occurs
@@ -116,17 +142,32 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
   );
 
   useEffect(() => {
+    selectedExpiryRef.current = '';
+    setSelectedExpiry('');
     setBookData(null);
     setTickTape([]);
     prevTickRef.current = null;
-    fetchOrderBook(false);
+  }, [meta.canonical]);
 
+  useEffect(() => {
+    fetchOrderBook(true);
+
+    const ms = marketHoursService.getStatus().isOpen ? 5000 : 20000;
     const timer = setInterval(() => {
-      if (marketHoursService.getStatus().isOpen) {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         fetchOrderBook(false);
       }
-    }, 10000);
-    return () => clearInterval(timer);
+    }, ms);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        fetchOrderBook(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [fetchOrderBook]);
 
   // Real ticker stream observer leveraging Dashboard's Yahoo + Vega tick data
@@ -276,6 +317,102 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
       .sort((a, b) => Math.max(b.bidQty, b.askQty) - Math.max(a.bidQty, a.askQty))
       .slice(0, 3);
 
+    // Near-spot Option Chain Call Resistance & Put Support (ATM +/- 6 strikes)
+    const callResRow = [...enriched]
+      .filter((l) => l.strike >= atm)
+      .sort((a, b) => b.callOi - a.callOi)[0];
+    const putSupRow = [...enriched]
+      .filter((l) => l.strike <= atm)
+      .sort((a, b) => b.putOi - a.putOi)[0];
+    const atmRow = enriched.find((l) => l.isAtm) ?? enriched[Math.floor(enriched.length / 2)];
+
+    const totalCallChg = bookData?.totalCallOiChange ?? 0;
+    const totalPutChg = bookData?.totalPutOiChange ?? 0;
+    const pcrVal = bookData?.pcr ?? 1;
+
+    // Multi-factor Option Chain + Order Flow Direction Scorer (-4 to +4)
+    let bullScore = 0;
+    let bearScore = 0;
+    const reasons: string[] = [];
+
+    if (totalPutChg > Math.max(1, totalCallChg) * 1.25) {
+      bullScore += 2;
+      reasons.push(`Fresh Put Writing (+${fmtQty(totalPutChg)} PE vs +${fmtQty(totalCallChg)} CE) → Floor Strong`);
+    } else if (totalCallChg > Math.max(1, totalPutChg) * 1.25) {
+      bearScore += 2;
+      reasons.push(`Fresh Call Writing (+${fmtQty(totalCallChg)} CE vs +${fmtQty(totalPutChg)} PE) → Ceiling Heavy`);
+    } else {
+      reasons.push(`OI Change Mixed (PE ${fmtQty(totalPutChg)} / CE ${fmtQty(totalCallChg)})`);
+    }
+
+    if (pcrVal >= 1.15) {
+      bullScore += 1;
+      reasons.push(`PCR ${pcrVal} Bullish`);
+    } else if (pcrVal <= 0.8) {
+      bearScore += 1;
+      reasons.push(`PCR ${pcrVal} Bearish`);
+    } else {
+      reasons.push(`PCR ${pcrVal} Neutral Zone`);
+    }
+
+    if (netImbalancePct >= 10) {
+      bullScore += 2;
+      reasons.push(`Order Book Demand Strong (+${netImbalancePct}%)`);
+    } else if (netImbalancePct <= -10) {
+      bearScore += 2;
+      reasons.push(`Order Book Supply Heavy (${netImbalancePct}%)`);
+    } else {
+      reasons.push(`DOM Balanced (${netImbalancePct > 0 ? '+' : ''}${netImbalancePct}%)`);
+    }
+
+    const resStrike = callResRow?.strike ?? (atm > 0 ? atm + step * 2 : 0);
+    const supStrike = putSupRow?.strike ?? (atm > 0 ? atm - step * 2 : 0);
+    const nearResistance = resStrike > 0 && liveSpot > 0 && resStrike - liveSpot <= step * 0.8;
+    const nearSupport = supStrike > 0 && liveSpot > 0 && liveSpot - supStrike <= step * 0.8;
+
+    let actionVerdict: 'BUY CALL (CE)' | 'BUY PUT (PE)' | 'WAIT · NO BLIND ENTRY' = 'WAIT · NO BLIND ENTRY';
+    let tone: 'CALL' | 'PUT' | 'WAIT' = 'WAIT';
+    let suggestedContract = atm > 0 ? `${atm} CE / PE (Watch Level)` : '--';
+    let antiTrapRule = '';
+
+    if (bullScore >= 3 && bearScore <= 1 && !nearResistance) {
+      actionVerdict = 'BUY CALL (CE)';
+      tone = 'CALL';
+      suggestedContract = atmRow ? `${atmRow.strike} CE @ ₹${atmRow.callLtp.toFixed(1)}` : `${atm} CE`;
+      antiTrapRule = `Support ${supStrike} hold kar raha hai. Jab tak ${supStrike} na tute tab tak PUT mat lein; Target: ${resStrike}.`;
+    } else if (bearScore >= 3 && bullScore <= 1 && !nearSupport) {
+      actionVerdict = 'BUY PUT (PE)';
+      tone = 'PUT';
+      suggestedContract = atmRow ? `${atmRow.strike} PE @ ₹${atmRow.putLtp.toFixed(1)}` : `${atm} PE`;
+      antiTrapRule = `Resistance ${resStrike} par selling hai. Jab tak ${resStrike} na tute tab tak CALL mat lein; Target: ${supStrike}.`;
+    } else {
+      actionVerdict = 'WAIT · NO BLIND ENTRY';
+      tone = 'WAIT';
+      if (nearResistance) {
+        suggestedContract = `Watch ${resStrike} Rejection → ${atm} PE | Breakout > ${resStrike} → ${atm} CE`;
+        antiTrapRule = `Price Call Resistance (${resStrike}, OI ${fmtQty(callResRow?.callOi ?? 0)}) ke paas hai — yahan CALL trap ho sakta hai! Rejection par PUT ya ${resStrike} cross hone par CALL lein.`;
+      } else if (nearSupport) {
+        suggestedContract = `Watch ${supStrike} Bounce → ${atm} CE | Breakdown < ${supStrike} → ${atm} PE`;
+        antiTrapRule = `Price Put Support (${supStrike}, OI ${fmtQty(putSupRow?.putOi ?? 0)}) par khadi hai — yahan PUT trap ho sakta hai! Bounce par CALL ya ${supStrike} tutne par PUT lein.`;
+      } else {
+        suggestedContract = `CE > ${resStrike} | PE < ${supStrike} (ATM ${atm})`;
+        antiTrapRule = `OI aur Order Book dono ek taraf confirm nahi hain (${supStrike} Put Floor vs ${resStrike} Call Wall). Breakout ya Wall Rejection ka wait karein taaki galat side me na baithein.`;
+      }
+    }
+
+    const optionAdvisor = {
+      actionVerdict,
+      tone,
+      suggestedContract,
+      antiTrapRule,
+      reasons,
+      resStrike,
+      supStrike,
+      maxPain: bookData?.maxPain ?? null,
+      totalCallChg,
+      totalPutChg,
+    };
+
     return {
       atm,
       levels: enriched,
@@ -290,6 +427,7 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
       askPct,
       netImbalancePct,
       topInstitutionalWalls,
+      optionAdvisor,
     };
   }, [bookData, meta.canonical, meta.step, liveSpot, bookMode]);
 
@@ -344,16 +482,99 @@ export const DepthOfMarket: React.FC<DepthOfMarketProps> = ({
             ))}
           </div>
 
+          {bookData?.expiryDates && bookData.expiryDates.length > 0 && (
+            <select
+              value={selectedExpiry || bookData.activeExpiry || ''}
+              onChange={(e) => {
+                const exp = e.target.value;
+                selectedExpiryRef.current = exp;
+                setSelectedExpiry(exp);
+                fetchOrderBook(true, exp);
+              }}
+              className="px-2.5 py-2 rounded-lg bg-black/10 dark:bg-slate-950 border border-black/10 dark:border-white/10 text-slate-900 dark:text-cyan-300 font-bold"
+            >
+              {bookData.expiryDates.slice(0, 5).map((exp) => (
+                <option key={exp} value={exp}>
+                  Exp: {exp}
+                </option>
+              ))}
+            </select>
+          )}
+
           <button
             onClick={() => fetchOrderBook(true)}
             disabled={isLoading}
-            className="px-3 py-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-600 dark:text-cyan-300 font-bold flex items-center gap-1.5 transition-colors disabled:opacity-60"
+            title="Automatic har 5s (market open) / 20s par sync ho raha hai — click karke turant refresh bhi kar sakte hain"
+            className="px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-500 dark:text-emerald-300 font-bold flex items-center gap-1.5 transition-colors disabled:opacity-60"
           >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
             <RefreshCw size={12} className={isLoading ? 'animate-spin' : ''} />
-            <span>{isLoading ? 'SYNCING' : 'SYNC BOOK'}</span>
+            <span>
+              {isLoading
+                ? 'AUTO SYNCING...'
+                : `AUTO SYNC (${marketHoursService.getStatus().isOpen ? '5s' : '20s'}) · ${lastSyncedAt}`}
+            </span>
           </button>
         </div>
       </div>
+
+      {/* CALL vs PUT Current Option Chain Direction Advisor (Anti-Trap Guard) */}
+      {hasLiveBook && (
+        <div
+          className={`rounded-xl p-4 border font-mono space-y-2.5 ${
+            domAnalytics.optionAdvisor.tone === 'CALL'
+              ? 'bg-emerald-500/10 border-emerald-500/40'
+              : domAnalytics.optionAdvisor.tone === 'PUT'
+              ? 'bg-rose-500/10 border-rose-500/40'
+              : 'bg-amber-500/10 border-amber-500/40'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <span
+                className={`px-2.5 py-1 rounded-md text-xs font-black tracking-wide ${
+                  domAnalytics.optionAdvisor.tone === 'CALL'
+                    ? 'bg-emerald-500 text-slate-950'
+                    : domAnalytics.optionAdvisor.tone === 'PUT'
+                    ? 'bg-rose-500 text-white'
+                    : 'bg-amber-400 text-slate-950'
+                }`}
+              >
+                {domAnalytics.optionAdvisor.actionVerdict}
+              </span>
+              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                {domAnalytics.optionAdvisor.suggestedContract}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-700 dark:text-slate-300 flex flex-wrap items-center gap-3">
+              <span>
+                Put Sup: <strong className="text-emerald-500">{domAnalytics.optionAdvisor.supStrike}</strong>
+              </span>
+              <span>
+                Call Res: <strong className="text-rose-400">{domAnalytics.optionAdvisor.resStrike}</strong>
+              </span>
+              <span>
+                MaxPain: <strong className="text-cyan-400">{domAnalytics.optionAdvisor.maxPain ?? '—'}</strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="text-[11px] font-sans font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
+            {domAnalytics.optionAdvisor.antiTrapRule}
+          </div>
+
+          <div className="flex flex-wrap gap-2 text-[10px] text-slate-600 dark:text-slate-400">
+            {domAnalytics.optionAdvisor.reasons.map((r, i) => (
+              <span
+                key={i}
+                className="px-2 py-0.5 rounded bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/10"
+              >
+                {r}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Imbalance Gauge & Institutional Telemetry Bar */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">

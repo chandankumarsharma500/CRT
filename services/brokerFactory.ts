@@ -24,9 +24,14 @@ const wireBrokerFeedToGlobalStream = (service: UnifiedBrokerService) => {
         yahooFinanceService.injectBrokerQuote(id, {
           price: q.lastPrice,
           name: q.name || id.toUpperCase(),
+          open: q.open,
+          high: q.high,
+          low: q.low,
+          previousClose: q.lastClose,
+          volume: q.volume,
           change: q.change,
           changePercent: q.percentChange,
-          source: `${service.getBrokerName()} Live Feed`
+          source: `${service.getBrokerName()} (${q.source === 'WEBSOCKET' ? 'WS' : 'REST'} Live)`
         });
       }
     });

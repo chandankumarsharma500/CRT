@@ -34,15 +34,15 @@ export const ALL_INDICES: IndexDefinition[] = [
   { id: "nifty_metal", symbol: "NIFTYMETAL", exchange: "NSE", name: "NIFTY METAL" }
 ];
 
-// Dhan Security IDs mapping for NSE / BSE Indices
-export const DHAN_SECURITY_MAP: Record<string, { secId: string; segment: string }> = {
+// Dhan Security IDs mapping for NSE / BSE Indices (DhanHQ v2 uses IDX_I for indices)
+export const DHAN_SECURITY_MAP: Record<string, { secId: string; segment: string; altSegment?: string }> = {
   nifty: { secId: '13', segment: 'IDX_I' },
   bank_nifty: { secId: '25', segment: 'IDX_I' },
   fin_nifty: { secId: '27', segment: 'IDX_I' },
   midcap: { secId: '43', segment: 'IDX_I' },
   next_50: { secId: '14', segment: 'IDX_I' },
-  sensex: { secId: '51', segment: 'IDX_B' },
-  bankex: { secId: '52', segment: 'IDX_B' },
+  sensex: { secId: '51', segment: 'IDX_I', altSegment: 'IDX_B' },
+  bankex: { secId: '52', segment: 'IDX_I', altSegment: 'IDX_B' },
   nifty_it: { secId: '29', segment: 'IDX_I' },
   nifty_auto: { secId: '30', segment: 'IDX_I' },
   nifty_fmcg: { secId: '31', segment: 'IDX_I' },
@@ -87,6 +87,12 @@ class DhanApiService implements UnifiedBrokerService {
   constructor() {
     this.loadPersistedConfig();
     this.loadCachedClosingPrices();
+    if (typeof window !== 'undefined' && this.config?.accessToken && this.config?.clientId && !this.isDemoCredentials()) {
+      setTimeout(() => {
+        this.fetchLastAvailableClosingPricesViaRest().catch(() => {});
+        this.connectWebSocket();
+      }, 150);
+    }
   }
 
   getBrokerName(): string {
@@ -169,6 +175,8 @@ class DhanApiService implements UnifiedBrokerService {
     localStorage.setItem(this.CONFIG_KEY, JSON.stringify(this.config));
 
     if (this.config.accessToken && this.config.clientId && !this.isDemoCredentials()) {
+      this.wsReconnectAttempts = 0;
+      this.fetchLastAvailableClosingPricesViaRest().catch(() => {});
       this.connectWebSocket();
     }
   }
@@ -182,6 +190,8 @@ class DhanApiService implements UnifiedBrokerService {
     this.disconnectWebSocket();
     this.config = null;
     localStorage.removeItem(this.CONFIG_KEY);
+    localStorage.removeItem('dhan_config');
+    localStorage.removeItem(this.CACHE_KEY);
   }
 
   getConfig(): DhanConfig | null {
@@ -289,23 +299,28 @@ class DhanApiService implements UnifiedBrokerService {
     this.setWsState('CONNECTING');
 
     try {
-      // Dhan Live Market Feed WebSocket
+      // DhanHQ v2 Live Market Feed WebSocket
       const wsUrl = `wss://api-feed.dhan.co?version=2&token=${encodeURIComponent(this.config.accessToken)}&clientId=${encodeURIComponent(this.config.clientId)}&authType=2`;
       this.ws = new WebSocket(wsUrl);
+      this.ws.binaryType = 'arraybuffer';
 
       this.ws.onopen = () => {
         this.setWsState('CONNECTED');
         this.wsReconnectAttempts = 0;
         this.stopRestPolling();
 
-        // Subscribe to all index instruments
+        // Populate immediate OHLC / PrevClose / LTP snapshot while WS stream warms up
+        this.fetchLastAvailableClosingPricesViaRest().catch(() => {});
+
+        // Official DhanHQ v2 WebSocket JSON subscription uses string ExchangeSegment ("IDX_I")
+        const instrumentList = Object.values(DHAN_SECURITY_MAP).map(item => ({
+          ExchangeSegment: item.segment,
+          SecurityId: item.secId
+        }));
         const subPayload = {
-          RequestCode: 15, // Quote subscribe
-          InstrumentCount: Object.keys(DHAN_SECURITY_MAP).length,
-          InstrumentList: Object.values(DHAN_SECURITY_MAP).map(item => ({
-            ExchangeSegment: item.segment === 'IDX_I' ? 1 : 2,
-            SecurityId: item.secId
-          }))
+          RequestCode: 17, // Full / Quote packet subscribe
+          InstrumentCount: instrumentList.length,
+          InstrumentList: instrumentList
         };
         try {
           this.ws?.send(JSON.stringify(subPayload));
@@ -315,16 +330,16 @@ class DhanApiService implements UnifiedBrokerService {
       };
 
       this.ws.onmessage = (event) => {
-        this.handleWebSocketMessage(event.data);
+        void this.handleWebSocketMessage(event.data);
       };
 
       this.ws.onerror = (err) => {
-        console.warn('Dhan WebSocket Error. Switching to REST API Fallback for closing prices...', err);
+        console.warn('Dhan WebSocket Error. Switching to REST API Fallback...', err);
         this.handleWebSocketDisconnection();
       };
 
       this.ws.onclose = () => {
-        console.warn('Dhan WebSocket disconnected. Activating REST API fallback...');
+        console.warn('Dhan WebSocket disconnected. Activating REST API polling...');
         this.handleWebSocketDisconnection();
       };
 
@@ -337,20 +352,19 @@ class DhanApiService implements UnifiedBrokerService {
   private handleWebSocketDisconnection() {
     this.setWsState('FALLBACK_REST');
 
-    // Immediately trigger REST fetch for last available closing price
+    // Immediately trigger REST fetch for live LTP & OHLC
     this.fetchLastAvailableClosingPricesViaRest().catch(e => {
       console.warn('Dhan REST fallback fetch notice:', e.message);
     });
 
     this.startRestPolling();
 
-    if (this.wsReconnectAttempts < 5) {
+    if (this.wsReconnectAttempts < 5 && this.config?.accessToken && !this.isDemoCredentials()) {
       this.wsReconnectAttempts++;
       const delay = Math.min(30000, 2000 * Math.pow(1.5, this.wsReconnectAttempts));
       clearTimeout(this.wsReconnectTimer);
       this.wsReconnectTimer = setTimeout(() => {
         if (this.wsState === 'FALLBACK_REST') {
-          console.log(`Re-attempting Dhan WebSocket connection (Attempt ${this.wsReconnectAttempts})...`);
           this.connectWebSocket();
         }
       }, delay);
@@ -374,11 +388,12 @@ class DhanApiService implements UnifiedBrokerService {
 
   private startRestPolling() {
     if (this.restPollingTimer) return;
+    const intervalMs = marketHoursService.getStatus().isOpen ? 3000 : 15000;
     this.restPollingTimer = setInterval(() => {
-      if (this.wsState === 'FALLBACK_REST') {
+      if (this.wsState === 'FALLBACK_REST' || this.wsState === 'CONNECTING') {
         this.fetchLastAvailableClosingPricesViaRest().catch(() => {});
       }
-    }, 4000);
+    }, intervalMs);
   }
 
   private stopRestPolling() {
@@ -388,39 +403,128 @@ class DhanApiService implements UnifiedBrokerService {
     }
   }
 
-  private handleWebSocketMessage(data: any) {
+  private updateIndexTick(secId: string, ltp: number, opts?: { close?: number; open?: number; high?: number; low?: number; volume?: number }) {
+    if (!Number.isFinite(ltp) || ltp <= 0) return;
+    let updated = false;
+
+    for (const [indexId, item] of Object.entries(DHAN_SECURITY_MAP)) {
+      if (item.secId === secId) {
+        const prev = this.closingPrices[indexId];
+        const lastClose =
+          opts?.close && opts.close > 0
+            ? opts.close
+            : prev?.lastClose || BASELINE_CLOSES[indexId] || ltp;
+        const lastPrice = Number(ltp.toFixed(2));
+        const change = Number((lastPrice - lastClose).toFixed(2));
+        const percentChange = lastClose > 0 ? Number(((change / lastClose) * 100).toFixed(2)) : 0;
+
+        this.closingPrices[indexId] = {
+          instrumentKey: secId,
+          symbol: indexId.toUpperCase(),
+          name: ALL_INDICES.find(a => a.id === indexId)?.name || indexId.toUpperCase(),
+          lastClose,
+          open: opts?.open && opts.open > 0 ? opts.open : prev?.open,
+          high: opts?.high && opts.high > 0 ? Math.max(opts.high, lastPrice) : Math.max(prev?.high || lastPrice, lastPrice),
+          low: opts?.low && opts.low > 0 ? Math.min(opts.low, lastPrice) : Math.min(prev?.low || lastPrice, lastPrice),
+          volume: opts?.volume ?? prev?.volume,
+          lastPrice,
+          timestamp: Date.now(),
+          source: 'WEBSOCKET',
+          change,
+          percentChange
+        };
+        updated = true;
+      }
+    }
+
+    if (updated) {
+      this.saveCachedClosingPrices();
+      this.notifyListeners();
+    }
+  }
+
+  private async handleWebSocketMessage(data: any) {
     try {
+      // Handle DhanHQ v2 Binary Market Feed Packets (Little Endian)
+      let buffer: ArrayBuffer | null = null;
+      if (data instanceof ArrayBuffer) {
+        buffer = data;
+      } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+        buffer = await data.arrayBuffer();
+      }
+
+      if (buffer && buffer.byteLength >= 8) {
+        const view = new DataView(buffer);
+        const feedCode = view.getUint8(0);
+        const secId = String(view.getInt32(4, true));
+
+        // 2 = Ticker Packet (LTP float32 at offset 8)
+        if (feedCode === 2 && buffer.byteLength >= 12) {
+          const ltp = view.getFloat32(8, true);
+          this.updateIndexTick(secId, ltp);
+          return;
+        }
+
+        // 4 = Quote Packet, 8 = Full Packet (LTP float32 at offset 8; Quote/Full also carry vol & OHLC)
+        if ((feedCode === 4 || feedCode === 8) && buffer.byteLength >= 12) {
+          const ltp = view.getFloat32(8, true);
+          const volume = buffer.byteLength >= 26 ? view.getInt32(22, true) : undefined;
+          // Standard DhanHQ v2 Quote packet offsets: 46=Open, 50=Close, 54=High, 58=Low (Full packet shifts by depth)
+          let open: number | undefined;
+          let close: number | undefined;
+          let high: number | undefined;
+          let low: number | undefined;
+          if (feedCode === 4 && buffer.byteLength >= 62) {
+            open = view.getFloat32(46, true);
+            close = view.getFloat32(50, true);
+            high = view.getFloat32(54, true);
+            low = view.getFloat32(58, true);
+          }
+          this.updateIndexTick(secId, ltp, { open, close, high, low, volume });
+          return;
+        }
+
+        // 6 = Prev Close Packet
+        if (feedCode === 6 && buffer.byteLength >= 12) {
+          const prevClose = view.getFloat32(8, true);
+          if (Number.isFinite(prevClose) && prevClose > 0) {
+            for (const [indexId, item] of Object.entries(DHAN_SECURITY_MAP)) {
+              if (item.secId === secId && this.closingPrices[indexId]) {
+                const cur = this.closingPrices[indexId];
+                const chg = Number((cur.lastPrice - prevClose).toFixed(2));
+                this.closingPrices[indexId] = {
+                  ...cur,
+                  lastClose: Number(prevClose.toFixed(2)),
+                  change: chg,
+                  percentChange: prevClose > 0 ? Number(((chg / prevClose) * 100).toFixed(2)) : 0
+                };
+              }
+            }
+          }
+          return;
+        }
+
+        // 50 = Feed Disconnect Notice
+        if (feedCode === 50) {
+          this.handleWebSocketDisconnection();
+          return;
+        }
+      }
+
+      // Fallback JSON packet handling
       let parsed = data;
       if (typeof data === 'string') {
         parsed = JSON.parse(data);
       }
-      if (parsed.LTP || parsed.Close || parsed.ltp) {
+      if (parsed && (parsed.LTP || parsed.Close || parsed.ltp)) {
         const ltp = Number(parsed.LTP || parsed.ltp);
-        const close = Number(parsed.Close || parsed.close || ltp);
+        const close = Number(parsed.Close || parsed.close || 0);
         const secId = String(parsed.SecurityId || parsed.security_id || '');
-
-        for (const [indexId, item] of Object.entries(DHAN_SECURITY_MAP)) {
-          if (item.secId === secId || !secId) {
-            const prev = this.closingPrices[indexId];
-            const lastClose = close || prev?.lastClose || BASELINE_CLOSES[indexId] || ltp;
-            const lastPrice = ltp || prev?.lastPrice || lastClose;
-            this.closingPrices[indexId] = {
-              instrumentKey: secId,
-              symbol: indexId.toUpperCase(),
-              name: indexId.toUpperCase(),
-              lastClose,
-              lastPrice,
-              timestamp: Date.now(),
-              source: 'WEBSOCKET',
-              change: lastPrice - lastClose,
-              percentChange: lastClose > 0 ? ((lastPrice - lastClose) / lastClose) * 100 : 0
-            };
-          }
+        if (secId) {
+          this.updateIndexTick(secId, ltp, { close });
         }
-        this.saveCachedClosingPrices();
-        this.notifyListeners();
       }
-    } catch (e) {}
+    } catch (_e) {}
   }
 
   // --- REST API: Fetch Last Available Closing Prices & LTP ---
@@ -456,8 +560,9 @@ class DhanApiService implements UnifiedBrokerService {
     }
 
     try {
-      // Route DhanHQ v2 Market Feed OHLC call through our server-side bridge (CORS-free)
-      const response = await fetch('/api/dhan/marketfeed', {
+      const idxIds = Object.values(DHAN_SECURITY_MAP).map(x => Number(x.secId));
+      // Route DhanHQ v2 Market Feed Quote (fallback to OHLC) through server-side proxy
+      let response = await fetch('/api/dhan/marketfeed', {
         method: 'POST',
         headers: {
           'access-token': this.config.accessToken,
@@ -465,17 +570,25 @@ class DhanApiService implements UnifiedBrokerService {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          mode: 'ohlc',
-          instruments: {
-            IDX_I: Object.values(DHAN_SECURITY_MAP)
-              .filter(x => x.segment === 'IDX_I')
-              .map(x => Number(x.secId)),
-            IDX_B: Object.values(DHAN_SECURITY_MAP)
-              .filter(x => x.segment === 'IDX_B')
-              .map(x => Number(x.secId))
-          }
+          mode: 'quote',
+          instruments: { IDX_I: idxIds }
         })
       });
+
+      if (!response.ok) {
+        response = await fetch('/api/dhan/marketfeed', {
+          method: 'POST',
+          headers: {
+            'access-token': this.config.accessToken,
+            'client-id': this.config.clientId,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            mode: 'ohlc',
+            instruments: { IDX_I: idxIds }
+          })
+        });
+      }
 
       if (!response.ok) {
         const errPayload = await response.json().catch(() => ({}));
@@ -488,27 +601,41 @@ class DhanApiService implements UnifiedBrokerService {
 
       for (const [indexId, item] of Object.entries(DHAN_SECURITY_MAP)) {
         const secQuote =
-          data[item.segment]?.[item.secId] ||
-          data[item.segment]?.[Number(item.secId)] ||
-          data[item.secId] ||
-          data.IDX_I?.[item.secId];
+          data.IDX_I?.[item.secId] ||
+          data.IDX_I?.[Number(item.secId)] ||
+          (item.altSegment ? data[item.altSegment]?.[item.secId] || data[item.altSegment]?.[Number(item.secId)] : undefined) ||
+          data[item.secId];
         if (!secQuote) continue;
 
-        const baseClose = BASELINE_CLOSES[indexId] || 24800;
+        const baseClose = BASELINE_CLOSES[indexId] || 25800;
         const ohlc = secQuote.ohlc || {};
-        const lastClose = Number(ohlc.close || secQuote.close || secQuote.last_close || baseClose);
-        const lastPrice = Number(secQuote.last_price || lastClose);
+        const lastPrice = Number(secQuote.last_price || ohlc.close || baseClose);
+        const netChangeRaw = typeof secQuote.net_change === 'number' ? secQuote.net_change : null;
+        const ohlcClose = Number(ohlc.close || secQuote.close || secQuote.last_close || 0);
+        const lastClose =
+          netChangeRaw !== null && lastPrice > 0
+            ? Number((lastPrice - netChangeRaw).toFixed(2))
+            : ohlcClose > 0
+            ? ohlcClose
+            : baseClose;
+
+        const change = netChangeRaw !== null ? Number(netChangeRaw.toFixed(2)) : Number((lastPrice - lastClose).toFixed(2));
+        const percentChange = lastClose > 0 ? Number(((change / lastClose) * 100).toFixed(2)) : 0;
 
         this.closingPrices[indexId] = {
           instrumentKey: item.secId,
           symbol: indexId.toUpperCase(),
-          name: indexId.toUpperCase(),
+          name: ALL_INDICES.find(a => a.id === indexId)?.name || indexId.toUpperCase(),
           lastClose,
+          open: Number(ohlc.open || lastClose),
+          high: Number(ohlc.high || lastPrice),
+          low: Number(ohlc.low || lastPrice),
+          volume: Number(secQuote.volume || 0),
           lastPrice,
           timestamp: Date.now(),
           source: 'REST_API',
-          change: Number((lastPrice - lastClose).toFixed(2)),
-          percentChange: lastClose > 0 ? Number((((lastPrice - lastClose) / lastClose) * 100).toFixed(2)) : 0
+          change,
+          percentChange
         };
       }
 

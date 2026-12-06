@@ -22,6 +22,8 @@ import {
   Share2,
   Activity,
   Flame,
+  ExternalLink,
+  Copy,
 } from 'lucide-react';
 import {
   APPROVED_MTF_PAIRS,
@@ -65,6 +67,13 @@ import {
   RefillTrackerMap,
 } from '../services/orderFlowEngine';
 import { drawLimitVsMarketCanvas } from '../services/orderFlowRenderer';
+import {
+  getTradingViewChartUrl,
+  toTradingViewSymbol,
+  buildTradingViewWatchlistText,
+  buildPineSetupOverlay,
+} from '../services/tradingViewHelper';
+import { dhanService } from '../services/dhanService';
 
 type FusionTab = 'scanner' | 'watchlist' | 'backtest' | 'paper' | 'orderflow' | 'alerts';
 
@@ -224,6 +233,102 @@ function getSetupActionPlan(row: FusionScannerResult): {
   };
 }
 
+function getMoneyFlowInsight(
+  setup: FusionScannerResult,
+  dom: OrderFlowAnalysis | null
+): {
+  inflowPct: number;
+  outflowPct: number;
+  flowDirectionLabel: string;
+  originZone: string;
+  safeEntryLabel: string;
+  safeEntryTone: 'SAFE_BUY' | 'SAFE_SELL' | 'TRAP' | 'WAIT';
+  explanation: string;
+} {
+  const cmfNorm = Math.max(0, Math.min(100, (setup.cmfValue + 0.5) * 100));
+  const mfiNorm = Math.max(0, Math.min(100, setup.mfiValue));
+  const inflowPct = Math.round(cmfNorm * 0.55 + mfiNorm * 0.45);
+  const outflowPct = 100 - inflowPct;
+
+  const isInflow = setup.moneyFlowBias === 'ACCUMULATION';
+  const isOutflow = setup.moneyFlowBias === 'DISTRIBUTION';
+
+  const flowDirectionLabel = isInflow
+    ? `BUY Side Inflow ↑ (${inflowPct}%)`
+    : isOutflow
+    ? `SELL Side Outflow ↓ (${outflowPct}%)`
+    : `Balanced / Mixed (${inflowPct}% / ${outflowPct}%)`;
+
+  const putSup = setup.optionChainConfluence?.putSupport;
+  const callRes = setup.optionChainConfluence?.callResistance;
+  const originZone = isInflow
+    ? `Paisa ${setup.locationZone === 'DISCOUNT' ? 'Discount Demand Zone' : 'Support Side'}${putSup ? ` (Put Floor ₹${putSup})` : ''} se ANDAR aa raha hai → Upar${callRes ? ` ₹${callRes}` : ''} ki taraf.`
+    : isOutflow
+    ? `Paisa ${setup.locationZone === 'PREMIUM' ? 'Premium Supply Zone' : 'Resistance Side'}${callRes ? ` (Call Ceiling ₹${callRes})` : ''} se BAHAR ja raha hai → Neeche${putSup ? ` ₹${putSup}` : ''} ki taraf.`
+    : 'Abhi smart money dono taraf barabar hai — clear inflow/outflow breakout ka intezaar karein.';
+
+  const domCaution = dom && dom.setupVerdict === 'CAUTION';
+  const isActionableStatus =
+    setup.status === 'BUY' ||
+    setup.status === 'SELL' ||
+    setup.status === 'FVG FORMED – RETEST PENDING';
+
+  if (setup.direction === 'BULLISH' && isInflow && !domCaution) {
+    return {
+      inflowPct,
+      outflowPct,
+      flowDirectionLabel,
+      originZone,
+      safeEntryLabel: isActionableStatus ? 'SAFE BUY ENTRY ✓' : 'BUY WATCH (Wait FVG/CISD)',
+      safeEntryTone: isActionableStatus ? 'SAFE_BUY' : 'WAIT',
+      explanation:
+        'Paisa BUY side andar aa raha hai (CMF/MFI Accumulation) aur setup bhi Bullish hai — FVG/OB retest par BUY safe hai.',
+    };
+  }
+
+  if (setup.direction === 'BEARISH' && isOutflow && !domCaution) {
+    return {
+      inflowPct,
+      outflowPct,
+      flowDirectionLabel,
+      originZone,
+      safeEntryLabel: isActionableStatus ? 'SAFE SELL ENTRY ✓' : 'SELL WATCH (Wait FVG/CISD)',
+      safeEntryTone: isActionableStatus ? 'SAFE_SELL' : 'WAIT',
+      explanation:
+        'Paisa SELL side bahar ja raha hai (CMF/MFI Distribution) aur setup bhi Bearish hai — FVG/OB retest par SELL safe hai.',
+    };
+  }
+
+  if (
+    (setup.direction === 'BULLISH' && (isOutflow || domCaution)) ||
+    (setup.direction === 'BEARISH' && (isInflow || domCaution))
+  ) {
+    return {
+      inflowPct,
+      outflowPct,
+      flowDirectionLabel,
+      originZone,
+      safeEntryLabel: 'TRAP / DIVERGENCE WARNING ⚠',
+      safeEntryTone: 'TRAP',
+      explanation:
+        setup.direction === 'BULLISH'
+          ? 'Price setup Bullish hai par Money Flow / Order Book me selling pressure (Outflow/Seller Wall) hai — abhi BUY risky hai.'
+          : 'Price setup Bearish hai par Money Flow / Order Book me buyer absorption (Inflow/Buyer Wall) hai — abhi SELL risky hai.',
+    };
+  }
+
+  return {
+    inflowPct,
+    outflowPct,
+    flowDirectionLabel,
+    originZone,
+    safeEntryLabel: 'WAIT · CONFIRMATION PENDING',
+    safeEntryTone: 'WAIT',
+    explanation:
+      'Jab Money Flow bar 58%+ BUY (ya 58%+ SELL) dikhaye aur FVG/OB retest confirm ho, tab safe entry banti hai.',
+  };
+}
+
 const SetupChartPreview: React.FC<{ setup: FusionScannerResult; bars: ScannerBar[] }> = ({
   setup,
   bars,
@@ -292,6 +397,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [scanError, setScanError] = useState<string | null>(null);
   const [lastScannedAt, setLastScannedAt] = useState<string>('--');
   const [liveTickAt, setLiveTickAt] = useState<string>('--');
+  const [liveFeedSource, setLiveFeedSource] = useState<'DHAN_LIVE' | 'YAHOO_LIVE'>('YAHOO_LIVE');
   const [ltpTicks, setLtpTicks] = useState<
     Record<string, { dir: 'UP' | 'DOWN' | 'FLAT'; changePct?: number }>
   >({});
@@ -570,6 +676,33 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   );
 
   const [chartShareNotice, setChartShareNotice] = useState<string | null>(null);
+  const [tvCopyNotice, setTvCopyNotice] = useState<string | null>(null);
+
+  const downloadTradingViewWatchlist = useCallback((setups: FusionScannerResult[], filename: string) => {
+    const active = setups.filter(
+      (s) => s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
+    );
+    const source = active.length > 0 ? active : setups;
+    const content = buildTradingViewWatchlistText(source);
+    if (!content) return;
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${filename}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const copyPineSetupLevels = useCallback(async (setup: FusionScannerResult) => {
+    const pine = buildPineSetupOverlay(setup);
+    try {
+      await navigator.clipboard.writeText(pine);
+      setTvCopyNotice(`${setup.shortCode} Pine Script v5 levels copied! TradingView Pine Editor me paste karein.`);
+    } catch {
+      setTvCopyNotice('Clipboard copy unavailable — manual copy karein.');
+    }
+  }, []);
 
   const shareChartWhatsApp = useCallback(
     async (setup: FusionScannerResult) => {
@@ -969,16 +1102,26 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       { price: number; change: number; changePercent: number }
     > = {};
 
+    const dhanCfg = dhanService.getConfig();
+    const quoteHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (dhanCfg?.accessToken && dhanCfg?.clientId) {
+      quoteHeaders['access-token'] = dhanCfg.accessToken;
+      quoteHeaders['client-id'] = dhanCfg.clientId;
+    }
+
+    let detectedSource: 'DHAN_LIVE' | 'YAHOO_LIVE' = 'YAHOO_LIVE';
+
     for (let i = 0; i < symbols.length; i += 45) {
       const chunk = symbols.slice(i, i + 45);
       try {
         const resp = await fetch('/api/quotes/batch', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: quoteHeaders,
           body: JSON.stringify({ symbols: chunk }),
         });
         if (!resp.ok) continue;
         const json = await resp.json();
+        if (json?.feedSource === 'DHAN_LIVE') detectedSource = 'DHAN_LIVE';
         if (json?.quotes && typeof json.quotes === 'object') {
           Object.assign(mergedQuotes, json.quotes);
         }
@@ -1022,6 +1165,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     }
 
     setLtpTicks((prev) => ({ ...prev, ...nextTicks }));
+    setLiveFeedSource(detectedSource);
     setLiveTickAt(new Date().toLocaleTimeString('en-IN', { hour12: false }));
 
     setResults((prev) =>
@@ -1096,8 +1240,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         refreshLiveQuotes();
       }
     };
+    const onBrokerChange = () => {
+      refreshLiveQuotes();
+    };
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    window.addEventListener('smc-broker-change', onBrokerChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('smc-broker-change', onBrokerChange);
+    };
   }, [refreshLiveQuotes]);
 
   // Sync DOM target symbol & direction when user inspects a setup
@@ -1126,9 +1277,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       if (!clean) return;
       setIsLoadingDom(true);
       try {
+        const dhanCfg = dhanService.getConfig();
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (dhanCfg?.accessToken && dhanCfg?.clientId) {
+          headers['access-token'] = dhanCfg.accessToken;
+          headers['client-id'] = dhanCfg.clientId;
+        }
         const resp = await fetch('/api/option-chain', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({ symbol: clean, force }),
         });
         if (!resp.ok) return;
@@ -1601,7 +1758,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
-              Live LTP: {liveTickAt}
+              {liveFeedSource === 'DHAN_LIVE' ? 'Dhan' : 'Live'} LTP: {liveTickAt}
             </span>
             <span>· Scan: {scannedSymbolCount}/{getUniverseItems(config.universe).length} ({lastScannedAt}) ·</span>
             <span className={(config.autoScanIntervalSec ?? 60) > 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
@@ -1967,8 +2124,17 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               </select>
             </div>
 
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-              Showing {filteredResults.length} setups · A+ (80+): {kpis.aPlusSetups}
+            <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              <span>Showing {filteredResults.length} setups · A+ (80+): {kpis.aPlusSetups}</span>
+              <button
+                onClick={() => downloadTradingViewWatchlist(filteredResults, 'algos5_active_setups_tv')}
+                disabled={filteredResults.length === 0}
+                title="Active setups (BUY / SELL / FVG) ko TradingView Watchlist .txt me export karein"
+                className="px-2.5 py-1 rounded-lg border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-sans font-semibold text-[11px] hover:bg-sky-500/20 disabled:opacity-40 flex items-center gap-1"
+              >
+                <ExternalLink size={12} />
+                <span>TV Watchlist (.txt)</span>
+              </button>
             </div>
           </div>
 
@@ -2051,8 +2217,17 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                               <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-mono">
                                 {row.cisdConfirmed ? 'CISD✓' : 'CISD·'} {row.chochConfirmed ? 'CHoCH✓' : ''} {row.bosConfirmed ? 'BOS✓' : ''} {row.displacementConfirmed ? 'Disp✓' : ''}
                                 {row.direction !== 'NEUTRAL' && (
-                                  <span className={row.moneyFlowAligned ? 'text-emerald-600 dark:text-emerald-400 ml-1' : 'text-slate-400 ml-1'}>
-                                    · MF:{row.moneyFlowAligned ? 'Aligned✓' : row.moneyFlowBias.slice(0, 4)}
+                                  <span
+                                    className={
+                                      row.moneyFlowAligned
+                                        ? 'text-emerald-600 dark:text-emerald-400 ml-1 font-semibold'
+                                        : row.moneyFlowBias === 'NEUTRAL'
+                                        ? 'text-slate-400 ml-1'
+                                        : 'text-amber-600 dark:text-amber-400 ml-1 font-semibold'
+                                    }
+                                  >
+                                    · {row.moneyFlowBias === 'ACCUMULATION' ? 'INFLOW↑' : row.moneyFlowBias === 'DISTRIBUTION' ? 'OUTFLOW↓' : 'MF·'}
+                                    {row.moneyFlowAligned ? '✓' : row.moneyFlowBias !== 'NEUTRAL' ? '⚠' : ''}
                                   </span>
                                 )}
                                 {row.optionChainConfluence && (
@@ -2162,6 +2337,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center gap-1.5">
+                                <a
+                                  href={getTradingViewChartUrl(row, 'ENTRY')}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={`${toTradingViewSymbol(row.symbol, row.exchange)} (${row.entryTimeframe}) ko apne TradingView par kholein`}
+                                  className={`px-2 py-1 rounded text-[11px] font-semibold inline-flex items-center gap-1 border transition-colors ${
+                                    row.status === 'BUY' || row.status === 'SELL' || row.status === 'FVG FORMED – RETEST PENDING'
+                                      ? 'bg-sky-600 hover:bg-sky-500 text-white border-sky-500'
+                                      : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  <span>TV</span>
+                                  <ExternalLink size={11} />
+                                </a>
                                 <button
                                   onClick={() => toggleWatchlist(row)}
                                   title={isSaved ? 'Remove from Watchlist' : 'Add to Qualified Watchlist'}
@@ -2222,9 +2411,37 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   </span>
                 </div>
 
-                {/* Live Setup Chart Preview + 1-Tap PNG Share / Download */}
+                {/* Live Setup Chart Preview + My TradingView Launch + PNG Share */}
                 <div className="space-y-2">
                   <SetupChartPreview setup={selectedSetup} bars={getEntryBarsForSetup(selectedSetup)} />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={getTradingViewChartUrl(selectedSetup, 'ENTRY')}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex-1 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <ExternalLink size={13} />
+                      <span>Open My TradingView ({selectedSetup.entryTimeframe})</span>
+                    </a>
+                    <a
+                      href={getTradingViewChartUrl(selectedSetup, 'CRT')}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1.5 rounded-lg border border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10 text-xs font-semibold flex items-center gap-1"
+                    >
+                      <span>CRT ({selectedSetup.crtTimeframe})</span>
+                      <ExternalLink size={11} />
+                    </a>
+                    <button
+                      onClick={() => copyPineSetupLevels(selectedSetup)}
+                      title="Entry, SL, 2R, 3R, FVG levels Pine Script v5 me copy karein"
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1"
+                    >
+                      <Copy size={12} />
+                      <span>Pine Levels</span>
+                    </button>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       onClick={() => shareChartWhatsApp(selectedSetup)}
@@ -2241,12 +2458,67 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       <span>PNG</span>
                     </button>
                   </div>
+                  {tvCopyNotice && (
+                    <div className="text-[11px] text-sky-700 dark:text-sky-300 bg-sky-500/10 border border-sky-500/25 rounded px-2.5 py-1.5">
+                      {tvCopyNotice}
+                    </div>
+                  )}
                   {chartShareNotice && (
                     <div className="text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded px-2.5 py-1.5">
                       {chartShareNotice}
                     </div>
                   )}
                 </div>
+
+                {/* Money Flow Inflow vs Outflow & Safe Entry Radar */}
+                {(() => {
+                  const mf = getMoneyFlowInsight(selectedSetup, orderFlowData);
+                  const badgeCls =
+                    mf.safeEntryTone === 'SAFE_BUY'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+                      : mf.safeEntryTone === 'SAFE_SELL'
+                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                      : mf.safeEntryTone === 'TRAP'
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                      : 'bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700';
+                  return (
+                    <div className="space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-slate-200">
+                          Money Flow · Kis Side Aa/Ja Raha Hai &amp; Safe Entry
+                        </span>
+                        <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${badgeCls}`}>
+                          {mf.safeEntryLabel}
+                        </span>
+                      </div>
+                      <div className="space-y-2 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
+                        <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                          <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                            INFLOW (Buy): {mf.inflowPct}%
+                          </span>
+                          <span className="text-slate-500 text-[10px]">
+                            CMF {selectedSetup.cmfValue} · MFI {selectedSetup.mfiValue}
+                          </span>
+                          <span className="text-rose-600 dark:text-rose-400 font-bold">
+                            OUTFLOW (Sell): {mf.outflowPct}%
+                          </span>
+                        </div>
+                        <div className="h-2.5 w-full rounded-full bg-rose-500/35 overflow-hidden flex">
+                          <div
+                            className="h-full bg-emerald-500 transition-all duration-300"
+                            style={{ width: `${mf.inflowPct}%` }}
+                          />
+                        </div>
+                        <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
+                          {mf.originZone}
+                        </div>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400 leading-relaxed">
+                          {mf.explanation}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Layer 1: CRT Engine */}
                 <div className="space-y-2 text-xs">
@@ -2551,7 +2823,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 High-conviction CRT + SMC/ICT setups saved from your scans. Re-scan updates their live status automatically.
               </p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => downloadTradingViewWatchlist(watchlist, 'csif_qualified_tv_watchlist')}
+                disabled={watchlist.length === 0}
+                className="px-3.5 py-2 rounded-lg border border-sky-500/40 bg-sky-500/10 text-xs font-semibold text-sky-700 dark:text-sky-300 disabled:opacity-40 flex items-center gap-1.5"
+              >
+                <ExternalLink size={13} />
+                <span>TV Watchlist (.txt)</span>
+              </button>
               <button
                 onClick={() => exportCsv(watchlist, 'csif_qualified_watchlist')}
                 disabled={watchlist.length === 0}
@@ -2620,6 +2900,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                         {w.target1_2R && w.target2_3R ? `₹${w.target1_2R} / ₹${w.target2_3R}` : '--'}
                       </td>
                       <td className="py-3 px-3 text-right space-x-2">
+                        <a
+                          href={getTradingViewChartUrl(w, 'ENTRY')}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold"
+                        >
+                          <span>TV</span>
+                          <ExternalLink size={10} />
+                        </a>
                         <button
                           onClick={() => openPaperTrade(w)}
                           className="px-2.5 py-1 rounded bg-slate-900 dark:bg-emerald-600 text-white text-[11px]"

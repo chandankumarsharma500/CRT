@@ -1,5 +1,6 @@
 import { BrokerId, BrokerMetadata, BrokerProfile, BrokerHolding } from '../types';
 import { dhanService } from './dhanService';
+import { yahooFinanceService } from './yahooFinanceService';
 
 export const OFFICIAL_REDIRECT_URI = 'https://crt-9nue.onrender.com';
 
@@ -539,10 +540,11 @@ class BrokerRegistryService {
 
   clearCredentials(brokerId: BrokerId) {
     localStorage.removeItem(`broker_creds_${brokerId}`);
-    if (brokerId === 'DHAN') localStorage.removeItem('dhan_config');
+    if (brokerId === 'DHAN') dhanService.clearConfig();
     if (brokerId === 'ZERODHA') localStorage.removeItem('zerodha_config');
     if (brokerId === 'UPSTOX') localStorage.removeItem('upstox_config');
     if (brokerId === 'ANGELONE') localStorage.removeItem('angelone_config');
+    yahooFinanceService.clearBrokerQuotes();
   }
 
   async testConnection(brokerId: BrokerId, creds: Record<string, string>): Promise<{ success: boolean; profile: BrokerProfile; latencyMs: number }> {
@@ -564,8 +566,9 @@ class BrokerRegistryService {
       if (!profileRes.ok) {
         throw new Error(profileData?.errorMessage || profileData?.error || `DhanHQ Auth Failed (${profileRes.status})`);
       }
-      // Pull initial live Dhan market feed immediately
-      dhanService.fetchLastAvailableClosingPricesViaRest().catch(() => {});
+      // Pull initial live Dhan market feed & activate WebSocket immediately
+      await dhanService.fetchLastAvailableClosingPricesViaRest().catch(() => {});
+      dhanService.connectWebSocket();
       const latency = Math.round(performance.now() - start);
       return {
         success: true,
