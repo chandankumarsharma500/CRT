@@ -368,7 +368,7 @@ export const yahooFinanceService = {
               timestamp: payload.timestamp || Date.now(),
               lastUpdated: timeStr,
               tickDirection: direction,
-              source: 'YAHOO_FINANCE_LIVE',
+              source: typeof q.source === 'string' && q.source ? q.source : 'MULTI_SITE_LIVE',
             };
             updatedAny = true;
           }

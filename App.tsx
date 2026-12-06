@@ -388,7 +388,7 @@ export const App: React.FC = () => {
                   ? 'SYNC'
                   : yahooFinanceService.isBrokerFeedSource(quotes['nifty']?.source)
                   ? `${activeBrokerId} LIVE`
-                  : 'YAHOO LIVE'}
+                  : 'MULTI LIVE'}
               </span>
             </button>
           </div>

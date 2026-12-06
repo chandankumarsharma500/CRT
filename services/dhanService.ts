@@ -375,7 +375,12 @@ class DhanApiService implements UnifiedBrokerService {
     clearTimeout(this.wsReconnectTimer);
     this.stopRestPolling();
     if (this.ws) {
-      try { this.ws.close(); } catch (e) {}
+      try {
+        if (this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ RequestCode: 12 }));
+        }
+        this.ws.close();
+      } catch (e) {}
       this.ws = null;
     }
     this.setWsState('DISCONNECTED');
@@ -412,7 +417,7 @@ class DhanApiService implements UnifiedBrokerService {
         const prev = this.closingPrices[indexId];
         const lastClose =
           opts?.close && opts.close > 0
-            ? opts.close
+            ? Number(opts.close.toFixed(2))
             : prev?.lastClose || BASELINE_CLOSES[indexId] || ltp;
         const lastPrice = Number(ltp.toFixed(2));
         const change = Number((lastPrice - lastClose).toFixed(2));
@@ -423,9 +428,9 @@ class DhanApiService implements UnifiedBrokerService {
           symbol: indexId.toUpperCase(),
           name: ALL_INDICES.find(a => a.id === indexId)?.name || indexId.toUpperCase(),
           lastClose,
-          open: opts?.open && opts.open > 0 ? opts.open : prev?.open,
-          high: opts?.high && opts.high > 0 ? Math.max(opts.high, lastPrice) : Math.max(prev?.high || lastPrice, lastPrice),
-          low: opts?.low && opts.low > 0 ? Math.min(opts.low, lastPrice) : Math.min(prev?.low || lastPrice, lastPrice),
+          open: opts?.open && opts.open > 0 ? Number(opts.open.toFixed(2)) : prev?.open,
+          high: opts?.high && opts.high > 0 ? Math.max(Number(opts.high.toFixed(2)), lastPrice) : Math.max(prev?.high || lastPrice, lastPrice),
+          low: opts?.low && opts.low > 0 ? Math.min(Number(opts.low.toFixed(2)), lastPrice) : Math.min(prev?.low || lastPrice, lastPrice),
           volume: opts?.volume ?? prev?.volume,
           lastPrice,
           timestamp: Date.now(),
@@ -445,7 +450,7 @@ class DhanApiService implements UnifiedBrokerService {
 
   private async handleWebSocketMessage(data: any) {
     try {
-      // Handle DhanHQ v2 Binary Market Feed Packets (Little Endian)
+      // Official dhan-oss/DhanHQ-py v2 Binary Market Feed Packets (Little Endian)
       let buffer: ArrayBuffer | null = null;
       if (data instanceof ArrayBuffer) {
         buffer = data;
@@ -456,25 +461,42 @@ class DhanApiService implements UnifiedBrokerService {
       if (buffer && buffer.byteLength >= 8) {
         const view = new DataView(buffer);
         const feedCode = view.getUint8(0);
-        const secId = String(view.getInt32(4, true));
+        const secId = String(view.getUint32(4, true));
 
-        // 2 = Ticker Packet (LTP float32 at offset 8)
+        // 2 = Ticker Packet (<BHBIfI, 16 bytes)
         if (feedCode === 2 && buffer.byteLength >= 12) {
           const ltp = view.getFloat32(8, true);
           this.updateIndexTick(secId, ltp);
           return;
         }
 
-        // 4 = Quote Packet, 8 = Full Packet (LTP float32 at offset 8; Quote/Full also carry vol & OHLC)
-        if ((feedCode === 4 || feedCode === 8) && buffer.byteLength >= 12) {
+        // 4 = Quote Packet (<BHBIfHIfIIIffff, 50 bytes: open@34, close@38, high@42, low@46)
+        if (feedCode === 4 && buffer.byteLength >= 12) {
           const ltp = view.getFloat32(8, true);
-          const volume = buffer.byteLength >= 26 ? view.getInt32(22, true) : undefined;
-          // Standard DhanHQ v2 Quote packet offsets: 46=Open, 50=Close, 54=High, 58=Low (Full packet shifts by depth)
+          const volume = buffer.byteLength >= 26 ? view.getUint32(22, true) : undefined;
           let open: number | undefined;
           let close: number | undefined;
           let high: number | undefined;
           let low: number | undefined;
-          if (feedCode === 4 && buffer.byteLength >= 62) {
+          if (buffer.byteLength >= 50) {
+            open = view.getFloat32(34, true);
+            close = view.getFloat32(38, true);
+            high = view.getFloat32(42, true);
+            low = view.getFloat32(46, true);
+          }
+          this.updateIndexTick(secId, ltp, { open, close, high, low, volume });
+          return;
+        }
+
+        // 8 = Full Packet (<BHBIfHIfIIIIIIffff100s, 162 bytes: open@46, close@50, high@54, low@58)
+        if (feedCode === 8 && buffer.byteLength >= 12) {
+          const ltp = view.getFloat32(8, true);
+          const volume = buffer.byteLength >= 26 ? view.getUint32(22, true) : undefined;
+          let open: number | undefined;
+          let close: number | undefined;
+          let high: number | undefined;
+          let low: number | undefined;
+          if (buffer.byteLength >= 62) {
             open = view.getFloat32(46, true);
             close = view.getFloat32(50, true);
             high = view.getFloat32(54, true);
@@ -484,28 +506,32 @@ class DhanApiService implements UnifiedBrokerService {
           return;
         }
 
-        // 6 = Prev Close Packet
+        // 6 = Prev Close Packet (<BHBIfI, 16 bytes)
         if (feedCode === 6 && buffer.byteLength >= 12) {
           const prevClose = view.getFloat32(8, true);
           if (Number.isFinite(prevClose) && prevClose > 0) {
             for (const [indexId, item] of Object.entries(DHAN_SECURITY_MAP)) {
               if (item.secId === secId && this.closingPrices[indexId]) {
                 const cur = this.closingPrices[indexId];
-                const chg = Number((cur.lastPrice - prevClose).toFixed(2));
+                const roundedClose = Number(prevClose.toFixed(2));
+                const chg = Number((cur.lastPrice - roundedClose).toFixed(2));
                 this.closingPrices[indexId] = {
                   ...cur,
-                  lastClose: Number(prevClose.toFixed(2)),
+                  lastClose: roundedClose,
                   change: chg,
-                  percentChange: prevClose > 0 ? Number(((chg / prevClose) * 100).toFixed(2)) : 0
+                  percentChange: roundedClose > 0 ? Number(((chg / roundedClose) * 100).toFixed(2)) : 0
                 };
               }
             }
+            this.notifyListeners();
           }
           return;
         }
 
-        // 50 = Feed Disconnect Notice
+        // 50 = Server Disconnection (<BHBIH, 10 bytes: reason code at offset 8)
         if (feedCode === 50) {
+          const reasonCode = buffer.byteLength >= 10 ? view.getUint16(8, true) : 0;
+          console.warn(`Dhan WebSocket server disconnect notice (code ${reasonCode})`);
           this.handleWebSocketDisconnection();
           return;
         }

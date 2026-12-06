@@ -457,6 +457,270 @@ async function startServer() {
 
   let yahooQuotesCache: { timestamp: number; quotes: Record<string, unknown> } | null = null;
 
+  interface LiveQuoteRecord {
+    id?: string;
+    symbol?: string;
+    name?: string;
+    price: number;
+    previousClose: number;
+    change: number;
+    changePercent: number;
+    high: number;
+    low: number;
+    open: number;
+    volume: number;
+    marketTime: number;
+    source: string;
+  }
+
+  const NSE_INDEX_NAME_TO_ID: Record<string, { id: string; symbol: string; name: string }> = {
+    'NIFTY 50': { id: 'nifty', symbol: '^NSEI', name: 'NIFTY 50' },
+    'NIFTY BANK': { id: 'bank_nifty', symbol: '^NSEBANK', name: 'BANK NIFTY' },
+    'NIFTY FINANCIAL SERVICES': { id: 'fin_nifty', symbol: 'NIFTY_FIN_SERVICE.NS', name: 'FIN NIFTY' },
+    'NIFTY MIDCAP 50': { id: 'midcap', symbol: '^NSEMDCP50', name: 'MIDCAP 50' },
+    'NIFTY NEXT 50': { id: 'next_50', symbol: '^NSMIDCP', name: 'NIFTY NEXT 50' },
+    'NIFTY IT': { id: 'nifty_it', symbol: '^CNXIT', name: 'NIFTY IT' },
+    'NIFTY AUTO': { id: 'nifty_auto', symbol: '^CNXAUTO', name: 'NIFTY AUTO' },
+    'NIFTY FMCG': { id: 'nifty_fmcg', symbol: '^CNXFMCG', name: 'NIFTY FMCG' },
+    'NIFTY PHARMA': { id: 'nifty_pharma', symbol: '^CNXPHARMA', name: 'NIFTY PHARMA' },
+    'NIFTY METAL': { id: 'nifty_metal', symbol: '^CNXMETAL', name: 'NIFTY METAL' },
+  };
+
+  async function fetchNseOfficialAllIndices(now: number): Promise<Record<string, LiveQuoteRecord>> {
+    const out: Record<string, LiveQuoteRecord> = {};
+    try {
+      const resp = await fetch('https://www.nseindia.com/api/allIndices', {
+        headers: {
+          'User-Agent': BROWSER_USER_AGENT,
+          Accept: 'application/json, text/plain, */*',
+          Referer: 'https://www.nseindia.com/market-data/live-market-indices',
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) return out;
+      const json = (await resp.json()) as {
+        data?: Array<{
+          index?: string;
+          indexSymbol?: string;
+          last?: number;
+          variation?: number;
+          percentChange?: number;
+          open?: number;
+          high?: number;
+          low?: number;
+          previousClose?: number;
+        }>;
+      };
+      for (const row of json?.data || []) {
+        const key = (row.index || row.indexSymbol || '').toUpperCase().trim();
+        const meta = NSE_INDEX_NAME_TO_ID[key];
+        if (!meta || typeof row.last !== 'number' || row.last <= 0) continue;
+        const price = Number(row.last.toFixed(2));
+        const prev = Number((row.previousClose ?? price - (row.variation ?? 0)).toFixed(2));
+        const change = Number((row.variation ?? price - prev).toFixed(2));
+        const changePercent = Number((row.percentChange ?? (prev > 0 ? (change / prev) * 100 : 0)).toFixed(2));
+        const entry: LiveQuoteRecord = {
+          id: meta.id,
+          symbol: meta.symbol,
+          name: meta.name,
+          price,
+          previousClose: prev,
+          change,
+          changePercent,
+          high: Number((row.high ?? price).toFixed(2)),
+          low: Number((row.low ?? price).toFixed(2)),
+          open: Number((row.open ?? prev).toFixed(2)),
+          volume: 0,
+          marketTime: now,
+          source: 'NSE_OFFICIAL_LIVE',
+        };
+        out[meta.id] = entry;
+        out[meta.symbol] = entry;
+      }
+    } catch {
+      // Ignore transient NSE outage and fall back cleanly
+    }
+    return out;
+  }
+
+  async function fetchMoneycontrolIndex(
+    code: 'in%3BNSX' | 'in%3Bnbx' | 'in%3BSEN' | 'in%3Bcnxf',
+    id: string,
+    symbol: string,
+    name: string,
+    now: number
+  ): Promise<LiveQuoteRecord | null> {
+    try {
+      const resp = await fetch(
+        `https://priceapi.moneycontrol.com/pricefeed/notapplicable/inidicesindia/${code}`,
+        {
+          headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' },
+          signal: AbortSignal.timeout(3500),
+        }
+      );
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as {
+        data?: {
+          pricecurrent?: string;
+          priceprevclose?: string;
+          pricechange?: string;
+          pricepercentchange?: string;
+          OPEN?: string;
+          HIGH?: string;
+          LOW?: string;
+        };
+      };
+      const d = json?.data;
+      if (!d) return null;
+      const price = Number(String(d.pricecurrent || '').replace(/,/g, ''));
+      if (!Number.isFinite(price) || price <= 0) return null;
+      const prev = Number(String(d.priceprevclose || '').replace(/,/g, '')) || price;
+      const change = Number(String(d.pricechange || '').replace(/,/g, '')) || Number((price - prev).toFixed(2));
+      const changePercent = Number(String(d.pricepercentchange || '').replace(/,/g, '')) || (prev > 0 ? Number(((change / prev) * 100).toFixed(2)) : 0);
+      const high = Number(String(d.HIGH || '').replace(/,/g, '')) || price;
+      const low = Number(String(d.LOW || '').replace(/,/g, '')) || price;
+      const open = Number(String(d.OPEN || '').replace(/,/g, '')) || prev;
+      return {
+        id,
+        symbol,
+        name,
+        price: Number(price.toFixed(2)),
+        previousClose: Number(prev.toFixed(2)),
+        change: Number(change.toFixed(2)),
+        changePercent: Number(changePercent.toFixed(2)),
+        high: Number(high.toFixed(2)),
+        low: Number(low.toFixed(2)),
+        open: Number(open.toFixed(2)),
+        volume: 0,
+        marketTime: now,
+        source: 'MONEYCONTROL_LIVE',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function yahooSymToTvTicker(sym: string): string | null {
+    const fixed: Record<string, string> = {
+      '^NSEI': 'NSE:NIFTY',
+      '^NSEBANK': 'NSE:BANKNIFTY',
+      'NIFTY_FIN_SERVICE.NS': 'NSE:CNXFINANCE',
+      '^NSEMDCP50': 'NSE:NIFTY_MIDCAP_50',
+      '^NSMIDCP': 'NSE:NIFTYJR',
+      '^BSESN': 'BSE:SENSEX',
+      '^CNXIT': 'NSE:CNXIT',
+      '^CNXAUTO': 'NSE:CNXAUTO',
+      '^CNXFMCG': 'NSE:CNXFMCG',
+      '^CNXPHARMA': 'NSE:CNXPHARMA',
+      '^CNXMETAL': 'NSE:CNXMETAL',
+    };
+    if (fixed[sym]) return fixed[sym];
+    if (sym.endsWith('.NS')) return `NSE:${sym.replace(/\.NS$/i, '').replace(/&/g, '_')}`;
+    if (sym.endsWith('.BO')) return `BSE:${sym.replace(/\.BO$/i, '')}`;
+    return null;
+  }
+
+  async function fetchTradingViewIndiaBatch(symbols: string[], now: number): Promise<Record<string, LiveQuoteRecord>> {
+    const out: Record<string, LiveQuoteRecord> = {};
+    const tickerToSyms = new Map<string, string[]>();
+    for (const s of symbols) {
+      const tv = yahooSymToTvTicker(s);
+      if (!tv) continue;
+      tickerToSyms.set(tv, [...(tickerToSyms.get(tv) || []), s]);
+    }
+    const tickers = Array.from(tickerToSyms.keys());
+    if (tickers.length === 0) return out;
+
+    try {
+      const resp = await fetch('https://scanner.tradingview.com/india/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': BROWSER_USER_AGENT },
+        body: JSON.stringify({
+          symbols: { tickers },
+          columns: ['close', 'change', 'change_abs', 'high', 'low', 'open', 'volume'],
+        }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) return out;
+      const json = (await resp.json()) as { data?: Array<{ s?: string; d?: Array<number | null> }> };
+      for (const row of json?.data || []) {
+        const tv = row?.s;
+        const d = row?.d;
+        if (!tv || !Array.isArray(d)) continue;
+        const price = Number(d[0] ?? 0);
+        if (!Number.isFinite(price) || price <= 0) continue;
+        const changePercent = Number(d[1] ?? 0);
+        const change = Number(d[2] ?? 0);
+        const high = Number(d[3] ?? price);
+        const low = Number(d[4] ?? price);
+        const open = Number(d[5] ?? price - change);
+        const volume = Number(d[6] ?? 0);
+        const prev = Number((price - change).toFixed(2));
+        const syms = tickerToSyms.get(tv) || [];
+        for (const sym of syms) {
+          out[sym] = {
+            symbol: sym,
+            price: Number(price.toFixed(2)),
+            previousClose: prev,
+            change: Number(change.toFixed(2)),
+            changePercent: Number(changePercent.toFixed(2)),
+            high: Number(high.toFixed(2)),
+            low: Number(low.toFixed(2)),
+            open: Number(open.toFixed(2)),
+            volume: Math.max(0, Math.round(volume)),
+            marketTime: now,
+            source: 'TRADINGVIEW_LIVE',
+          };
+        }
+      }
+    } catch {
+      // Ignore and let Groww/Yahoo handle remaining
+    }
+    return out;
+  }
+
+  async function fetchGrowwLiveEquity(sym: string, now: number): Promise<LiveQuoteRecord | null> {
+    if (!sym.endsWith('.NS')) return null;
+    const bare = sym.replace(/\.NS$/i, '');
+    try {
+      const resp = await fetch(
+        `https://groww.in/v1/api/stocks_data/v1/tr_live_prices/exchange/NSE/segment/CASH/${encodeURIComponent(bare)}/latest`,
+        { headers: { 'User-Agent': BROWSER_USER_AGENT, Accept: 'application/json' }, signal: AbortSignal.timeout(3500) }
+      );
+      if (!resp.ok) return null;
+      const d = (await resp.json()) as {
+        ltp?: number;
+        close?: number;
+        dayChange?: number;
+        dayChangePerc?: number;
+        high?: number;
+        low?: number;
+        open?: number;
+        volume?: number;
+      };
+      const price = Number(d?.ltp ?? 0);
+      if (!Number.isFinite(price) || price <= 0) return null;
+      const prev = Number(d?.close ?? price - (d?.dayChange ?? 0));
+      const change = Number((d?.dayChange ?? price - prev).toFixed(2));
+      const changePercent = Number((d?.dayChangePerc ?? (prev > 0 ? (change / prev) * 100 : 0)).toFixed(2));
+      return {
+        symbol: sym,
+        price: Number(price.toFixed(2)),
+        previousClose: Number(prev.toFixed(2)),
+        change,
+        changePercent,
+        high: Number((d?.high ?? price).toFixed(2)),
+        low: Number((d?.low ?? price).toFixed(2)),
+        open: Number((d?.open ?? prev).toFixed(2)),
+        volume: Number(d?.volume ?? 0),
+        marketTime: now,
+        source: 'GROWW_LIVE',
+      };
+    } catch {
+      return null;
+    }
+  }
+
   app.get('/api/yahoo-quotes', async (req: Request, res: Response) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -467,79 +731,111 @@ async function startServer() {
       const now = Date.now();
       const force = req.query.force === '1' || req.query.force === 'true';
       if (!force && yahooQuotesCache && now - yahooQuotesCache.timestamp < 3000) {
-        res.json({ status: 'YAHOO_LIVE', cached: true, ...yahooQuotesCache });
+        res.json({ status: 'MULTI_SITE_LIVE', cached: true, ...yahooQuotesCache });
         return;
       }
 
-      const results = await Promise.all(
-        YAHOO_QUOTE_SYMBOLS.map(async (item) => {
-          try {
-            const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(item.symbol)}?interval=1d&range=1d&_=${now}`;
-            const resp = await fetch(url, {
-              headers: { 'User-Agent': BROWSER_USER_AGENT },
-              signal: AbortSignal.timeout(4500),
-            });
-            if (!resp.ok) return null;
-            const data = (await resp.json()) as {
-              chart?: {
-                result?: Array<{
-                  meta?: {
-                    regularMarketPrice?: number;
-                    chartPreviousClose?: number;
-                    previousClose?: number;
-                    regularMarketChange?: number;
-                    regularMarketChangePercent?: number;
-                    regularMarketDayHigh?: number;
-                    regularMarketDayLow?: number;
-                    regularMarketOpen?: number;
-                    regularMarketVolume?: number;
-                    regularMarketTime?: number;
-                  };
-                }>;
-              };
-            };
-            const meta = data?.chart?.result?.[0]?.meta;
-            if (!meta || typeof meta.regularMarketPrice !== 'number' || meta.regularMarketPrice <= 0) {
-              return null;
-            }
-            const price = meta.regularMarketPrice;
-            const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
-            const change = meta.regularMarketChange ?? price - prev;
-            const changePercent = meta.regularMarketChangePercent ?? (prev > 0 ? (change / prev) * 100 : 0);
-
-            return {
-              id: item.id,
-              symbol: item.symbol,
-              name: item.name,
-              price: Number(price.toFixed(2)),
-              previousClose: Number(prev.toFixed(2)),
-              change: Number(change.toFixed(2)),
-              changePercent: Number(changePercent.toFixed(2)),
-              high: Number((meta.regularMarketDayHigh ?? price).toFixed(2)),
-              low: Number((meta.regularMarketDayLow ?? price).toFixed(2)),
-              open: Number((meta.regularMarketOpen ?? prev).toFixed(2)),
-              volume: meta.regularMarketVolume ?? 0,
-              marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : now,
-              source: 'YAHOO_FINANCE_LIVE',
-            };
-          } catch {
-            return null;
-          }
-        })
-      );
+      // Query NSE Official, Moneycontrol (Sensex/Nifty), TradingView Scanner & Yahoo in parallel
+      const [nseRes, mcSensexRes, mcNiftyRes, tvRes] = await Promise.all([
+        fetchNseOfficialAllIndices(now),
+        fetchMoneycontrolIndex('in%3BSEN', 'sensex', '^BSESN', 'BSE SENSEX', now),
+        fetchMoneycontrolIndex('in%3BNSX', 'nifty', '^NSEI', 'NIFTY 50', now),
+        fetchTradingViewIndiaBatch(
+          YAHOO_QUOTE_SYMBOLS.map((y) => y.symbol),
+          now
+        ),
+      ]);
 
       const quotesMap: Record<string, unknown> = {};
-      for (const q of results) {
-        if (q) quotesMap[q.id] = q;
+
+      for (const item of YAHOO_QUOTE_SYMBOLS) {
+        const nseQ = nseRes[item.id];
+        if (nseQ) {
+          quotesMap[item.id] = nseQ;
+          continue;
+        }
+        if (item.id === 'sensex' && mcSensexRes) {
+          quotesMap[item.id] = mcSensexRes;
+          continue;
+        }
+        if (item.id === 'nifty' && mcNiftyRes) {
+          quotesMap[item.id] = mcNiftyRes;
+          continue;
+        }
+        const tvQ = tvRes[item.symbol];
+        if (tvQ) {
+          quotesMap[item.id] = { ...tvQ, id: item.id, name: item.name };
+        }
+      }
+
+      // Fetch any remaining symbols (global commodities like Gold/Crude, BSE Bankex, or fallback) from Yahoo v8 (q1 -> q2)
+      const missingItems = YAHOO_QUOTE_SYMBOLS.filter((item) => !quotesMap[item.id]);
+      if (missingItems.length > 0) {
+        await Promise.allSettled(
+          missingItems.map(async (item) => {
+            for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
+              try {
+                const url = `https://${host}/v8/finance/chart/${encodeURIComponent(item.symbol)}?interval=1d&range=1d&_=${now}`;
+                const resp = await fetch(url, {
+                  headers: { 'User-Agent': BROWSER_USER_AGENT },
+                  signal: AbortSignal.timeout(4000),
+                });
+                if (!resp.ok) continue;
+                const data = (await resp.json()) as {
+                  chart?: {
+                    result?: Array<{
+                      meta?: {
+                        regularMarketPrice?: number;
+                        chartPreviousClose?: number;
+                        previousClose?: number;
+                        regularMarketChange?: number;
+                        regularMarketChangePercent?: number;
+                        regularMarketDayHigh?: number;
+                        regularMarketDayLow?: number;
+                        regularMarketOpen?: number;
+                        regularMarketVolume?: number;
+                        regularMarketTime?: number;
+                      };
+                    }>;
+                  };
+                };
+                const meta = data?.chart?.result?.[0]?.meta;
+                if (!meta || typeof meta.regularMarketPrice !== 'number' || meta.regularMarketPrice <= 0) continue;
+                const price = meta.regularMarketPrice;
+                const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
+                const change = meta.regularMarketChange ?? price - prev;
+                const changePercent = meta.regularMarketChangePercent ?? (prev > 0 ? (change / prev) * 100 : 0);
+                quotesMap[item.id] = {
+                  id: item.id,
+                  symbol: item.symbol,
+                  name: item.name,
+                  price: Number(price.toFixed(2)),
+                  previousClose: Number(prev.toFixed(2)),
+                  change: Number(change.toFixed(2)),
+                  changePercent: Number(changePercent.toFixed(2)),
+                  high: Number((meta.regularMarketDayHigh ?? price).toFixed(2)),
+                  low: Number((meta.regularMarketDayLow ?? price).toFixed(2)),
+                  open: Number((meta.regularMarketOpen ?? prev).toFixed(2)),
+                  volume: meta.regularMarketVolume ?? 0,
+                  marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : now,
+                  source: 'YAHOO_FINANCE_LIVE',
+                };
+                return;
+              } catch {
+                // Try query2 mirror
+              }
+            }
+          })
+        );
       }
 
       if (Object.keys(quotesMap).length === 0) {
-        res.status(502).json({ status: 'ERROR', error: 'Unable to fetch live quotes from Yahoo Finance.' });
+        res.status(502).json({ status: 'ERROR', error: 'Unable to fetch live quotes from market websites.' });
         return;
       }
 
       yahooQuotesCache = { timestamp: now, quotes: quotesMap };
-      res.json({ status: 'YAHOO_LIVE', cached: false, timestamp: now, quotes: quotesMap });
+      res.json({ status: 'MULTI_SITE_LIVE', cached: false, timestamp: now, quotes: quotesMap });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(500).json({ status: 'ERROR', error: message });
@@ -1306,6 +1602,38 @@ async function startServer() {
       };
     }
 
+    // Enrich missing spotPrice from live NSE / Moneycontrol index feed
+    if (!payload.spotPrice || payload.spotPrice <= 0) {
+      try {
+        const canonicalYahooMap: Record<string, string> = {
+          NIFTY: '^NSEI',
+          BANKNIFTY: '^NSEBANK',
+          FINNIFTY: 'NIFTY_FIN_SERVICE.NS',
+          MIDCPNIFTY: '^NSEMDCP50',
+          SENSEX: '^BSESN',
+        };
+        const symKey = canonicalYahooMap[meta.canonical];
+        if (meta.canonical === 'SENSEX') {
+          const mc = await fetchMoneycontrolIndex('in%3BSEN', 'sensex', '^BSESN', 'BSE SENSEX', now);
+          if (mc?.price) {
+            payload.spotPrice = mc.price;
+            payload.spotChange = mc.change;
+            payload.spotChangePercent = mc.changePercent;
+          }
+        } else if (symKey) {
+          const nseMap = await fetchNseOfficialAllIndices(now);
+          const nseSpot = nseMap[symKey];
+          if (nseSpot?.price) {
+            payload.spotPrice = nseSpot.price;
+            payload.spotChange = nseSpot.change;
+            payload.spotChangePercent = nseSpot.changePercent;
+          }
+        }
+      } catch {
+        // Keep payload unchanged if enrichment fails
+      }
+    }
+
     optionChainCache.set(cacheKey, { timestamp: now, payload });
     return payload;
   }
@@ -1835,51 +2163,107 @@ async function startServer() {
         }
       }
 
-      // 2. Fallback: Yahoo Finance for any symbol not already resolved by connected Dhan feed
+      // 2. Multi-Website Live Fallback (NSE Official + Moneycontrol + TradingView India + Groww Live + Yahoo q1/q2)
+      const remainingAfterDhan = toFetch.filter((sym) => !quotes[sym]);
+      if (remainingAfterDhan.length > 0) {
+        const needsNseIdx = remainingAfterDhan.some((s) =>
+          ['^NSEI', '^NSEBANK', 'NIFTY_FIN_SERVICE.NS', '^NSEMDCP50', '^NSMIDCP', '^CNXIT', '^CNXAUTO', '^CNXFMCG', '^CNXPHARMA', '^CNXMETAL'].includes(s)
+        );
+        const needsSensex = remainingAfterDhan.includes('^BSESN');
+
+        const [nseMap, mcSensex, tvBatch] = await Promise.all([
+          needsNseIdx ? fetchNseOfficialAllIndices(now) : Promise.resolve({} as Record<string, LiveQuoteRecord>),
+          needsSensex ? fetchMoneycontrolIndex('in%3BSEN', 'sensex', '^BSESN', 'BSE SENSEX', now) : Promise.resolve(null),
+          fetchTradingViewIndiaBatch(remainingAfterDhan, now),
+        ]);
+
+        for (const sym of remainingAfterDhan) {
+          const picked =
+            nseMap[sym] ||
+            (sym === '^BSESN' ? mcSensex : null) ||
+            tvBatch[sym];
+          if (picked) {
+            const entry = {
+              price: picked.price,
+              previousClose: picked.previousClose,
+              change: picked.change,
+              changePercent: picked.changePercent,
+              marketTime: picked.marketTime,
+              source: picked.source,
+            };
+            liveBatchQuoteCache.set(`YAHOO:${sym}`, { timestamp: now, ...entry });
+            quotes[sym] = entry;
+          }
+        }
+      }
+
+      // 3. Per-symbol fallback: Groww Live Equity -> Yahoo Finance (query1 -> query2)
       const remainingToFetch = toFetch.filter((sym) => !quotes[sym]);
       const CHUNK_SIZE = 10;
       for (let i = 0; i < remainingToFetch.length; i += CHUNK_SIZE) {
         const chunk = remainingToFetch.slice(i, i + CHUNK_SIZE);
         await Promise.allSettled(
           chunk.map(async (sym) => {
-            const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1d&_=${now}`;
-            const resp = await fetch(url, {
-              headers: { 'User-Agent': BROWSER_USER_AGENT },
-              signal: AbortSignal.timeout(4000),
-            });
-            if (!resp.ok) return;
-            const data = (await resp.json()) as {
-              chart?: {
-                result?: Array<{
-                  meta?: {
-                    regularMarketPrice?: number;
-                    chartPreviousClose?: number;
-                    previousClose?: number;
-                    regularMarketChange?: number;
-                    regularMarketChangePercent?: number;
-                    regularMarketTime?: number;
-                  };
-                }>;
+            const growwQ = await fetchGrowwLiveEquity(sym, now);
+            if (growwQ) {
+              const entry = {
+                price: growwQ.price,
+                previousClose: growwQ.previousClose,
+                change: growwQ.change,
+                changePercent: growwQ.changePercent,
+                marketTime: growwQ.marketTime,
+                source: growwQ.source,
               };
-            };
-            const meta = data?.chart?.result?.[0]?.meta;
-            if (!meta || typeof meta.regularMarketPrice !== 'number' || meta.regularMarketPrice <= 0) {
+              liveBatchQuoteCache.set(`YAHOO:${sym}`, { timestamp: now, ...entry });
+              quotes[sym] = entry;
               return;
             }
-            const price = meta.regularMarketPrice;
-            const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
-            const change = meta.regularMarketChange ?? price - prev;
-            const changePercent = meta.regularMarketChangePercent ?? (prev > 0 ? (change / prev) * 100 : 0);
-            const entry = {
-              price: Number(price.toFixed(2)),
-              previousClose: Number(prev.toFixed(2)),
-              change: Number(change.toFixed(2)),
-              changePercent: Number(changePercent.toFixed(2)),
-              marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : now,
-              source: 'YAHOO_LIVE',
-            };
-            liveBatchQuoteCache.set(`YAHOO:${sym}`, { timestamp: now, ...entry });
-            quotes[sym] = entry;
+
+            for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
+              try {
+                const url = `https://${host}/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1d&_=${now}`;
+                const resp = await fetch(url, {
+                  headers: { 'User-Agent': BROWSER_USER_AGENT },
+                  signal: AbortSignal.timeout(4000),
+                });
+                if (!resp.ok) continue;
+                const data = (await resp.json()) as {
+                  chart?: {
+                    result?: Array<{
+                      meta?: {
+                        regularMarketPrice?: number;
+                        chartPreviousClose?: number;
+                        previousClose?: number;
+                        regularMarketChange?: number;
+                        regularMarketChangePercent?: number;
+                        regularMarketTime?: number;
+                      };
+                    }>;
+                  };
+                };
+                const meta = data?.chart?.result?.[0]?.meta;
+                if (!meta || typeof meta.regularMarketPrice !== 'number' || meta.regularMarketPrice <= 0) {
+                  continue;
+                }
+                const price = meta.regularMarketPrice;
+                const prev = meta.chartPreviousClose ?? meta.previousClose ?? price;
+                const change = meta.regularMarketChange ?? price - prev;
+                const changePercent = meta.regularMarketChangePercent ?? (prev > 0 ? (change / prev) * 100 : 0);
+                const entry = {
+                  price: Number(price.toFixed(2)),
+                  previousClose: Number(prev.toFixed(2)),
+                  change: Number(change.toFixed(2)),
+                  changePercent: Number(changePercent.toFixed(2)),
+                  marketTime: meta.regularMarketTime ? meta.regularMarketTime * 1000 : now,
+                  source: 'YAHOO_LIVE',
+                };
+                liveBatchQuoteCache.set(`YAHOO:${sym}`, { timestamp: now, ...entry });
+                quotes[sym] = entry;
+                return;
+              } catch {
+                // Retry query2 mirror
+              }
+            }
           })
         );
       }
@@ -1892,6 +2276,8 @@ async function startServer() {
       const feedSource =
         dhanResolvedCount > 0 || Object.values(quotes).some((q) => q.source === 'DHAN_LIVE')
           ? 'DHAN_LIVE'
+          : Object.values(quotes).some((q) => q.source === 'NSE_OFFICIAL_LIVE' || q.source === 'TRADINGVIEW_LIVE' || q.source === 'GROWW_LIVE')
+          ? 'MULTI_SITE_LIVE'
           : 'YAHOO_LIVE';
 
       res.json({ ok: true, feedSource, timestamp: now, count: Object.keys(quotes).length, quotes });

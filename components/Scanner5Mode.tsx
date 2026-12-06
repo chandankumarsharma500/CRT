@@ -397,7 +397,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [scanError, setScanError] = useState<string | null>(null);
   const [lastScannedAt, setLastScannedAt] = useState<string>('--');
   const [liveTickAt, setLiveTickAt] = useState<string>('--');
-  const [liveFeedSource, setLiveFeedSource] = useState<'DHAN_LIVE' | 'YAHOO_LIVE'>('YAHOO_LIVE');
+  const [liveFeedSource, setLiveFeedSource] = useState<'DHAN_LIVE' | 'MULTI_SITE_LIVE' | 'YAHOO_LIVE'>('MULTI_SITE_LIVE');
   const [ltpTicks, setLtpTicks] = useState<
     Record<string, { dir: 'UP' | 'DOWN' | 'FLAT'; changePct?: number }>
   >({});
@@ -1109,7 +1109,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       quoteHeaders['client-id'] = dhanCfg.clientId;
     }
 
-    let detectedSource: 'DHAN_LIVE' | 'YAHOO_LIVE' = 'YAHOO_LIVE';
+    let detectedSource: 'DHAN_LIVE' | 'MULTI_SITE_LIVE' | 'YAHOO_LIVE' = 'MULTI_SITE_LIVE';
 
     for (let i = 0; i < symbols.length; i += 45) {
       const chunk = symbols.slice(i, i + 45);
@@ -1122,6 +1122,8 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         if (!resp.ok) continue;
         const json = await resp.json();
         if (json?.feedSource === 'DHAN_LIVE') detectedSource = 'DHAN_LIVE';
+        else if (json?.feedSource === 'MULTI_SITE_LIVE' && detectedSource !== 'DHAN_LIVE') detectedSource = 'MULTI_SITE_LIVE';
+        else if (json?.feedSource === 'YAHOO_LIVE' && detectedSource !== 'DHAN_LIVE') detectedSource = 'YAHOO_LIVE';
         if (json?.quotes && typeof json.quotes === 'object') {
           Object.assign(mergedQuotes, json.quotes);
         }
@@ -1758,7 +1760,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           <div className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping" />
-              {liveFeedSource === 'DHAN_LIVE' ? 'Dhan' : 'Live'} LTP: {liveTickAt}
+              {liveFeedSource === 'DHAN_LIVE' ? 'Dhan' : liveFeedSource === 'MULTI_SITE_LIVE' ? 'Multi-Site Live' : 'Live'} LTP: {liveTickAt}
             </span>
             <span>· Scan: {scannedSymbolCount}/{getUniverseItems(config.universe).length} ({lastScannedAt}) ·</span>
             <span className={(config.autoScanIntervalSec ?? 60) > 0 ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
