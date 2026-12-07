@@ -165,12 +165,59 @@ export function buildPineSetupOverlay(setup: FusionScannerResult): string {
       `hline(${setup.m1Low}, title="CRT M1 Low", color=color.new(color.gray, 40), linewidth=1, linestyle=hline.style_dotted)`
     );
   }
+  if (setup.idmLevel !== null) {
+    lines.push(
+      `hline(${setup.idmLevel}, title="IDM Inducement${setup.idmSwept ? ' (Swept)' : ''}", color=color.new(color.yellow, 10), linewidth=1, linestyle=hline.style_dashed)`
+    );
+  }
+  if (setup.chochLevel !== null) {
+    lines.push(
+      `hline(${setup.chochLevel}, title="CHoCH Level", color=color.new(color.teal, 15), linewidth=1, linestyle=hline.style_dotted)`
+    );
+  }
+  if (setup.bosLevel !== null) {
+    lines.push(
+      `hline(${setup.bosLevel}, title="BOS Level", color=color.new(color.blue, 15), linewidth=1, linestyle=hline.style_dotted)`
+    );
+  }
+  if (setup.obZone) {
+    lines.push(
+      `hline(${setup.obZone.low}, title="OB Low", color=color.new(color.emerald, 30), linewidth=1, linestyle=hline.style_solid)`
+    );
+    lines.push(
+      `hline(${setup.obZone.high}, title="OB High", color=color.new(color.emerald, 30), linewidth=1, linestyle=hline.style_solid)`
+    );
+  }
+  if (setup.advanceObZone) {
+    lines.push(
+      `hline(${setup.advanceObZone.low}, title="Advance OB Low", color=color.new(color.aqua, 20), linewidth=1, linestyle=hline.style_dashed)`
+    );
+    lines.push(
+      `hline(${setup.advanceObZone.high}, title="Advance OB High", color=color.new(color.aqua, 20), linewidth=1, linestyle=hline.style_dashed)`
+    );
+  }
   if (setup.fvgLow !== null && setup.fvgHigh !== null) {
     lines.push(
       `hline(${setup.fvgLow}, title="FVG Low", color=color.new(color.orange, 35), linewidth=1, linestyle=hline.style_dashed)`
     );
     lines.push(
       `hline(${setup.fvgHigh}, title="FVG High", color=color.new(color.orange, 35), linewidth=1, linestyle=hline.style_dashed)`
+    );
+  }
+  if (setup.ifvgLow !== null && setup.ifvgHigh !== null) {
+    lines.push(
+      `hline(${setup.ifvgLow}, title="IFVG Low", color=color.new(color.purple, 30), linewidth=1, linestyle=hline.style_dashed)`
+    );
+    lines.push(
+      `hline(${setup.ifvgHigh}, title="IFVG High", color=color.new(color.purple, 30), linewidth=1, linestyle=hline.style_dashed)`
+    );
+  }
+  if (setup.bobZone) {
+    lines.push(
+      `hline(${setup.bobZone.low}, title="BOB Low", color=color.new(color.blue, 35), linewidth=1, linestyle=hline.style_dotted)`
+    );
+    lines.push(
+      `hline(${setup.bobZone.high}, title="BOB High", color=color.new(color.blue, 35), linewidth=1, linestyle=hline.style_dotted)`
     );
   }
   return lines.join('\n');

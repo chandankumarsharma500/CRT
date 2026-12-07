@@ -32,6 +32,8 @@ export interface OptionBookPayload {
   pcr: number | null;
   totalCallOi: number;
   totalPutOi: number;
+  totalCallOiChange?: number;
+  totalPutOiChange?: number;
   rows: OptionBookRow[];
   timestamp: number;
 }
@@ -238,13 +240,21 @@ export function analyzeExchangeOrderFlow(
   const netImbalancePct =
     totalDepth > 0 ? Number((((totalBid - totalAsk) / totalDepth) * 100).toFixed(1)) : 0;
 
-  // Locate strongest Resting Resistance (Ask) above/at spot and Support (Bid) below/at spot
-  const resWallCandidate = computed
-    .filter((l) => atm === 0 || l.strike >= atm - step)
-    .sort((a, b) => b.passiveAskQty - a.passiveAskQty)[0];
-  const supWallCandidate = computed
-    .filter((l) => atm === 0 || l.strike <= atm + step)
-    .sort((a, b) => b.passiveBidQty - a.passiveBidQty)[0];
+  // Locate strongest Resting Resistance (Ask) above live spot and Support (Bid) below live spot
+  const resWallCandidate =
+    computed
+      .filter((l) => (spot > 0 ? l.strike >= spot : atm === 0 || l.strike >= atm))
+      .sort((a, b) => b.passiveAskQty - a.passiveAskQty)[0] ??
+    computed
+      .filter((l) => atm === 0 || l.strike >= atm)
+      .sort((a, b) => b.passiveAskQty - a.passiveAskQty)[0];
+  const supWallCandidate =
+    computed
+      .filter((l) => (spot > 0 ? l.strike <= spot : atm === 0 || l.strike <= atm))
+      .sort((a, b) => b.passiveBidQty - a.passiveBidQty)[0] ??
+    computed
+      .filter((l) => atm === 0 || l.strike <= atm)
+      .sort((a, b) => b.passiveBidQty - a.passiveBidQty)[0];
 
   const topResistanceWall = resWallCandidate
     ? {
@@ -311,11 +321,15 @@ export function analyzeExchangeOrderFlow(
       pcr: current.pcr,
       totalCallOi: current.totalCallOi,
       totalPutOi: current.totalPutOi,
+      totalCallOiChange: current.totalCallOiChange,
+      totalPutOiChange: current.totalPutOiChange,
       rows: current.rows,
       timestamp: current.timestamp,
     },
     liveSpot: spot,
     netImbalancePct,
+    totalCallOiChange: current.totalCallOiChange,
+    totalPutOiChange: current.totalPutOiChange,
     pcr: current.pcr,
     resStrike: topResistanceWall?.strike ?? 0,
     supStrike: topSupportWall?.strike ?? 0,

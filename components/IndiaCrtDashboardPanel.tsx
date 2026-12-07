@@ -639,7 +639,10 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                       >
                         <td className="py-2.5 px-3">
                           <div className="font-extrabold text-slate-900 dark:text-white">{row.name}</div>
-                          <div className="text-[10px] text-slate-400">{row.symbol} · {row.sweepType}</div>
+                          <div className="text-[10px] text-slate-400">
+                            {row.symbol} · {row.sweepType}
+                            {row.idmStatus ? ` · ${row.idmStatus}` : ''}
+                          </div>
                         </td>
                         <td className="py-2.5 px-3">
                           <span
@@ -719,6 +722,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
                     {selectedCrtRow.setupReason} · {selectedCrtRow.chochRule}
+                    {selectedCrtRow.idmStatus ? ` · ${selectedCrtRow.idmStatus}` : ''}
                   </div>
                 </div>
 

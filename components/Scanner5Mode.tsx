@@ -146,9 +146,11 @@ function getSetupActionPlan(row: FusionScannerResult): {
   const smcFlags = [
     row.reclaimed ? 'CRT✓' : 'CRT·',
     row.cisdConfirmed ? 'CISD✓' : 'CISD·',
+    row.idmSwept ? 'IDM✓' : row.idmLevel !== null ? 'IDM·' : '',
     row.chochConfirmed ? 'CHoCH✓' : '',
     row.bosConfirmed ? 'BOS✓' : '',
     row.displacementConfirmed ? 'Disp✓' : '',
+    row.advanceObZone ? 'AdvOB' : '',
     row.premiumDiscountAligned ? `${row.locationZone}✓` : row.locationZone,
   ]
     .filter(Boolean)
@@ -1252,11 +1254,14 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   useEffect(() => {
     if (results.length === 0) return;
     try {
-      localStorage.setItem(
-        'csif_fusion_india_snapshot_v1',
-        JSON.stringify({ updatedAt: Date.now(), scannedAt: lastScannedAt, rows: results.slice(0, 60) })
-      );
-      window.dispatchEvent(new CustomEvent('csif-fusion-snapshot-updated'));
+      const indiaRows = results.filter((r) => r.exchange !== 'GLOBAL' && !GLOBAL_11_SYMBOL_SET.has(r.symbol));
+      if (indiaRows.length > 0) {
+        localStorage.setItem(
+          'csif_fusion_india_snapshot_v1',
+          JSON.stringify({ updatedAt: Date.now(), scannedAt: lastScannedAt, rows: indiaRows.slice(0, 60) })
+        );
+        window.dispatchEvent(new CustomEvent('csif-fusion-snapshot-updated'));
+      }
     } catch {}
   }, [results, lastScannedAt]);
 
@@ -2009,8 +2014,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       'M2_High',
       'M2_Low',
       'CISD_Level',
+      'CHoCH_Level',
+      'BOS_Level',
+      'IDM_Level',
+      'IDM_Swept',
       'FVG_Low',
       'FVG_High',
+      'OB_Low',
+      'OB_High',
+      'Advance_OB_Low',
+      'Advance_OB_High',
       'Planned_Entry',
       'Confirmed_Entry',
       'Stop_Loss',
@@ -2054,8 +2067,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           r.m2High ?? '',
           r.m2Low ?? '',
           r.cisdLevel ?? '',
+          r.chochLevel ?? '',
+          r.bosLevel ?? '',
+          r.idmLevel ?? '',
+          r.idmSwept ? 'YES' : 'NO',
           r.fvgLow ?? '',
           r.fvgHigh ?? '',
+          r.obZone?.low ?? '',
+          r.obZone?.high ?? '',
+          r.advanceObZone?.low ?? '',
+          r.advanceObZone?.high ?? '',
           r.plannedEntry ?? '',
           r.confirmedEntry ?? '',
           r.stopLoss ?? '',
@@ -2644,7 +2665,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                                 {row.status}
                               </span>
                               <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-mono">
-                                {row.cisdConfirmed ? 'CISD✓' : 'CISD·'} {row.chochConfirmed ? 'CHoCH✓' : ''} {row.bosConfirmed ? 'BOS✓' : ''} {row.displacementConfirmed ? 'Disp✓' : ''}
+                                {row.cisdConfirmed ? 'CISD✓' : 'CISD·'} {row.idmSwept ? 'IDM✓' : row.idmLevel !== null ? 'IDM·' : ''} {row.chochConfirmed ? 'CHoCH✓' : ''} {row.bosConfirmed ? 'BOS✓' : ''} {row.displacementConfirmed ? 'Disp✓' : ''} {row.advanceObZone ? 'AdvOB' : ''}
                                 {row.direction !== 'NEUTRAL' && (
                                   <span
                                     className={
@@ -2971,7 +2992,13 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   </div>
                   <div className="space-y-1.5 font-mono tabular-nums text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
                     <div>CISD: {selectedSetup.cisdConfirmed ? `Confirmed @ ${formatAssetPrice(selectedSetup.cisdLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}` : 'Pending'}</div>
-                    <div>CHoCH / BOS: {selectedSetup.chochConfirmed ? 'CHoCH✓' : 'CHoCH–'} / {selectedSetup.bosConfirmed ? 'BOS✓' : 'BOS–'}</div>
+                    <div>
+                      IDM (Inducement):{' '}
+                      {selectedSetup.idmLevel !== null
+                        ? `${selectedSetup.idmSwept ? 'Swept✓' : 'Resting'} @ ${formatAssetPrice(selectedSetup.idmLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'None'}
+                    </div>
+                    <div>CHoCH / BOS: {selectedSetup.chochConfirmed ? `CHoCH✓ (${formatAssetPrice(selectedSetup.chochLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)})` : 'CHoCH–'} / {selectedSetup.bosConfirmed ? `BOS✓ (${formatAssetPrice(selectedSetup.bosLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)})` : 'BOS–'}</div>
                     <div>
                       Displacement:{' '}
                       {selectedSetup.displacementConfirmed ? `YES (${selectedSetup.displacementRatio}x ATR)` : 'NO'}
@@ -2999,6 +3026,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       Order Block (OB):{' '}
                       {selectedSetup.obZone
                         ? `${formatAssetPrice(selectedSetup.obZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.obZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'None'}
+                    </div>
+                    <div>
+                      Advance OB (Refined):{' '}
+                      {selectedSetup.advanceObZone
+                        ? `${formatAssetPrice(selectedSetup.advanceObZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.advanceObZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'None'}
                     </div>
                     <div>
@@ -3522,7 +3555,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                                 {row.status}
                               </span>
                               <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 font-mono">
-                                {row.cisdConfirmed ? 'CISD✓' : 'CISD·'} {row.chochConfirmed ? 'CHoCH✓' : ''} {row.bosConfirmed ? 'BOS✓' : ''} {row.displacementConfirmed ? 'Disp✓' : ''}
+                                {row.cisdConfirmed ? 'CISD✓' : 'CISD·'} {row.idmSwept ? 'IDM✓' : row.idmLevel !== null ? 'IDM·' : ''} {row.chochConfirmed ? 'CHoCH✓' : ''} {row.bosConfirmed ? 'BOS✓' : ''} {row.displacementConfirmed ? 'Disp✓' : ''} {row.advanceObZone ? 'AdvOB' : ''}
                                 {row.direction !== 'NEUTRAL' && (
                                   <span
                                     className={
@@ -3735,7 +3768,13 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   </div>
                   <div className="space-y-1.5 font-mono tabular-nums text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
                     <div>CISD: {selectedSetup.cisdConfirmed ? `Confirmed @ ${formatAssetPrice(selectedSetup.cisdLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}` : 'Pending'}</div>
-                    <div>CHoCH / BOS: {selectedSetup.chochConfirmed ? 'CHoCH✓' : 'CHoCH–'} / {selectedSetup.bosConfirmed ? 'BOS✓' : 'BOS–'}</div>
+                    <div>
+                      IDM (Inducement):{' '}
+                      {selectedSetup.idmLevel !== null
+                        ? `${selectedSetup.idmSwept ? 'Swept✓' : 'Resting'} @ ${formatAssetPrice(selectedSetup.idmLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'None'}
+                    </div>
+                    <div>CHoCH / BOS: {selectedSetup.chochConfirmed ? `CHoCH✓ (${formatAssetPrice(selectedSetup.chochLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)})` : 'CHoCH–'} / {selectedSetup.bosConfirmed ? `BOS✓ (${formatAssetPrice(selectedSetup.bosLevel, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)})` : 'BOS–'}</div>
                     <div>Displacement: {selectedSetup.displacementConfirmed ? `YES (${selectedSetup.displacementRatio}x ATR)` : 'NO'}</div>
                     <div>Location: {selectedSetup.locationZone} ({selectedSetup.premiumDiscountAligned ? 'Aligned✓' : 'Unaligned'})</div>
                     <div>Money Flow: {selectedSetup.moneyFlowBias} · CMF {selectedSetup.cmfValue} · MFI {selectedSetup.mfiValue}</div>
@@ -3744,6 +3783,30 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                       {selectedSetup.fvgLow !== null && selectedSetup.fvgHigh !== null
                         ? `${formatAssetPrice(selectedSetup.fvgLow, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.fvgHigh, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
                         : 'Not Formed'}
+                    </div>
+                    <div>
+                      IFVG Zone:{' '}
+                      {selectedSetup.ifvgLow !== null && selectedSetup.ifvgHigh !== null
+                        ? `${formatAssetPrice(selectedSetup.ifvgLow, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.ifvgHigh, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'None'}
+                    </div>
+                    <div>
+                      Order Block (OB):{' '}
+                      {selectedSetup.obZone
+                        ? `${formatAssetPrice(selectedSetup.obZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.obZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'None'}
+                    </div>
+                    <div>
+                      Advance OB (Refined):{' '}
+                      {selectedSetup.advanceObZone
+                        ? `${formatAssetPrice(selectedSetup.advanceObZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.advanceObZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'None'}
+                    </div>
+                    <div>
+                      Breaker Block (BOB):{' '}
+                      {selectedSetup.bobZone
+                        ? `${formatAssetPrice(selectedSetup.bobZone.low, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)} – ${formatAssetPrice(selectedSetup.bobZone.high, selectedSetup.symbol, selectedSetup.exchange, selectedSetup.tickSize)}`
+                        : 'None'}
                     </div>
                   </div>
                 </div>

@@ -228,6 +228,9 @@ export interface MonthlyDailyCRTResult {
   m2Month: string;
   m3Month: string;
   chochLevel: number | null;
+  idmLevel?: number | null;
+  idmSwept?: boolean;
+  idmStatus?: string;
   zoneLow: number | null;
   zoneHigh: number | null;
   lastCandleDate: string;
@@ -817,6 +820,31 @@ export function analyzeMonthlyDailyCRT(
       ? Number((direction === 1 ? entry + 2 * (entry - sl) : entry - 2 * (sl - entry)).toFixed(2))
       : null;
 
+  // IDM (Inducement) after CHoCH
+  let idmLevel: number | null = null;
+  let idmSwept = false;
+  let idmStatus = 'No IDM';
+  if (direction !== 0 && chochIndex !== null && sweepItem) {
+    const idmFloor = zoneLow ?? sweepItem.bar.low;
+    const idmCeil = zoneHigh ?? sweepItem.bar.high;
+    for (let i = chochIndex + 1; i < lastIdx; i++) {
+      const prev = bars[i - 1];
+      const cur = bars[i];
+      const next = bars[i + 1];
+      if (direction === 1 && cur.low < prev.low && cur.low <= next.low && cur.low > idmFloor) {
+        idmLevel = Number(cur.low.toFixed(2));
+        idmSwept = bars.slice(i + 1).some((b) => b.low < cur.low && b.low >= sweepItem.bar.low);
+        idmStatus = idmSwept ? `IDM Swept @ ${idmLevel.toFixed(2)}` : `IDM @ ${idmLevel.toFixed(2)}`;
+        break;
+      } else if (direction === -1 && cur.high > prev.high && cur.high >= next.high && cur.high < idmCeil) {
+        idmLevel = Number(cur.high.toFixed(2));
+        idmSwept = bars.slice(i + 1).some((b) => b.high > cur.high && b.high <= sweepItem.bar.high);
+        idmStatus = idmSwept ? `IDM Swept @ ${idmLevel.toFixed(2)}` : `IDM @ ${idmLevel.toFixed(2)}`;
+        break;
+      }
+    }
+  }
+
   return {
     symbol,
     name,
@@ -858,6 +886,9 @@ export function analyzeMonthlyDailyCRT(
     m2Month: m2Key,
     m3Month: m3Key,
     chochLevel: chochLevel !== null ? Number(chochLevel.toFixed(2)) : null,
+    idmLevel,
+    idmSwept,
+    idmStatus,
     zoneLow,
     zoneHigh,
     lastCandleDate: toIstDateKey(bars[lastIdx].timestamp),
@@ -1741,10 +1772,14 @@ export function generateCrtPineScript(row: MonthlyDailyCRTResult): string {
     `stopPrice = ${fmt(row.sl)}`,
     `target2R = ${fmt(row.t1)}`,
     `m1Target = ${fmt(row.target)}`,
+    `chochLvl = ${fmt(row.chochLevel)}`,
+    `idmLvl = ${fmt(row.idmLevel)}`,
     'plot(m1High, "M1 High", color=color.gray, linewidth=2)',
     'plot(m1Low, "M1 Low", color=color.gray, linewidth=2)',
     'plot(m2High, "M2 High", color=color.blue, style=plot.style_linebr)',
     'plot(m2Low, "M2 Low", color=color.blue, style=plot.style_linebr)',
+    'plot(chochLvl, "CHoCH Level", color=color.teal, style=plot.style_circles)',
+    'plot(idmLvl, "IDM Inducement", color=color.orange, style=plot.style_cross)',
     'plot(entryPrice, "Entry", color=color.green, linewidth=2)',
     'plot(stopPrice, "Stop Loss", color=color.red, linewidth=2)',
     'plot(target2R, "Target 2R", color=color.lime, linewidth=2)',
@@ -1757,7 +1792,7 @@ export function buildCrtResultsCsv(rows: MonthlyDailyCRTResult[]): string {
     'Symbol', 'Name', 'Bias', 'Stage', 'Setup', 'LTP', 'Entry', 'SL', 'T1 (2R)',
     'Target (M1 H/L)', 'Entry Zone', 'M1 Month', 'M1 High', 'M1 Low',
     'M2 Month', 'M2 High', 'M2 Low', 'M2 Close', 'M3 Month',
-    'Sweep Type', 'CHoCH Level', 'CHoCH Rule', 'Setup Reason', 'Last Candle'
+    'Sweep Type', 'CHoCH Level', 'CHoCH Rule', 'IDM Level', 'IDM Swept', 'IDM Status', 'Setup Reason', 'Last Candle'
   ];
   const esc = (v: unknown) => {
     const s = v === null || v === undefined ? '' : String(v);
@@ -1769,7 +1804,7 @@ export function buildCrtResultsCsv(rows: MonthlyDailyCRTResult[]): string {
       r.symbol, r.name, r.bias, r.stage, r.setup, r.ltp, r.entry ?? '', r.sl ?? '', r.t1 ?? '',
       r.target ?? '', r.entryZoneType, r.m1Month, r.m1High, r.m1Low,
       r.m2Month, r.m2High, r.m2Low, r.m2Close, r.m3Month,
-      r.sweepType, r.chochLevel ?? '', r.chochRule, r.setupReason, r.lastCandleDate
+      r.sweepType, r.chochLevel ?? '', r.chochRule, r.idmLevel ?? '', r.idmSwept ? 'YES' : 'NO', r.idmStatus ?? '', r.setupReason, r.lastCandleDate
     ].map(esc).join(','));
   }
   return lines.join('\n');

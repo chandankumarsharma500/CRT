@@ -61,12 +61,16 @@ export function drawSetupChartToCanvas(
     `Status: ${setup.status}`,
     `Score: ${setup.setupScore}/100 (${setup.setupTier})`,
     setup.entryModelMatched !== 'NONE' ? `Model: ${setup.entryModelMatched}` : '',
+    setup.idmSwept ? 'IDM✓' : setup.idmLevel !== null ? 'IDM·' : '',
+    setup.chochConfirmed ? 'CHoCH✓' : '',
+    setup.bosConfirmed ? 'BOS✓' : '',
+    setup.advanceObZone ? 'AdvOB✓' : '',
     setup.optionChainConfluence
       ? `NSE PCR: ${setup.optionChainConfluence.pcr} (${setup.optionChainConfluence.oiBias})`
       : '',
   ].filter(Boolean);
   ctx.fillStyle = '#94a3b8';
-  ctx.font = '13px monospace';
+  ctx.font = '12px monospace';
   ctx.fillText(subParts.join('  |  '), 24, 52);
 
   // Direction pill on top-right
@@ -121,13 +125,13 @@ export function drawSetupChartToCanvas(
 
   // Plot area
   const padL = 24;
-  const padR = 132;
+  const padR = 148;
   const padT = 86;
   const padB = 74;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const visibleBars = bars.slice(-55);
+  const visibleBars = bars.slice(-60);
   if (visibleBars.length === 0) {
     ctx.fillStyle = '#64748b';
     ctx.font = '15px Inter, system-ui, sans-serif';
@@ -137,7 +141,7 @@ export function drawSetupChartToCanvas(
     return;
   }
 
-  // Price bounds including Entry/SL/T1/M1/M2 levels close to price
+  // Price bounds including Entry/SL/T1/M1/IDM/CHoCH/BOS/Zones close to price
   let minP = Math.min(...visibleBars.map((b) => b.low));
   let maxP = Math.max(...visibleBars.map((b) => b.high));
   const candidates = [
@@ -147,14 +151,22 @@ export function drawSetupChartToCanvas(
     setup.target2_3R,
     setup.m1High,
     setup.m1Low,
+    setup.idmLevel,
+    setup.chochLevel,
+    setup.bosLevel,
     setup.fvgLow,
     setup.fvgHigh,
+    setup.ifvgLow,
+    setup.ifvgHigh,
     setup.obZone?.low ?? null,
     setup.obZone?.high ?? null,
+    setup.advanceObZone?.low ?? null,
+    setup.advanceObZone?.high ?? null,
+    setup.bobZone?.low ?? null,
+    setup.bobZone?.high ?? null,
   ];
   for (const val of candidates) {
     if (val !== null && Number.isFinite(val)) {
-      // Include level if reasonably within 35% of candle range so candles stay readable
       if (val >= minP * 0.85 && val <= maxP * 1.15) {
         minP = Math.min(minP, val);
         maxP = Math.max(maxP, val);
@@ -181,39 +193,107 @@ export function drawSetupChartToCanvas(
     ctx.fillText(fmtPrice(p, setup.tickSize, setup.symbol, setup.exchange), padL + plotW + 8, y + 4);
   }
 
-  // Shaded Active Zone Box (OB / FVG / BOB / IFVG)
-  const zoneLow =
-    setup.entryModelMatched === 'OB'
-      ? setup.obZone?.low ?? null
-      : setup.entryModelMatched === 'BOB'
-      ? setup.bobZone?.low ?? null
-      : setup.entryModelMatched === 'IFVG'
-      ? setup.ifvgLow
-      : setup.fvgLow ?? setup.obZone?.low ?? null;
-  const zoneHigh =
-    setup.entryModelMatched === 'OB'
-      ? setup.obZone?.high ?? null
-      : setup.entryModelMatched === 'BOB'
-      ? setup.bobZone?.high ?? null
-      : setup.entryModelMatched === 'IFVG'
-      ? setup.ifvgHigh
-      : setup.fvgHigh ?? setup.obZone?.high ?? null;
+  // Helper to draw non-null institutional zones simultaneously (OB, Advance OB, FVG, IFVG, BOB)
+  const drawZoneBox = (
+    low: number | null | undefined,
+    high: number | null | undefined,
+    label: string,
+    fillColor: string,
+    strokeColor: string,
+    textColor: string,
+    dashed = false,
+    xOffset = 0,
+    labelAlignRight = false
+  ) => {
+    if (low == null || high == null || !Number.isFinite(low) || !Number.isFinite(high) || high <= low) return;
+    if (high < minP || low > maxP) return;
+    const yTop = Math.max(padT, toY(high));
+    const yBot = Math.min(padT + plotH, toY(low));
+    const boxX = padL + xOffset;
+    const boxW = Math.max(40, plotW - xOffset);
+    const boxH = Math.max(4, yBot - yTop);
+    ctx.save();
+    ctx.fillStyle = fillColor;
+    ctx.fillRect(boxX, yTop, boxW, boxH);
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = 1.2;
+    if (dashed) ctx.setLineDash([5, 3]);
+    ctx.strokeRect(boxX, yTop, boxW, boxH);
+    ctx.restore();
 
-  if (zoneLow !== null && zoneHigh !== null && zoneHigh > zoneLow) {
-    const yTop = Math.max(padT, toY(zoneHigh));
-    const yBot = Math.min(padT + plotH, toY(zoneLow));
-    ctx.fillStyle = setup.direction === 'BEARISH' ? 'rgba(244, 63, 94, 0.14)' : 'rgba(16, 185, 129, 0.14)';
-    ctx.fillRect(padL, yTop, plotW, Math.max(4, yBot - yTop));
-    ctx.strokeStyle = setup.direction === 'BEARISH' ? 'rgba(244, 63, 94, 0.5)' : 'rgba(16, 185, 129, 0.5)';
-    ctx.strokeRect(padL, yTop, plotW, Math.max(4, yBot - yTop));
-    ctx.fillStyle = setup.direction === 'BEARISH' ? '#fda4af' : '#6ee7b7';
-    ctx.font = 'bold 11px monospace';
-    ctx.fillText(
-      `${setup.entryModelMatched !== 'NONE' ? setup.entryModelMatched : 'ZONE'} AREA`,
-      padL + 8,
-      Math.max(padT + 14, yTop - 5)
-    );
-  }
+    ctx.fillStyle = textColor;
+    ctx.font = 'bold 10px monospace';
+    const tx = labelAlignRight ? boxX + boxW - 8 : boxX + 6;
+    ctx.textAlign = labelAlignRight ? 'right' : 'left';
+    ctx.fillText(label, tx, Math.max(padT + 12, yTop + 11));
+    ctx.textAlign = 'left';
+  };
+
+  const isBear = setup.direction === 'BEARISH';
+  // Order Block (OB)
+  drawZoneBox(
+    setup.obZone?.low,
+    setup.obZone?.high,
+    `OB (${fmtPrice(setup.obZone?.low ?? null, setup.tickSize, setup.symbol, setup.exchange)}–${fmtPrice(setup.obZone?.high ?? null, setup.tickSize, setup.symbol, setup.exchange)})`,
+    isBear ? 'rgba(244, 63, 94, 0.11)' : 'rgba(16, 185, 129, 0.11)',
+    isBear ? 'rgba(244, 63, 94, 0.45)' : 'rgba(16, 185, 129, 0.45)',
+    isBear ? '#fda4af' : '#6ee7b7',
+    false,
+    0,
+    false
+  );
+
+  // Advance OB (Body-Refined Core inside OB)
+  drawZoneBox(
+    setup.advanceObZone?.low,
+    setup.advanceObZone?.high,
+    'ADV OB',
+    'rgba(34, 211, 238, 0.14)',
+    'rgba(34, 211, 238, 0.72)',
+    '#67e8f9',
+    true,
+    Math.floor(plotW * 0.25),
+    true
+  );
+
+  // Fair Value Gap (FVG)
+  drawZoneBox(
+    setup.fvgLow,
+    setup.fvgHigh,
+    'FVG',
+    'rgba(245, 158, 11, 0.12)',
+    'rgba(245, 158, 11, 0.55)',
+    '#fcd34d',
+    false,
+    Math.floor(plotW * 0.12),
+    true
+  );
+
+  // Inverted FVG (IFVG)
+  drawZoneBox(
+    setup.ifvgLow,
+    setup.ifvgHigh,
+    'IFVG',
+    'rgba(168, 85, 247, 0.12)',
+    'rgba(168, 85, 247, 0.55)',
+    '#d8b4fe',
+    true,
+    Math.floor(plotW * 0.18),
+    false
+  );
+
+  // Breaker Block (BOB)
+  drawZoneBox(
+    setup.bobZone?.low,
+    setup.bobZone?.high,
+    'BOB',
+    'rgba(56, 189, 248, 0.10)',
+    'rgba(56, 189, 248, 0.50)',
+    '#7dd3fc',
+    true,
+    Math.floor(plotW * 0.08),
+    false
+  );
 
   // Candlesticks
   const stepX = plotW / visibleBars.length;
@@ -240,19 +320,21 @@ export function drawSetupChartToCanvas(
     ctx.fillRect(x - candleW / 2, bodyTop, candleW, bodyH);
   });
 
-  // Helper to draw labelled horizontal trade level lines
+  // Helper to draw labelled horizontal trade & structure lines
+  const usedLabelYs: number[] = [];
   const drawLevelLine = (
     price: number | null,
     label: string,
     color: string,
-    dashed = false
+    dashed = false,
+    lineWidth = 1.4
   ) => {
     if (price === null || !Number.isFinite(price)) return;
     if (price < minP || price > maxP) return;
     const y = toY(price);
     ctx.save();
     ctx.strokeStyle = color;
-    ctx.lineWidth = dashed ? 1.2 : 1.8;
+    ctx.lineWidth = lineWidth;
     if (dashed) ctx.setLineDash([6, 4]);
     ctx.beginPath();
     ctx.moveTo(padL, y);
@@ -260,20 +342,69 @@ export function drawSetupChartToCanvas(
     ctx.stroke();
     ctx.restore();
 
-    // Right price pill tag
+    // Prevent right-side price pill overlaps
+    let tagY = y;
+    for (const prevY of usedLabelYs) {
+      if (Math.abs(tagY - prevY) < 20) {
+        tagY = prevY + 20;
+      }
+    }
+    tagY = Math.min(padT + plotH - 10, Math.max(padT + 10, tagY));
+    usedLabelYs.push(tagY);
+
     ctx.fillStyle = color;
-    ctx.fillRect(padL + plotW + 4, y - 10, padR - 10, 20);
+    ctx.fillRect(padL + plotW + 4, tagY - 9, padR - 8, 18);
     ctx.fillStyle = '#090d16';
     ctx.font = 'bold 10px monospace';
-    ctx.fillText(`${label} ${roundToTick(price, setup.tickSize)}`, padL + plotW + 8, y + 4);
+    ctx.fillText(`${label} ${roundToTick(price, setup.tickSize)}`, padL + plotW + 8, tagY + 4);
   };
 
-  drawLevelLine(setup.m1High, 'M1H', '#64748b', true);
-  drawLevelLine(setup.m1Low, 'M1L', '#64748b', true);
-  drawLevelLine(entryVal, 'ENT', '#38bdf8', false);
-  drawLevelLine(setup.stopLoss, 'SL', '#fb7185', false);
-  drawLevelLine(setup.target1_2R, '2R', '#34d399', true);
-  drawLevelLine(setup.target2_3R, '3R', '#10b981', false);
+  drawLevelLine(setup.m1High, 'M1H', '#64748b', true, 1.1);
+  drawLevelLine(setup.m1Low, 'M1L', '#64748b', true, 1.1);
+  drawLevelLine(setup.idmLevel, setup.idmSwept ? 'IDM✓' : 'IDM', '#f59e0b', true, 1.4);
+  drawLevelLine(setup.chochLevel, 'CHoCH', '#2dd4bf', true, 1.3);
+  drawLevelLine(setup.bosLevel, 'BOS', '#38bdf8', true, 1.3);
+  drawLevelLine(entryVal, 'ENT', '#0ea5e9', false, 1.8);
+  drawLevelLine(setup.stopLoss, 'SL', '#fb7185', false, 1.8);
+  drawLevelLine(setup.target1_2R, '2R', '#34d399', true, 1.4);
+  drawLevelLine(setup.target2_3R, '3R', '#10b981', false, 1.8);
+
+  // Structural Event Bar Markers (Sweep, IDM, IDM✓, CHoCH, BOS, Retest✓)
+  const drawBarEventMarker = (
+    barTime: string | null | undefined,
+    label: string,
+    color: string,
+    placeBelow: boolean
+  ) => {
+    if (!barTime) return;
+    const idx = visibleBars.findIndex((b) => b.time === barTime);
+    if (idx < 0) return;
+    const b = visibleBars[idx];
+    const x = padL + idx * stepX + stepX / 2;
+    const yBase = placeBelow ? Math.min(padT + plotH - 14, toY(b.low) + 14) : Math.max(padT + 14, toY(b.high) - 14);
+
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, yBase, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.font = 'bold 9px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, x, placeBelow ? yBase + 12 : yBase - 8);
+    ctx.restore();
+  };
+
+  drawBarEventMarker(setup.sweepTime, 'SWEEP', '#f43f5e', setup.direction !== 'BEARISH');
+  drawBarEventMarker(setup.idmTime, 'IDM', '#fbbf24', setup.direction !== 'BEARISH');
+  if (setup.idmSwept) {
+    drawBarEventMarker(setup.idmSweepTime, 'IDM✓', '#f59e0b', setup.direction !== 'BEARISH');
+  }
+  drawBarEventMarker(setup.chochTime, 'CHoCH', '#2dd4bf', setup.direction === 'BEARISH');
+  drawBarEventMarker(setup.bosTime, 'BOS', '#38bdf8', setup.direction === 'BEARISH');
+  if (setup.retestConfirmed) {
+    drawBarEventMarker(setup.confirmCandleTime, 'RETEST✓', '#34d399', setup.direction !== 'BEARISH');
+  }
 
   // Time axis labels (start, middle, end)
   ctx.fillStyle = '#64748b';

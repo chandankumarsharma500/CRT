@@ -711,7 +711,10 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                         {item.crtStatus}
                       </span>
                     </td>
-                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">{item.smcStatus}</td>
+                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">
+                      <div>{item.smcStatus}</div>
+                      <div className="text-[11px] text-amber-600 dark:text-amber-400">{item.idmStatus}</div>
+                    </td>
                     <td className="py-3 px-4 text-slate-700 dark:text-slate-300">{item.fvgStatus}</td>
                     <td className="py-3 px-4 text-right font-mono font-bold tabular-nums">
                       <span className={
@@ -1069,10 +1072,18 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                       <div className="text-slate-900 dark:text-slate-200">{row.crtStatus}</div>
                       <div className="text-[11px] text-slate-500">{row.liquiditySweepStatus}</div>
                     </td>
-                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">{row.smcStatus}</td>
+                    <td className="py-3 px-4 font-mono text-slate-700 dark:text-slate-300">
+                      <div>{row.smcStatus}</div>
+                      <div className="text-[11px] text-amber-600 dark:text-amber-400">{row.idmStatus}</div>
+                    </td>
                     <td className="py-3 px-4">
                       <div className="text-slate-900 dark:text-slate-200">{row.fvgStatus}</div>
                       <div className="text-[11px] text-slate-500">{row.orderBlockStatus}</div>
+                      {row.advanceObZone && (
+                        <div className="text-[10px] font-mono tabular-nums text-cyan-600 dark:text-cyan-400">
+                          AdvOB {formatPrice(row.advanceObZone.bottom, row.decimals)}–{formatPrice(row.advanceObZone.top, row.decimals)}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-4">
                       <div className="text-slate-900 dark:text-slate-200">{row.supplyDemandZone}</div>

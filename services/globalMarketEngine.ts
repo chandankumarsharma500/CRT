@@ -116,10 +116,14 @@ export interface GlobalOpportunity {
   bosConfirmed: boolean;
   chochConfirmed: boolean;
   mssConfirmed: boolean;
+  idmStatus: string;
+  idmSwept: boolean;
+  idmLevel: number | null;
   fvgStatus: string;
   fvgZone: { top: number; bottom: number; quality: number; retested: boolean } | null;
   orderBlockStatus: string;
   orderBlockZone: { top: number; bottom: number } | null;
+  advanceObZone: { top: number; bottom: number } | null;
   supplyDemandZone: string;
   premiumDiscountStatus: 'DEEP_DISCOUNT' | 'DISCOUNT' | 'EQUILIBRIUM' | 'PREMIUM' | 'DEEP_PREMIUM';
   premiumDiscountPct: number;
@@ -614,12 +618,7 @@ function evaluateInstrumentDirection(
   if (chochConfirmed) smcStatusParts.push('CHoCH');
   const smcStatus = smcStatusParts.length > 0 ? smcStatusParts.join(' + ') : m15Struct.bias === expectedBias ? 'Trend Aligned' : 'Consolidation';
 
-  // 4. Order Blocks & Supply/Demand
-  const orderBlockStatus = activeOb
-    ? `${direction === 'LONG' ? 'Demand OB' : 'Supply OB'} (${activeOb.bottom.toFixed(inst.decimals)}–${activeOb.top.toFixed(inst.decimals)})`
-    : 'No Active OB';
-
-  // 5. Dealing Range Premium & Discount
+  // 4. Dealing Range Premium & Discount
   const dealingWindow = primary.slice(-60);
   const rangeHigh = Math.max(...dealingWindow.map((b) => b.high));
   const rangeLow = Math.min(...dealingWindow.map((b) => b.low));
@@ -627,6 +626,57 @@ function evaluateInstrumentDirection(
   const pct = Math.min(100, Math.max(0, ((price - rangeLow) / span) * 100));
   const premiumDiscountStatus: GlobalOpportunity['premiumDiscountStatus'] =
     pct <= 25 ? 'DEEP_DISCOUNT' : pct < 48 ? 'DISCOUNT' : pct <= 52 ? 'EQUILIBRIUM' : pct < 75 ? 'PREMIUM' : 'DEEP_PREMIUM';
+
+  // 5. Order Blocks, Advance OB & IDM (Inducement)
+  const orderBlockStatus = activeOb
+    ? `${direction === 'LONG' ? 'Demand OB' : 'Supply OB'} (${activeOb.bottom.toFixed(inst.decimals)}–${activeOb.top.toFixed(inst.decimals)})`
+    : 'No Active OB';
+
+  let advanceObZone: { top: number; bottom: number } | null = null;
+  if (activeOb && primary[activeOb.barIndex]) {
+    const b = primary[activeOb.barIndex];
+    const bLow = Math.min(b.open, b.close);
+    const bHigh = Math.max(b.open, b.close);
+    const bSpan = Math.max(1e-6, b.high - b.low);
+    const useBody = bHigh - bLow >= bSpan * 0.3;
+    advanceObZone = {
+      top: Number((useBody ? bHigh : activeOb.top).toFixed(inst.decimals)),
+      bottom: Number((useBody ? bLow : activeOb.bottom).toFixed(inst.decimals)),
+    };
+  }
+
+  let idmLevel: number | null = null;
+  let idmSwept = false;
+  let idmStatus = 'No IDM';
+  const idmLookbackStart = Math.max(2, primary.length - 48);
+  const zoneFloor = activeOb?.bottom ?? activeFvg?.bottom ?? rangeLow;
+  const zoneCeil = activeOb?.top ?? activeFvg?.top ?? rangeHigh;
+  for (let i = idmLookbackStart; i < primary.length - 2; i++) {
+    const prev = primary[i - 1];
+    const cur = primary[i];
+    const next = primary[i + 1];
+    if (direction === 'LONG' && cur.low < prev.low && cur.low <= next.low && cur.low > zoneFloor) {
+      idmLevel = Number(cur.low.toFixed(inst.decimals));
+      const swept = primary.slice(i + 1).some((x) => x.low < cur.low && x.close >= zoneFloor);
+      if (swept) {
+        idmSwept = true;
+        idmStatus = `IDM Swept @ ${idmLevel.toFixed(inst.decimals)}`;
+        break;
+      } else {
+        idmStatus = `IDM Resting @ ${idmLevel.toFixed(inst.decimals)}`;
+      }
+    } else if (direction === 'SHORT' && cur.high > prev.high && cur.high >= next.high && cur.high < zoneCeil) {
+      idmLevel = Number(cur.high.toFixed(inst.decimals));
+      const swept = primary.slice(i + 1).some((x) => x.high > cur.high && x.close <= zoneCeil);
+      if (swept) {
+        idmSwept = true;
+        idmStatus = `IDM Swept @ ${idmLevel.toFixed(inst.decimals)}`;
+        break;
+      } else {
+        idmStatus = `IDM Resting @ ${idmLevel.toFixed(inst.decimals)}`;
+      }
+    }
+  }
 
   const supplyDemandZone =
     direction === 'LONG'
@@ -644,15 +694,24 @@ function evaluateInstrumentDirection(
   // 6. Entry Zone & Retest Proximity + Stop Loss & Targets 1, 2, 3
   const fvgMid = activeFvg ? (activeFvg.top + activeFvg.bottom) / 2 : null;
   const obMid = activeOb ? (activeOb.top + activeOb.bottom) / 2 : null;
-  const entryPriceRaw = fvgMid ?? obMid ?? price;
-  const entryZoneTop = activeFvg ? activeFvg.top : activeOb ? activeOb.top : price + atr * 0.25;
-  const entryZoneBottom = activeFvg ? activeFvg.bottom : activeOb ? activeOb.bottom : price - atr * 0.25;
+  const discountPremiumOk =
+    direction === 'LONG' ? pct <= 65 : pct >= 35;
+
+  // When price is extended away from discount/premium, prefer deeper institutional Demand/Supply OB for pullback retest
+  const preferDeeperOb =
+    !discountPremiumOk &&
+    obMid !== null &&
+    (fvgMid === null || (direction === 'LONG' ? obMid < fvgMid : obMid > fvgMid));
+
+  const entryPriceRaw = preferDeeperOb ? (obMid as number) : (fvgMid ?? obMid ?? price);
+  const entryZoneTop = preferDeeperOb && activeOb ? activeOb.top : activeFvg ? activeFvg.top : activeOb ? activeOb.top : price + atr * 0.25;
+  const entryZoneBottom = preferDeeperOb && activeOb ? activeOb.bottom : activeFvg ? activeFvg.bottom : activeOb ? activeOb.bottom : price - atr * 0.25;
 
   const insideOrTouchingEntryZone =
     (price >= entryZoneBottom - atr * 0.35 && price <= entryZoneTop + atr * 0.35) ||
     Math.abs(price - entryPriceRaw) <= atr * 0.45;
 
-  const entryPrice = Number((insideOrTouchingEntryZone ? price : entryPriceRaw).toFixed(inst.decimals));
+  const entryPrice = Number((insideOrTouchingEntryZone && discountPremiumOk ? price : entryPriceRaw).toFixed(inst.decimals));
   const recentSwingLow = swingLows.length > 0 ? swingLows[swingLows.length - 1].price : rangeLow;
   const recentSwingHigh = swingHighs.length > 0 ? swingHighs[swingHighs.length - 1].price : rangeHigh;
 
@@ -676,8 +735,6 @@ function evaluateInstrumentDirection(
   // 7. Strict Classification (A: ENTRY_READY, B: WAITING_FOR_RETEST, C: DEVELOPING_SETUP, D: INVALIDATED)
   const hasCoreTrigger = (crtConfirmed || liquiditySweepConfirmed) && (mssConfirmed || bosConfirmed || chochConfirmed);
   const hasZone = Boolean((activeFvg && !activeFvg.mitigated) || activeOb);
-  const discountPremiumOk =
-    direction === 'LONG' ? pct <= 65 : pct >= 35;
   const thesisBroken =
     oppositeInvalidated ||
     (direction === 'LONG' && price < stopLoss) ||
@@ -693,7 +750,7 @@ function evaluateInstrumentDirection(
       : `Price breached stop invalidation level (${stopLoss})`;
   } else if (hasCoreTrigger && hasZone && alignedCount >= 2 && discountPremiumOk && insideOrTouchingEntryZone) {
     classification = 'ENTRY_READY';
-  } else if (hasCoreTrigger && hasZone && discountPremiumOk) {
+  } else if (hasCoreTrigger && hasZone && (discountPremiumOk || (crtConfirmed && mssConfirmed))) {
     classification = 'WAITING_FOR_RETEST';
   } else {
     classification = 'DEVELOPING_SETUP';
@@ -742,6 +799,7 @@ function evaluateInstrumentDirection(
   if (crtConfirmed) algoTags.push('CRT Sweep');
   if (mssConfirmed) algoTags.push('MSS');
   else if (bosConfirmed) algoTags.push('BOS');
+  if (idmSwept) algoTags.push('IDM✓');
   if (activeFvg && !activeFvg.mitigated) algoTags.push('FVG');
   if (activeOb) algoTags.push('OB');
   const algorithmName = algoTags.length > 0 ? algoTags.join(' + ') : 'SMC Structure Scan';
@@ -787,6 +845,9 @@ function evaluateInstrumentDirection(
     bosConfirmed,
     chochConfirmed,
     mssConfirmed,
+    idmStatus,
+    idmSwept,
+    idmLevel,
     fvgStatus,
     fvgZone: activeFvg
       ? {
@@ -800,6 +861,7 @@ function evaluateInstrumentDirection(
     orderBlockZone: activeOb
       ? { top: Number(activeOb.top.toFixed(inst.decimals)), bottom: Number(activeOb.bottom.toFixed(inst.decimals)) }
       : null,
+    advanceObZone,
     supplyDemandZone,
     premiumDiscountStatus,
     premiumDiscountPct: Number(pct.toFixed(1)),

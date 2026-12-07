@@ -425,16 +425,19 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           entryFormatted: formatAssetPrice(opp.entryPrice, opp.symbol, 'GLOBAL'),
           slFormatted: formatAssetPrice(opp.stopLoss, opp.symbol, 'GLOBAL'),
           targetFormatted: formatAssetPrice(opp.target1, opp.symbol, 'GLOBAL'),
-          reason: `${opp.crtStatus} · ${opp.fvgStatus}`,
+          reason: `${opp.crtStatus} · ${opp.fvgStatus}${opp.idmSwept ? ' · IDM✓' : opp.idmLevel !== null ? ' · IDM' : ''}`,
           currency: 'USD_FX',
           onOpen: onOpenGlobalIntel,
         });
       }
     }
 
-    // 3. Algos 5.0 CSIF (India + Global 11)
+    // 3. Algos 5.0 CSIF (India + Global 11) — deduplicated by row.id across snapshots
+    const csifSeen = new Set<string>();
     const csifCombined = [...(csifGlobalSnap?.rows || []), ...(csifIndiaSnap?.rows || [])];
     for (const row of csifCombined) {
+      if (!row?.id || csifSeen.has(row.id)) continue;
+      csifSeen.add(row.id);
       const isGlob = GLOBAL_11_SYMBOL_SET.has(row.symbol) || row.exchange === 'GLOBAL';
       const gTick = isGlob ? globalTicks[row.symbol] : undefined;
       const iQuote = !isGlob ? resolveIndiaLiveQuote(row.symbol) : undefined;
@@ -465,18 +468,26 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         entryFormatted: formatAssetPrice(row.confirmedEntry ?? row.plannedEntry, row.symbol, row.exchange, row.tickSize),
         slFormatted: formatAssetPrice(row.stopLoss, row.symbol, row.exchange, row.tickSize),
         targetFormatted: formatAssetPrice(row.target1_2R, row.symbol, row.exchange, row.tickSize),
-        reason: `${row.entryModelMatched !== 'NONE' ? row.entryModelMatched : row.sweepType} · ${row.locationZone} · MF ${row.moneyFlowAligned ? 'Aligned' : 'Watch'}`,
+        reason: `${row.entryModelMatched !== 'NONE' ? row.entryModelMatched : row.sweepType}${row.idmSwept ? ' · IDM✓' : row.idmLevel !== null ? ' · IDM' : ''}${row.advanceObZone ? ' · AdvOB' : ''} · ${row.locationZone} · MF ${row.moneyFlowAligned ? 'Aligned' : 'Watch'}`,
         currency: isGlob ? 'USD_FX' : 'INR',
         onOpen: () => onOpenAlgos5(isGlob ? 'global' : 'scanner', undefined, row.id),
       });
     }
 
-    out.sort((a, b) => {
+    const dedupedOut: UnifiedSignalRow[] = [];
+    const seenSignalIds = new Set<string>();
+    for (const item of out) {
+      if (seenSignalIds.has(item.id)) continue;
+      seenSignalIds.add(item.id);
+      dedupedOut.push(item);
+    }
+
+    dedupedOut.sort((a, b) => {
       if (a.isReady !== b.isReady) return a.isReady ? -1 : 1;
       if (a.isDeveloping !== b.isDeveloping) return a.isDeveloping ? -1 : 1;
       return b.score - a.score;
     });
-    return out;
+    return dedupedOut;
   }, [
     indiaCrtRows,
     resolveIndiaLiveQuote,
@@ -588,7 +599,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       });
     }
 
-    return list;
+    const seenTradeIds = new Set<string>();
+    return list.filter((t) => {
+      if (seenTradeIds.has(t.id)) return false;
+      seenTradeIds.add(t.id);
+      return true;
+    });
   }, [indiaOrders, globalPaperTrades, csifPaperTrades, resolveIndiaLiveQuote, globalTicks, onOpenTerminal, onOpenGlobalIntel, onOpenAlgos5]);
 
   // Unified P&L split transparently by currency
@@ -643,7 +659,14 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       });
     }
 
-    return alerts.slice(0, 20);
+    const seenAlertIds = new Set<string>();
+    return alerts
+      .filter((a) => {
+        if (seenAlertIds.has(a.id)) return false;
+        seenAlertIds.add(a.id);
+        return true;
+      })
+      .slice(0, 20);
   }, [globalAlerts, unifiedSignals, indiaCrtSyncedAt, csifGlobalSnap, csifIndiaSnap, onOpenGlobalIntel]);
 
   const readyCounts = useMemo(() => {

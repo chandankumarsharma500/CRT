@@ -294,24 +294,34 @@ export interface FusionScannerResult {
   m2Close: number | null;
   m2Date: string;
   sweepType: 'SSL_SWEEP' | 'BSL_SWEEP' | 'DOUBLE_SWEEP' | 'NONE';
+  sweepTime: string | null;
   reclaimed: boolean;
-  // Layer 2 – 11 SMC + ICT Modules
+  // Layer 2 – 11+ SMC + ICT Modules (incl. IDM & Advance OB)
   cisdConfirmed: boolean;
   cisdLevel: number | null;
   cisdTime: string | null;
   chochConfirmed: boolean;
+  chochLevel: number | null;
+  chochTime: string | null;
   bosConfirmed: boolean;
+  bosLevel: number | null;
+  bosTime: string | null;
+  idmLevel: number | null;
+  idmTime: string | null;
+  idmSwept: boolean;
+  idmSweepTime: string | null;
   displacementConfirmed: boolean;
   displacementRatio: number;
   premiumDiscountAligned: boolean;
   locationZone: 'DISCOUNT' | 'PREMIUM' | 'NEUTRAL';
   sdAligned: boolean;
-  // Active FVG / IFVG / OB / BOB / S&D zones
+  // Active FVG / IFVG / OB / Advance OB / BOB / S&D zones
   fvgLow: number | null;
   fvgHigh: number | null;
   ifvgLow: number | null;
   ifvgHigh: number | null;
   obZone: ZoneBox | null;
+  advanceObZone: ZoneBox | null;
   bobZone: ZoneBox | null;
   demandZone: ZoneBox | null;
   supplyZone: ZoneBox | null;
@@ -982,12 +992,21 @@ function runLayer1CrtEngine(crtBars: ScannerBar[]): CrtLayer1Result {
 }
 
 interface EntryEvalResult {
+  sweepTime: string | null;
   cisdConfirmed: boolean;
   cisdIndex: number;
   cisdLevel: number | null;
   cisdTime: string | null;
   chochConfirmed: boolean;
+  chochLevel: number | null;
+  chochTime: string | null;
   bosConfirmed: boolean;
+  bosLevel: number | null;
+  bosTime: string | null;
+  idmLevel: number | null;
+  idmTime: string | null;
+  idmSwept: boolean;
+  idmSweepTime: string | null;
   displacementConfirmed: boolean;
   displacementRatio: number;
   fvgLow: number | null;
@@ -997,6 +1016,7 @@ interface EntryEvalResult {
   ifvgHigh: number | null;
   ifvgFormedIndex: number;
   obZone: ZoneBox | null;
+  advanceObZone: ZoneBox | null;
   bobZone: ZoneBox | null;
   activeZoneLow: number | null;
   activeZoneHigh: number | null;
@@ -1010,7 +1030,7 @@ interface EntryEvalResult {
 
 /**
  * LAYER 2 – SMC/ICT CONFIRMATION ENGINE:
- * Evaluates CISD, CHoCH, BOS, Displacement, FVG, IFVG, OB, BOB, Invalidation,
+ * Evaluates CISD, CHoCH, BOS, IDM, Displacement, FVG, IFVG, OB, Advance OB, BOB, Invalidation,
  * Entry Valid Window, and Retest Confirmation strictly anchored from M2 sweep extreme.
  */
 function evaluateEntryTimeframe(
@@ -1024,12 +1044,21 @@ function evaluateEntryTimeframe(
   m3WindowEndTimestamp?: number
 ): EntryEvalResult {
   const empty: EntryEvalResult = {
+    sweepTime: null,
     cisdConfirmed: false,
     cisdIndex: -1,
     cisdLevel: null,
     cisdTime: null,
     chochConfirmed: false,
+    chochLevel: null,
+    chochTime: null,
     bosConfirmed: false,
+    bosLevel: null,
+    bosTime: null,
+    idmLevel: null,
+    idmTime: null,
+    idmSwept: false,
+    idmSweepTime: null,
     displacementConfirmed: false,
     displacementRatio: 0,
     fvgLow: null,
@@ -1039,6 +1068,7 @@ function evaluateEntryTimeframe(
     ifvgHigh: null,
     ifvgFormedIndex: -1,
     obZone: null,
+    advanceObZone: null,
     bobZone: null,
     activeZoneLow: null,
     activeZoneHigh: null,
@@ -1084,12 +1114,16 @@ function evaluateEntryTimeframe(
     }
   }
 
+  const sweepTime = entryBars[sweepIdx]?.time ?? null;
+
   // 1. CISD + CHoCH
   let cisdConfirmed = false;
   let cisdIndex = -1;
   let cisdLevel: number | null = null;
   let cisdTime: string | null = null;
   let chochConfirmed = false;
+  let chochLevel: number | null = null;
+  let chochTime: string | null = null;
 
   for (let i = Math.max(3, sweepIdx); i < entryBars.length; i++) {
     const cur = entryBars[i];
@@ -1108,7 +1142,11 @@ function evaluateEntryTimeframe(
         cisdLevel = entryBars[seqStart].open;
         cisdTime = cur.time;
         const prevHigh = Math.max(...entryBars.slice(Math.max(0, i - 5), i).map((b) => b.high));
-        chochConfirmed = cur.close > prevHigh;
+        if (cur.close > prevHigh) {
+          chochConfirmed = true;
+          chochLevel = prevHigh;
+          chochTime = cur.time;
+        }
         break;
       }
     } else {
@@ -1126,17 +1164,23 @@ function evaluateEntryTimeframe(
         cisdLevel = entryBars[seqStart].open;
         cisdTime = cur.time;
         const prevLow = Math.min(...entryBars.slice(Math.max(0, i - 5), i).map((b) => b.low));
-        chochConfirmed = cur.close < prevLow;
+        if (cur.close < prevLow) {
+          chochConfirmed = true;
+          chochLevel = prevLow;
+          chochTime = cur.time;
+        }
         break;
       }
     }
   }
 
-  if (!cisdConfirmed) return empty;
+  if (!cisdConfirmed) return { ...empty, sweepTime };
 
   // 2. CHoCH (First Swing Reversal Break after Sweep), BOS (Continuation Structure Break), & Displacement
   const atrEntry = Math.max(0.0001, calcAtr(entryBars, 14));
   let bosConfirmed = false;
+  let bosLevel: number | null = null;
+  let bosTime: string | null = null;
   let displacementConfirmed = false;
   let maxDispScore = 0;
 
@@ -1147,7 +1191,7 @@ function evaluateEntryTimeframe(
   const preSweepSwingLow =
     preSweepSlice.length > 0 ? Math.min(...preSweepSlice.map((b) => b.low)) : entryBars[cisdIndex].low;
 
-  let chochIdx = -1;
+  let chochIdx = chochConfirmed ? cisdIndex : -1;
   let postChochSwing =
     direction === 'BULLISH' ? preSweepSwingHigh : preSweepSwingLow;
 
@@ -1168,9 +1212,15 @@ function evaluateEntryTimeframe(
       if (!chochConfirmed && b.close > preSweepSwingHigh) {
         chochConfirmed = true;
         chochIdx = i;
+        chochLevel = preSweepSwingHigh;
+        chochTime = b.time;
         postChochSwing = b.high;
       } else if (chochConfirmed && i > chochIdx) {
         if (b.close > postChochSwing) {
+          if (!bosConfirmed) {
+            bosLevel = postChochSwing;
+            bosTime = b.time;
+          }
           bosConfirmed = true;
         }
         postChochSwing = Math.max(postChochSwing, b.high);
@@ -1179,9 +1229,15 @@ function evaluateEntryTimeframe(
       if (!chochConfirmed && b.close < preSweepSwingLow) {
         chochConfirmed = true;
         chochIdx = i;
+        chochLevel = preSweepSwingLow;
+        chochTime = b.time;
         postChochSwing = b.low;
       } else if (chochConfirmed && i > chochIdx) {
         if (b.close < postChochSwing) {
+          if (!bosConfirmed) {
+            bosLevel = postChochSwing;
+            bosTime = b.time;
+          }
           bosConfirmed = true;
         }
         postChochSwing = Math.min(postChochSwing, b.low);
@@ -1524,15 +1580,90 @@ function evaluateEntryTimeframe(
         }
       : null;
 
+  // 3E. Advance OB (Refined Institutional Body Block of Origin OB)
+  let advanceObZone: ZoneBox | null = null;
+  if (bestOb) {
+    const obSourceBar = entryBars.find((b) => b.time === bestOb.formedAt);
+    if (obSourceBar) {
+      const span = Math.max(0.0001, obSourceBar.high - obSourceBar.low);
+      const bodyLow = Math.min(obSourceBar.open, obSourceBar.close);
+      const bodyHigh = Math.max(obSourceBar.open, obSourceBar.close);
+      const useBody = bodyHigh - bodyLow >= span * 0.3;
+      const advLow = useBody ? bodyLow : bestOb.low;
+      const advHigh = useBody ? bodyHigh : bestOb.high;
+      advanceObZone = {
+        type: 'OB',
+        direction,
+        low: advLow,
+        high: advHigh,
+        midpoint: (advLow + advHigh) / 2,
+        formedAt: bestOb.formedAt,
+      };
+    }
+  }
+
+  // 4. IDM (Inducement) Liquidity Pool & Sweep Detection after CISD/Displacement
+  let idmLevel: number | null = null;
+  let idmTime: string | null = null;
+  let idmSwept = false;
+  let idmSweepTime: string | null = null;
+  const idmFloor = bestOb?.low ?? chosenZone?.low ?? m2Extreme;
+  const idmCeiling = bestOb?.high ?? chosenZone?.high ?? m2Extreme;
+  const idmStart = Math.max(cisdIndex + 1, 2);
+
+  for (let i = idmStart; i < entryBars.length - 1; i++) {
+    const prev = entryBars[i - 1];
+    const cur = entryBars[i];
+    const next = entryBars[i + 1];
+    if (direction === 'BULLISH') {
+      const isInternalPullbackLow = cur.low < prev.low && cur.low <= next.low;
+      if (isInternalPullbackLow && cur.low > idmFloor && cur.low > entryBars[sweepIdx].low) {
+        idmLevel = cur.low;
+        idmTime = cur.time;
+        for (let m = i + 1; m < entryBars.length; m++) {
+          if (entryBars[m].low < cur.low && entryBars[m].low >= m2Extreme) {
+            idmSwept = true;
+            idmSweepTime = entryBars[m].time;
+            break;
+          }
+        }
+        break;
+      }
+    } else {
+      const isInternalPullbackHigh = cur.high > prev.high && cur.high >= next.high;
+      if (isInternalPullbackHigh && cur.high < idmCeiling && cur.high < entryBars[sweepIdx].high) {
+        idmLevel = cur.high;
+        idmTime = cur.time;
+        for (let m = i + 1; m < entryBars.length; m++) {
+          if (entryBars[m].high > cur.high && entryBars[m].high <= m2Extreme) {
+            idmSwept = true;
+            idmSweepTime = entryBars[m].time;
+            break;
+          }
+        }
+        break;
+      }
+    }
+  }
+
   if (!chosenZone || chosenModel === 'NONE') {
     return {
       ...empty,
+      sweepTime,
       cisdConfirmed,
       cisdIndex,
       cisdLevel,
       cisdTime,
       chochConfirmed,
+      chochLevel,
+      chochTime,
       bosConfirmed,
+      bosLevel,
+      bosTime,
+      idmLevel,
+      idmTime,
+      idmSwept,
+      idmSweepTime,
       displacementConfirmed,
       displacementRatio: maxDispScore,
       fvgLow: bestFvg?.low ?? null,
@@ -1542,6 +1673,7 @@ function evaluateEntryTimeframe(
       ifvgHigh: bestIfvg?.high ?? null,
       ifvgFormedIndex: bestIfvg?.formedIdx ?? -1,
       obZone: toZoneBox('OB', bestOb),
+      advanceObZone,
       bobZone: toZoneBox('BOB', bestBob),
     };
   }
@@ -1560,12 +1692,21 @@ function evaluateEntryTimeframe(
   }
 
   return {
+    sweepTime,
     cisdConfirmed,
     cisdIndex,
     cisdLevel,
     cisdTime,
     chochConfirmed,
+    chochLevel,
+    chochTime,
     bosConfirmed,
+    bosLevel,
+    bosTime,
+    idmLevel,
+    idmTime,
+    idmSwept,
+    idmSweepTime,
     displacementConfirmed,
     displacementRatio: maxDispScore,
     fvgLow: bestFvg?.low ?? null,
@@ -1575,6 +1716,7 @@ function evaluateEntryTimeframe(
     ifvgHigh: bestIfvg?.high ?? null,
     ifvgFormedIndex: bestIfvg?.formedIdx ?? -1,
     obZone: toZoneBox('OB', bestOb),
+    advanceObZone,
     bobZone: toZoneBox('BOB', bestBob),
     activeZoneLow: chosenZone.low,
     activeZoneHigh: chosenZone.high,
@@ -1705,12 +1847,21 @@ export function analyzeSingleSymbolPair(
     m2Close: null,
     m2Date: '--',
     sweepType: 'NONE',
+    sweepTime: null,
     reclaimed: false,
     cisdConfirmed: false,
     cisdLevel: null,
     cisdTime: null,
     chochConfirmed: false,
+    chochLevel: null,
+    chochTime: null,
     bosConfirmed: false,
+    bosLevel: null,
+    bosTime: null,
+    idmLevel: null,
+    idmTime: null,
+    idmSwept: false,
+    idmSweepTime: null,
     displacementConfirmed: false,
     displacementRatio: 0,
     premiumDiscountAligned: false,
@@ -1721,6 +1872,7 @@ export function analyzeSingleSymbolPair(
     ifvgLow: null,
     ifvgHigh: null,
     obZone: null,
+    advanceObZone: null,
     bobZone: null,
     demandZone: null,
     supplyZone: null,
@@ -1845,11 +1997,20 @@ export function analyzeSingleSymbolPair(
             (!sdZones.demandZone || activeReferencePrice > sdZones.demandZone.high)
         );
 
+  enriched.sweepTime = entryEval.sweepTime;
   enriched.cisdConfirmed = entryEval.cisdConfirmed;
   enriched.cisdLevel = entryEval.cisdLevel ? roundToTick(entryEval.cisdLevel, tickSize) : null;
   enriched.cisdTime = entryEval.cisdTime;
   enriched.chochConfirmed = entryEval.chochConfirmed;
+  enriched.chochLevel = entryEval.chochLevel !== null ? roundToTick(entryEval.chochLevel, tickSize) : null;
+  enriched.chochTime = entryEval.chochTime;
   enriched.bosConfirmed = entryEval.bosConfirmed;
+  enriched.bosLevel = entryEval.bosLevel !== null ? roundToTick(entryEval.bosLevel, tickSize) : null;
+  enriched.bosTime = entryEval.bosTime;
+  enriched.idmLevel = entryEval.idmLevel !== null ? roundToTick(entryEval.idmLevel, tickSize) : null;
+  enriched.idmTime = entryEval.idmTime;
+  enriched.idmSwept = entryEval.idmSwept;
+  enriched.idmSweepTime = entryEval.idmSweepTime;
   enriched.displacementConfirmed = entryEval.displacementConfirmed;
   enriched.displacementRatio = entryEval.displacementRatio;
   enriched.premiumDiscountAligned = premiumDiscountAligned;
@@ -1861,6 +2022,7 @@ export function analyzeSingleSymbolPair(
   enriched.ifvgLow = entryEval.ifvgLow !== null ? roundToTick(entryEval.ifvgLow, tickSize) : null;
   enriched.ifvgHigh = entryEval.ifvgHigh !== null ? roundToTick(entryEval.ifvgHigh, tickSize) : null;
   enriched.obZone = entryEval.obZone ?? (dir === 'BULLISH' ? sdZones.obBull : sdZones.obBear);
+  enriched.advanceObZone = entryEval.advanceObZone;
   enriched.bobZone = entryEval.bobZone ?? (dir === 'BULLISH' ? sdZones.bobBull : sdZones.bobBear);
   enriched.entryModelMatched = entryEval.matchedModel;
   enriched.retestConfirmed = entryEval.retestConfirmed;

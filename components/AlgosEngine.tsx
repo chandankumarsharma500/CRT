@@ -13,6 +13,12 @@ import { YahooQuote, yahooFinanceService } from '../services/yahooFinanceService
 import { ClaudeService, ClaudeAction } from '../services/claudeService';
 import { marketHoursService, MarketHoursStatus } from '../services/marketHoursService';
 import { fetchScannerCandles, analyzeMonthlyDailyCRT } from '../services/scanner5Service';
+import {
+  analyzeSingleSymbolPair,
+  APPROVED_MTF_PAIRS,
+  ALL_41_INDIA_INDICES,
+  fetchFusionCandlesBatch,
+} from '../services/csifFusionEngine';
 import { SmartMoneyLogic } from '../services/smartMoneyLogic';
 import { Candle } from '../types';
 import { dhanService } from '../services/dhanService';
@@ -456,9 +462,10 @@ export const AlgosEngine: React.FC = () => {
     isEvaluatingRef.current = true;
     let triggeredCount = 0;
     try {
-      const [{ candlesBySymbol: dailyMap }, { candlesBySymbol: intradayMap }] = await Promise.all([
+      const [{ candlesBySymbol: dailyMap }, { candlesBySymbol: intradayMap }, bars30mMap] = await Promise.all([
         fetchScannerCandles(['^NSEI', '^NSEBANK'], '1d', '6mo'),
         fetchScannerCandles(['^NSEI', '^NSEBANK'], '5m', '5d'),
+        fetchFusionCandlesBatch(['^NSEI', '^NSEBANK'], '30m', '1mo'),
       ]);
 
       const nifty5m = (intradayMap['^NSEI'] ?? []).map((b): Candle => ({
@@ -553,22 +560,58 @@ export const AlgosEngine: React.FC = () => {
         return false;
       };
 
-      // 1. Ayub Rana CRT Master (CRT + Key Levels) on real Daily + 5m OHLCV + Vega/Flow Anti-Trap
+      // 1. Ayub Rana CRT Master (Monthly->Daily CRT with automatic Daily->30m CSIF CRT+SMC fallback) + Vega/Flow Anti-Trap
       const crtStrat = activeStrats.find(s => s.id === 'crt_05_eq');
       if (crtStrat) {
         const crtNifty = analyzeMonthlyDailyCRT('^NSEI', 'NIFTY 50', dailyMap['^NSEI'] ?? []);
-        if (
-          (crtNifty.setup === 'BUY' || crtNifty.setup === 'SELL') &&
-          crtNifty.entry &&
-          crtNifty.sl &&
-          crtNifty.target &&
-          !isBlockedByVegaOrderFlow(crtNifty.setup)
-        ) {
-          const strike = Math.round(crtNifty.ltp / 50) * 50;
-          const optType = crtNifty.setup === 'BUY' ? 'CE' : 'PE';
-          const riskPts = Math.max(12, Math.round(Math.abs(crtNifty.entry - crtNifty.sl) * 0.45));
-          const rewardPts = Math.max(25, Math.round(Math.abs(crtNifty.target - crtNifty.entry) * 0.45));
-          const optLtp = resolveNiftyOptionLtp(strike, optType, crtNifty.ltp);
+        let crtSide: 'BUY' | 'SELL' | null =
+          (crtNifty.setup === 'BUY' || crtNifty.setup === 'SELL') && crtNifty.entry && crtNifty.sl && crtNifty.target
+            ? crtNifty.setup
+            : null;
+        let crtLtp = crtNifty.ltp;
+        let crtEntry = crtNifty.entry;
+        let crtSl = crtNifty.sl;
+        let crtTarget = crtNifty.target;
+        let crtTag = crtNifty.entryZoneType || 'Monthly Sweep';
+
+        if (!crtSide) {
+          const niftyMeta = ALL_41_INDIA_INDICES.find(u => u.symbol === '^NSEI');
+          const d30Pair = APPROVED_MTF_PAIRS.find(p => p.id === 'DAILY_30M');
+          if (niftyMeta && d30Pair) {
+            const csifNifty = analyzeSingleSymbolPair(
+              niftyMeta,
+              d30Pair,
+              dailyMap['^NSEI'] ?? [],
+              bars30mMap['^NSEI'] ?? [],
+              {
+                universe: 'ALL_INDEX',
+                pairIds: ['DAILY_30M'],
+                directionFilter: 'BOTH',
+                entryModel: 'AUTO',
+                pivotLeft: 3,
+                pivotRight: 3,
+                entryValidCandles: 6,
+                dailyHistoryRange: '6mo',
+                showOnlyActiveOrConfirmed: false,
+              }
+            );
+            if ((csifNifty.status === 'BUY' || csifNifty.status === 'SELL') && csifNifty.confirmedEntry && csifNifty.stopLoss && csifNifty.target1_2R) {
+              crtSide = csifNifty.status;
+              crtLtp = csifNifty.ltp;
+              crtEntry = csifNifty.confirmedEntry;
+              crtSl = csifNifty.stopLoss;
+              crtTarget = csifNifty.target1_2R;
+              crtTag = `Daily->30m ${csifNifty.entryModelMatched}`;
+            }
+          }
+        }
+
+        if (crtSide && crtEntry && crtSl && crtTarget && !isBlockedByVegaOrderFlow(crtSide)) {
+          const strike = Math.round(crtLtp / 50) * 50;
+          const optType = crtSide === 'BUY' ? 'CE' : 'PE';
+          const riskPts = Math.max(12, Math.round(Math.abs(crtEntry - crtSl) * 0.45));
+          const rewardPts = Math.max(25, Math.round(Math.abs(crtTarget - crtEntry) * 0.45));
+          const optLtp = resolveNiftyOptionLtp(strike, optType, crtLtp);
           if (dispatchAlgoOrder({
             strategy: crtStrat,
             symbol: `NIFTY ${strike} ${optType}`,
@@ -577,7 +620,7 @@ export const AlgosEngine: React.FC = () => {
             stopLoss: Math.max(10, Number((optLtp - riskPts).toFixed(1))),
             targetPrice: Number((optLtp + rewardPts).toFixed(1)),
             lotSize: 65,
-            reason: `CRT ${crtNifty.setup} (${crtNifty.entryZoneType || 'Sweep'}) · DOM ${niftyNetImbPct > 0 ? '+' : ''}${niftyNetImbPct}% · BS Δ ${niftyVegaDiff.toFixed(0)}`
+            reason: `CRT ${crtSide} (${crtTag}) · DOM ${niftyNetImbPct > 0 ? '+' : ''}${niftyNetImbPct}% · BS Δ ${niftyVegaDiff.toFixed(0)}`
           })) {
             triggeredCount += 1;
           }
