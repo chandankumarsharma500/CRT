@@ -103,7 +103,7 @@ const INITIAL_STRATEGIES: AlgoStrategy[] = [
     profitFactor: 0,
     targetRR: '1:2.5',
     active: true,
-    lots: 2,
+    lots: 1,
     dailyTrades: 0,
     dailyPnl: 0,
     statusText: 'Armed — Evaluating Daily/5m CRT Sweeps',
@@ -167,13 +167,23 @@ const INITIAL_STRATEGIES: AlgoStrategy[] = [
 ];
 
 const ORDERS_STORAGE_KEY = 'algo_orders_v2';
+const ORDERS_SPAM_CLEANUP_KEY = 'smc_algo_orders_v3_migrated';
+const DAILY_LOCK_STORAGE_KEY = 'smc_algos_daily_lock_v1';
 
 function loadPersistedOrders(): AlgoOrder[] {
   try {
     const raw = localStorage.getItem(ORDERS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    if (!localStorage.getItem(ORDERS_SPAM_CLEANUP_KEY)) {
+      // Remove buggy pre-fix closed auto-spam orders (broken ₹10 SL / 0-PnL square-off loop)
+      const cleaned = parsed.filter((o: AlgoOrder) => o && o.status === 'OPEN');
+      localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(cleaned));
+      localStorage.setItem(ORDERS_SPAM_CLEANUP_KEY, '1');
+      return cleaned;
+    }
+    return parsed;
   } catch {
     return [];
   }
@@ -188,26 +198,27 @@ function calcEmaLast(values: number[], period: number): number[] {
   return out;
 }
 
-const PERM_AUTO_STORAGE_KEY = 'smc_algos_perm_auto_v1';
+const PERM_AUTO_STORAGE_KEY = 'smc_algos_perm_auto_v2';
+const RUNNING_STORAGE_KEY = 'smc_algos_running_v2';
 
 export const AlgosEngine: React.FC = () => {
-  // Master Algo Engine Controls (Respects persisted user preference, defaults to auto-armed)
+  // Master Algo Engine Controls (Opt-in so background option bots never fire unrequested spam)
   const [permanentAuto, setPermanentAuto] = useState<boolean>(() => {
     try {
-      const saved = localStorage.getItem(PERM_AUTO_STORAGE_KEY);
-      return saved === null ? true : saved === 'true';
+      return localStorage.getItem(PERM_AUTO_STORAGE_KEY) === 'true';
     } catch {
-      return true;
+      return false;
     }
   });
   const [masterAlgoRunning, setMasterAlgoRunning] = useState<boolean>(() => {
     try {
-      const perm = localStorage.getItem(PERM_AUTO_STORAGE_KEY);
-      if (perm === null || perm === 'true') return true;
-      const savedRun = localStorage.getItem('smc_algos_running_v1');
-      return savedRun === null ? true : savedRun === 'true';
+      if (localStorage.getItem(PERM_AUTO_STORAGE_KEY) === 'true') {
+        const lockedDate = localStorage.getItem(DAILY_LOCK_STORAGE_KEY);
+        return lockedDate !== getTodayIstKey();
+      }
+      return localStorage.getItem(RUNNING_STORAGE_KEY) === 'true';
     } catch {
-      return true;
+      return false;
     }
   });
   const [executionMode, setExecutionMode] = useState<'PAPER' | 'LIVE'>(() => {
@@ -227,7 +238,7 @@ export const AlgosEngine: React.FC = () => {
 
   useEffect(() => {
     try {
-      localStorage.setItem('smc_algos_running_v1', String(masterAlgoRunning));
+      localStorage.setItem(RUNNING_STORAGE_KEY, String(masterAlgoRunning));
     } catch {}
   }, [masterAlgoRunning]);
 
@@ -377,9 +388,18 @@ export const AlgosEngine: React.FC = () => {
   const lastNiftySpotRef = useRef<number | null>(null);
   const lastBankNiftySpotRef = useRef<number | null>(null);
   const isEvaluatingRef = useRef<boolean>(false);
-  const dailyGuardLockedDateRef = useRef<string | null>(null);
+  const dailyGuardLockedDateRef = useRef<string | null>((() => {
+    try {
+      return localStorage.getItem(DAILY_LOCK_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  })());
   const permanentAutoRef = useRef<boolean>(permanentAuto);
   permanentAutoRef.current = permanentAuto;
+  const lastEvalTimestampRef = useRef<number>(0);
+  const engineBootTimeRef = useRef<number>(Date.now());
+  const lastStratSymFireRef = useRef<Record<string, number>>({});
 
   const dispatchAlgoOrder = (params: {
     strategy: AlgoStrategy;
@@ -397,12 +417,52 @@ export const AlgosEngine: React.FC = () => {
       return false;
     }
 
+    const todayKey = getTodayIstKey();
+    if (dailyGuardLockedDateRef.current === todayKey) {
+      return false;
+    }
+
+    const todayOrders = ordersRef.current.filter(o => (o.tradeDate || todayKey) === todayKey);
+    const todayPnl = todayOrders.reduce((sum, o) => sum + o.pnl, 0);
+    if (todayPnl <= -Math.abs(maxDailyLossRef.current)) {
+      dailyGuardLockedDateRef.current = todayKey;
+      try { localStorage.setItem(DAILY_LOCK_STORAGE_KEY, todayKey); } catch {}
+      setMasterAlgoRunning(false);
+      addLog('RISK', `🚨 MAX DAILY LOSS (-₹${maxDailyLossRef.current}) ALREADY HIT: Naya order block kiya gaya.`);
+      return false;
+    }
+    if (todayPnl >= Math.abs(dailyProfitTargetRef.current)) {
+      dailyGuardLockedDateRef.current = todayKey;
+      try { localStorage.setItem(DAILY_LOCK_STORAGE_KEY, todayKey); } catch {}
+      setMasterAlgoRunning(false);
+      return false;
+    }
+    if (todayOrders.length >= 6) {
+      return false;
+    }
+
     const { strategy, symbol, side, entryPrice, stopLoss, targetPrice, lotSize, reason } = params;
     const qty = strategy.lots * lotSize;
+    if (!Number.isFinite(entryPrice) || entryPrice <= 5 || !Number.isFinite(stopLoss) || stopLoss <= 0) return false;
+    if (side === 'BUY' && stopLoss >= entryPrice) return false;
+
+    const plannedRiskInr = Math.abs(entryPrice - stopLoss) * qty;
+    if (plannedRiskInr > maxDailyLossRef.current * 0.6) {
+      addLog('RISK', `⛔ Order skipped (${symbol}): SL risk ₹${Math.round(plannedRiskInr)} exceeds 60% of Max Daily Loss.`);
+      return false;
+    }
 
     const openOrders = ordersRef.current.filter(o => o.status === 'OPEN');
     if (openOrders.length >= maxOpenPositionsRef.current) return false;
     if (openOrders.some(o => o.strategyId === strategy.id && o.symbol === symbol)) return false;
+
+    // Prevent rapid repeat entries on the same strategy + symbol (min 15 min cooldown, max 2/day per strategy+symbol)
+    const dedupKey = `${strategy.id}|${symbol}`;
+    const lastFired = lastStratSymFireRef.current[dedupKey] || 0;
+    if (Date.now() - lastFired < 15 * 60 * 1000) return false;
+    const samePairToday = todayOrders.filter(o => o.strategyId === strategy.id && o.symbol === symbol).length;
+    if (samePairToday >= 2) return false;
+    lastStratSymFireRef.current[dedupKey] = Date.now();
 
     const autoOrder: AlgoOrder = {
       id: `ORD-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -522,14 +582,15 @@ export const AlgosEngine: React.FC = () => {
               const atmRow = book.rows.find(r => r.strike === strike);
               const rawLtp = isCall ? atmRow?.call?.ltp : atmRow?.put?.ltp;
               const entryPremium = rawLtp && rawLtp > 5 ? Number(rawLtp.toFixed(1)) : Math.max(65, Math.round((book.spotPrice || 25700) * 0.0055));
-              const riskPts = Math.max(15, Math.round(entryPremium * 0.18));
+              const riskPts = Math.min(Math.round(entryPremium * 0.25), Math.max(12, Math.round(entryPremium * 0.18)));
               const rewardPts = Math.round(riskPts * 2.5);
+              const safeSl = Math.max(Number((entryPremium * 0.65).toFixed(1)), Number((entryPremium - riskPts).toFixed(1)));
               if (dispatchAlgoOrder({
                 strategy: vegaStrat,
                 symbol: `NIFTY ${strike} ${isCall ? 'CE' : 'PE'}`,
                 side: 'BUY',
                 entryPrice: entryPremium,
-                stopLoss: Math.max(5, Number((entryPremium - riskPts).toFixed(1))),
+                stopLoss: safeSl,
                 targetPrice: Number((entryPremium + rewardPts).toFixed(1)),
                 lotSize: 65,
                 reason: `Vega×Flow ${combo.verdict} (${combo.convictionScore}%) · BS Δ ${combo.vegaMetrics.difference.toFixed(0)} · DOM ${analysis.netImbalancePct > 0 ? '+' : ''}${analysis.netImbalancePct}%`
@@ -609,15 +670,18 @@ export const AlgosEngine: React.FC = () => {
         if (crtSide && crtEntry && crtSl && crtTarget && !isBlockedByVegaOrderFlow(crtSide)) {
           const strike = Math.round(crtLtp / 50) * 50;
           const optType = crtSide === 'BUY' ? 'CE' : 'PE';
-          const riskPts = Math.max(12, Math.round(Math.abs(crtEntry - crtSl) * 0.45));
-          const rewardPts = Math.max(25, Math.round(Math.abs(crtTarget - crtEntry) * 0.45));
           const optLtp = resolveNiftyOptionLtp(strike, optType, crtLtp);
+          // Scale index spot risk conservatively into realistic intraday option premium risk (never clamp to ₹10)
+          const rawOptRisk = Math.round(Math.abs(crtEntry - crtSl) * 0.12);
+          const riskPts = Math.min(Math.max(15, Math.round(optLtp * 0.25)), Math.max(12, rawOptRisk));
+          const rewardPts = Math.round(riskPts * 2.5);
+          const safeSl = Math.max(Number((optLtp * 0.65).toFixed(1)), Number((optLtp - riskPts).toFixed(1)));
           if (dispatchAlgoOrder({
             strategy: crtStrat,
             symbol: `NIFTY ${strike} ${optType}`,
             side: 'BUY',
             entryPrice: optLtp,
-            stopLoss: Math.max(10, Number((optLtp - riskPts).toFixed(1))),
+            stopLoss: safeSl,
             targetPrice: Number((optLtp + rewardPts).toFixed(1)),
             lotSize: 65,
             reason: `CRT ${crtSide} (${crtTag}) · DOM ${niftyNetImbPct > 0 ? '+' : ''}${niftyNetImbPct}% · BS Δ ${niftyVegaDiff.toFixed(0)}`
@@ -644,13 +708,14 @@ export const AlgosEngine: React.FC = () => {
             const strike = Math.round(latestClose / 50) * 50;
             const optType: 'CE' | 'PE' = isBull ? 'CE' : 'PE';
             const optLtp = resolveNiftyOptionLtp(strike, optType, latestClose);
+            const smcRisk = Math.min(22, Math.max(12, Math.round(optLtp * 0.2)));
             if (dispatchAlgoOrder({
               strategy: smcStrat,
               symbol: `NIFTY ${strike} ${optType}`,
               side: 'BUY',
               entryPrice: optLtp,
-              stopLoss: Math.max(10, Number((optLtp - 22).toFixed(1))),
-              targetPrice: Number((optLtp + 55).toFixed(1)),
+              stopLoss: Math.max(Number((optLtp * 0.7).toFixed(1)), Number((optLtp - smcRisk).toFixed(1))),
+              targetPrice: Number((optLtp + Math.round(smcRisk * 2.5)).toFixed(1)),
               lotSize: 65,
               reason: `5m ${activeZone.pattern} ${activeZone.trend} (${activeZone.bottom.toFixed(0)}–${activeZone.top.toFixed(0)})`
             })) {
@@ -721,13 +786,14 @@ export const AlgosEngine: React.FC = () => {
           const strike = Math.round(closes[i] / 50) * 50;
           const optType: 'CE' | 'PE' = bullishCross ? 'CE' : 'PE';
           const optLtp = resolveNiftyOptionLtp(strike, optType, closes[i]);
+          const vwapRisk = Math.min(18, Math.max(10, Math.round(optLtp * 0.18)));
           if (dispatchAlgoOrder({
             strategy: vwapStrat,
             symbol: `NIFTY ${strike} ${optType}`,
             side: 'BUY',
             entryPrice: optLtp,
-            stopLoss: Math.max(10, Number((optLtp - 18).toFixed(1))),
-            targetPrice: Number((optLtp + 36).toFixed(1)),
+            stopLoss: Math.max(Number((optLtp * 0.72).toFixed(1)), Number((optLtp - vwapRisk).toFixed(1))),
+            targetPrice: Number((optLtp + Math.round(vwapRisk * 2)).toFixed(1)),
             lotSize: 65,
             reason: `5m EMA 9/21 ${bullishCross ? 'Bullish' : 'Bearish'} cross + Session VWAP ₹${vwap.toFixed(1)}`
           })) {
@@ -754,11 +820,9 @@ export const AlgosEngine: React.FC = () => {
       setWsState(state);
     });
 
-    let tickCounter = 0;
     const timer = setInterval(() => {
       const currentMH = marketHoursService.getStatus();
       setBrokerLatency(currentMH.isOpen ? Math.floor(18 + Math.random() * 15) : 0);
-      tickCounter++;
 
       const liveNifty = yahooFinanceService.getQuote('nifty');
       const liveBank = yahooFinanceService.getQuote('bank_nifty');
@@ -836,12 +900,14 @@ export const AlgosEngine: React.FC = () => {
       let triggerDailyLock = false;
       if (hasOpen && todayTotalPnl <= -Math.abs(maxDailyLossRef.current)) {
         dailyGuardLockedDateRef.current = todayKey;
+        try { localStorage.setItem(DAILY_LOCK_STORAGE_KEY, todayKey); } catch {}
         triggerDailyLock = true;
         changed = true;
         pendingLogs.push({ type: 'RISK', message: `🚨 MAX DAILY LOSS (-₹${maxDailyLossRef.current}) BREACHED TODAY! Auto squaring off open positions until tomorrow.` });
         updated = updated.map(o => o.status === 'OPEN' ? { ...o, status: 'SQUARED_OFF' as const } : o);
       } else if (hasOpen && todayTotalPnl >= Math.abs(dailyProfitTargetRef.current)) {
         dailyGuardLockedDateRef.current = todayKey;
+        try { localStorage.setItem(DAILY_LOCK_STORAGE_KEY, todayKey); } catch {}
         triggerDailyLock = true;
         changed = true;
         pendingLogs.push({ type: 'EXECUTION', message: `🏆 DAILY PROFIT TARGET (+₹${dailyProfitTargetRef.current}) ACHIEVED TODAY! Locking profit until tomorrow.` });
@@ -868,12 +934,21 @@ export const AlgosEngine: React.FC = () => {
         dailyGuardLockedDateRef.current !== nowIstKey
       ) {
         dailyGuardLockedDateRef.current = null;
+        try { localStorage.removeItem(DAILY_LOCK_STORAGE_KEY); } catch {}
         setMasterAlgoRunning(true);
         addLog('INFO', `New IST trading day (${nowIstKey}): Permanent Auto automatically re-armed Quant Engine.`);
       }
 
-      // Real Strategy Evaluation strictly during NSE Trading Hours (09:15 AM – 03:15 PM IST) for BOTH Paper & Live
-      if (masterAlgoRunning && currentMH.canExecuteLiveOrders && tickCounter % 30 === 1) {
+      // Real Strategy Evaluation strictly during NSE Trading Hours (09:15 AM – 03:15 PM IST), throttled by real timestamp (60s)
+      const nowMs = Date.now();
+      if (
+        masterAlgoRunning &&
+        currentMH.canExecuteLiveOrders &&
+        dailyGuardLockedDateRef.current !== nowIstKey &&
+        nowMs - engineBootTimeRef.current >= 10_000 &&
+        nowMs - lastEvalTimestampRef.current >= 60_000
+      ) {
+        lastEvalTimestampRef.current = nowMs;
         evaluateRealAlgoSignals();
       }
     }, 1000);
@@ -1197,7 +1272,10 @@ export const AlgosEngine: React.FC = () => {
           <button
             onClick={() => {
               const next = !masterAlgoRunning;
-              if (next) dailyGuardLockedDateRef.current = null;
+              if (next) {
+                dailyGuardLockedDateRef.current = null;
+                try { localStorage.removeItem(DAILY_LOCK_STORAGE_KEY); } catch {}
+              }
               setMasterAlgoRunning(next);
               addLog(next ? 'INFO' : 'RISK', `Master Algo Engine ${next ? 'ACTIVATED' : 'PAUSED'}.`);
             }}
@@ -1222,6 +1300,7 @@ export const AlgosEngine: React.FC = () => {
               setPermanentAuto(next);
               if (next) {
                 dailyGuardLockedDateRef.current = null;
+                try { localStorage.removeItem(DAILY_LOCK_STORAGE_KEY); } catch {}
                 setMasterAlgoRunning(true);
                 setStrategies(prev => prev.map(s => ({ ...s, active: true })));
                 addLog('INFO', 'Permanent Auto LOCKED ON: Quant Engine will stay active automatically across reloads & restarts.');
@@ -1871,7 +1950,18 @@ export const AlgosEngine: React.FC = () => {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {orders.some(o => o.status !== 'OPEN') && (
+              <button
+                onClick={() => {
+                  setOrders(prev => prev.filter(o => o.status === 'OPEN'));
+                  addLog('INFO', 'Cleared closed/squared-off paper orders from history.');
+                }}
+                className="px-3 py-1.5 rounded-xl text-[10px] font-black uppercase border border-rose-500/30 text-rose-400 hover:bg-rose-500/10 transition-colors"
+              >
+                Clear Closed
+              </button>
+            )}
             <div className="flex items-center bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800 text-[10px] font-black uppercase">
               <button
                 onClick={() => setOrderFilter('OPEN')}

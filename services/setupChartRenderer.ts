@@ -131,7 +131,22 @@ export function drawSetupChartToCanvas(
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const visibleBars = bars.slice(-60);
+  const eventTimes = [
+    setup.sweepTime,
+    setup.obZone?.formedAt,
+    setup.idmTime,
+    setup.chochTime,
+    setup.confirmCandleTime,
+  ].filter((t): t is string => Boolean(t));
+  let startIdx = Math.max(0, bars.length - 60);
+  for (const t of eventTimes) {
+    const idx = bars.findIndex((b) => b.time === t);
+    if (idx >= 0) {
+      startIdx = Math.min(startIdx, Math.max(0, idx - 4));
+    }
+  }
+  startIdx = Math.max(startIdx, Math.max(0, bars.length - 115));
+  const visibleBars = bars.slice(startIdx);
   if (visibleBars.length === 0) {
     ctx.fillStyle = '#64748b';
     ctx.font = '15px Inter, system-ui, sans-serif';

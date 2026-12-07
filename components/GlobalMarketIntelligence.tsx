@@ -39,6 +39,7 @@ interface GlobalMarketIntelligenceProps {
 }
 
 const PAPER_TRADES_STORAGE_KEY = 'apex_global_paper_trades_v1';
+const AUTO_PAPER_KEYS_STORAGE_KEY = 'apex_global_auto_paper_keys_v1';
 const ALERT_CONFIG_STORAGE_KEY = 'apex_global_alert_cfg_v1';
 const ALERTS_LOG_STORAGE_KEY = 'apex_global_alerts_log_v1';
 const SEEN_ALERT_KEYS_STORAGE_KEY = 'apex_global_seen_alert_keys_v1';
@@ -116,7 +117,14 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
   const [scannerFilterClass, setScannerFilterClass] = useState<'ALL' | OpportunityClassification>('ALL');
   const [scannerFilterDir, setScannerFilterDir] = useState<'ALL' | TradeDirection>('ALL');
   const [expandedSymbol, setExpandedSymbol] = useState<string | null>(null);
-  const [autoPaperEnabled, setAutoPaperEnabled] = useState<boolean>(true);
+  const [autoPaperEnabled, setAutoPaperEnabled] = useState<boolean>(() => {
+    try {
+      const s = localStorage.getItem('apex_global_auto_paper_enabled_v1');
+      return s === null ? true : s !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [paperRiskUsd, setPaperRiskUsd] = useState<number>(250);
   const [showAlertSettings, setShowAlertSettings] = useState<boolean>(false);
   const [paperTab, setPaperTab] = useState<'ACTIVE' | 'HISTORY'>('ACTIVE');
@@ -170,11 +178,29 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
     } catch {}
   }, [alerts]);
 
+  const autoPaperKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(AUTO_PAPER_KEYS_STORAGE_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) autoPaperKeysRef.current = new Set(arr.slice(-300));
+      }
+    } catch {}
+  }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem(PAPER_TRADES_STORAGE_KEY, JSON.stringify(paperTrades.slice(0, 120)));
+      window.dispatchEvent(new Event('csif-fusion-snapshot-updated'));
     } catch {}
   }, [paperTrades]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('apex_global_auto_paper_enabled_v1', String(autoPaperEnabled));
+    } catch {}
+  }, [autoPaperEnabled]);
 
   const alertConfigRef = useRef(alertConfig);
   alertConfigRef.current = alertConfig;
@@ -283,12 +309,21 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
 
         if (autoPaperRef.current) {
           const todayKey = new Date().toLocaleDateString('en-CA');
-          const readyCandidates = analyzed.top5Opportunities.filter(
-            (opp) => opp.classification === 'ENTRY_READY' && opp.isConfirmed && opp.isFreshLive
-          );
+          const seenSyms = new Set<string>();
+          const readyCandidates = [...analyzed.top5Opportunities, ...analyzed.allDirectionSetups]
+            .filter((opp) => opp.classification === 'ENTRY_READY' && opp.isConfirmed && opp.isFreshLive && opp.price > 0)
+            .sort((a, b) => b.confluenceScore - a.confluenceScore);
+
+          let addedAny = false;
           for (const opp of readyCandidates) {
+            if (seenSyms.has(opp.symbol)) continue;
+            seenSyms.add(opp.symbol);
+            const sigKey = `${opp.symbol}|${opp.direction}|${opp.entryPrice.toFixed(opp.decimals)}|${todayKey}`;
+            if (autoPaperKeysRef.current.has(sigKey)) continue;
             if (working.some((t) => t.status === 'OPEN' && t.symbol === opp.symbol)) continue;
-            if (working.filter((t) => t.status === 'OPEN').length >= 4) break;
+            if (working.filter((t) => t.status === 'OPEN').length >= 11) break;
+            autoPaperKeysRef.current.add(sigKey);
+            addedAny = true;
             const riskPerUnit = Math.max(Math.abs(opp.entryPrice - opp.stopLoss), opp.price * 0.001);
             const units = Number((paperRiskRef.current / riskPerUnit).toFixed(opp.price < 10 ? 0 : 4));
             working = [
@@ -298,7 +333,7 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                 category: opp.category,
                 decimals: opp.decimals,
                 direction: opp.direction,
-                algorithmName: opp.algorithmName,
+                algorithmName: `${opp.algorithmName} · AUTO`,
                 classificationAtEntry: opp.classification,
                 confluenceScore: opp.confluenceScore,
                 entryPrice: opp.price,
@@ -318,6 +353,14 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
               },
               ...working,
             ].slice(0, 120);
+          }
+          if (addedAny) {
+            try {
+              localStorage.setItem(
+                AUTO_PAPER_KEYS_STORAGE_KEY,
+                JSON.stringify(Array.from(autoPaperKeysRef.current).slice(-300))
+              );
+            } catch {}
           }
         }
         return working;

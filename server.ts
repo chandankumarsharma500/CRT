@@ -3,6 +3,14 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, type GenerateContentResponse } from '@google/genai';
+import {
+  APPROVED_MTF_PAIRS,
+  GLOBAL_11_UNIVERSE,
+  analyzeSingleSymbolPair,
+  roundToTick,
+  type CoreEntryZoneModel,
+  type FusionPaperTrade,
+} from './services/csifFusionEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -600,7 +608,7 @@ async function startServer() {
           Accept: 'application/json, text/plain, */*',
           Referer: 'https://www.nseindia.com/market-data/live-market-indices',
         },
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(3500),
       });
       if (!resp.ok) return out;
       const json = (await resp.json()) as {
@@ -826,21 +834,11 @@ async function startServer() {
     }
   }
 
-  app.get('/api/yahoo-quotes', async (req: Request, res: Response) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
+  let yahooQuotesInFlight: Promise<Record<string, unknown>> | null = null;
 
-    try {
-      const now = Date.now();
-      const force = req.query.force === '1' || req.query.force === 'true';
-      if (!force && yahooQuotesCache && now - yahooQuotesCache.timestamp < 3000) {
-        res.json({ status: 'MULTI_SITE_LIVE', cached: true, ...yahooQuotesCache });
-        return;
-      }
-
-      // Query NSE Official, Moneycontrol (Sensex/Nifty), TradingView Scanner & Yahoo in parallel
+  async function refreshYahooQuotesSnapshot(now: number): Promise<Record<string, unknown>> {
+    if (yahooQuotesInFlight) return yahooQuotesInFlight;
+    yahooQuotesInFlight = (async () => {
       const [nseRes, mcSensexRes, mcNiftyRes, tvRes] = await Promise.all([
         fetchNseOfficialAllIndices(now),
         fetchMoneycontrolIndex('in%3BSEN', 'sensex', '^BSESN', 'BSE SENSEX', now),
@@ -873,17 +871,16 @@ async function startServer() {
         }
       }
 
-      // Fetch any remaining symbols (global commodities like Gold/Crude, BSE Bankex, or fallback) from Yahoo v8 (q1 -> q2)
       const missingItems = YAHOO_QUOTE_SYMBOLS.filter((item) => !quotesMap[item.id]);
       if (missingItems.length > 0) {
         await Promise.allSettled(
           missingItems.map(async (item) => {
-            for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
+            for (const host of ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']) {
               try {
                 const url = `https://${host}/v8/finance/chart/${encodeURIComponent(item.symbol)}?interval=1d&range=1d&_=${now}`;
                 const resp = await fetch(url, {
                   headers: { 'User-Agent': BROWSER_USER_AGENT },
-                  signal: AbortSignal.timeout(4000),
+                  signal: AbortSignal.timeout(5500),
                 });
                 if (!resp.ok) continue;
                 const data = (await resp.json()) as {
@@ -927,20 +924,64 @@ async function startServer() {
                 };
                 return;
               } catch {
-                // Try query2 mirror
+                // Try fallback Yahoo host
               }
             }
           })
         );
       }
 
+      const mergedQuotes: Record<string, unknown> = {
+        ...(yahooQuotesCache?.quotes || {}),
+        ...quotesMap,
+      };
+      if (Object.keys(mergedQuotes).length > 0) {
+        const isPartial = Object.keys(mergedQuotes).length < 12;
+        yahooQuotesCache = {
+          timestamp: isPartial ? Date.now() - 25_000 : Date.now(),
+          quotes: mergedQuotes,
+        };
+      }
+      return mergedQuotes;
+    })().finally(() => {
+      yahooQuotesInFlight = null;
+    });
+    return yahooQuotesInFlight;
+  }
+
+  app.get('/api/yahoo-quotes', async (req: Request, res: Response) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
+    try {
+      const now = Date.now();
+      const force = req.query.force === '1' || req.query.force === 'true';
+      if (!force && yahooQuotesCache) {
+        const age = now - yahooQuotesCache.timestamp;
+        if (age < 4000) {
+          res.json({ status: 'MULTI_SITE_LIVE', cached: true, ...yahooQuotesCache });
+          return;
+        }
+        if (age < 30000) {
+          refreshYahooQuotesSnapshot(now).catch(() => {});
+          res.json({ status: 'MULTI_SITE_LIVE', cached: true, staleRefreshing: true, ...yahooQuotesCache });
+          return;
+        }
+      }
+
+      const quotesMap = await refreshYahooQuotesSnapshot(now);
+      if (Object.keys(quotesMap).length === 0 && yahooQuotesCache) {
+        res.json({ status: 'MULTI_SITE_LIVE', cached: true, ...yahooQuotesCache });
+        return;
+      }
       if (Object.keys(quotesMap).length === 0) {
         res.status(502).json({ status: 'ERROR', error: 'Unable to fetch live quotes from market websites.' });
         return;
       }
 
-      yahooQuotesCache = { timestamp: now, quotes: quotesMap };
-      res.json({ status: 'MULTI_SITE_LIVE', cached: false, timestamp: now, quotes: quotesMap });
+      res.json({ status: 'MULTI_SITE_LIVE', cached: false, timestamp: Date.now(), quotes: quotesMap });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(500).json({ status: 'ERROR', error: message });
@@ -1522,7 +1563,7 @@ async function startServer() {
           'User-Agent': BROWSER_USER_AGENT,
           Accept: 'application/json, text/plain, */*',
         },
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(26000),
       });
       if (!resp.ok) return null;
 
@@ -1644,6 +1685,140 @@ async function startServer() {
     }
   }
 
+  const optionChainInFlight = new Map<string, Promise<OptionChainPayload>>();
+
+  async function refreshOptionChainPayload(
+    meta: OptionChainMeta,
+    requestedExpiry: string,
+    accessToken: string,
+    clientId: string,
+    cacheKey: string
+  ): Promise<OptionChainPayload> {
+    const existingFlight = optionChainInFlight.get(cacheKey);
+    if (existingFlight) return existingFlight;
+
+    const p = (async () => {
+      const isValidDhan =
+        Boolean(accessToken && clientId) &&
+        !clientId.toLowerCase().includes('demo') &&
+        !accessToken.toLowerCase().includes('demo') &&
+        accessToken.length >= 12 &&
+        meta.dhanScrip > 0;
+
+      const now = Date.now();
+      let payload: OptionChainPayload | null = null;
+
+      if (isValidDhan) {
+        payload = await fetchDhanOptionChain(meta, requestedExpiry, accessToken, clientId);
+      }
+
+      if (!payload && meta.growwSlug) {
+        payload = await fetchGrowwOptionChain(meta, requestedExpiry);
+      }
+
+      if (!payload && meta.nseSymbol && !meta.growwSlug) {
+        payload = await fetchNseOptionChain(meta, requestedExpiry);
+      }
+
+      if (!payload) {
+        const prevGood = optionChainCache.get(cacheKey);
+        if (prevGood && prevGood.payload.source !== 'UNAVAILABLE' && now - prevGood.timestamp < 5 * 60_000) {
+          return { ...prevGood.payload, cached: true };
+        }
+        const fallbackExpiries = getUpcomingFallbackExpiries(meta.canonical, 5);
+        payload = {
+          source: 'UNAVAILABLE',
+          symbol: meta.canonical,
+          spotPrice: 0,
+          expiryDates: fallbackExpiries,
+          activeExpiry:
+            requestedExpiry && fallbackExpiries.includes(requestedExpiry)
+              ? requestedExpiry
+              : fallbackExpiries[0] || '',
+          pcr: null,
+          totalCallOi: 0,
+          totalPutOi: 0,
+          totalCallOiChange: 0,
+          totalPutOiChange: 0,
+          maxPain: null,
+          maxCallOiStrike: null,
+          maxPutOiStrike: null,
+          timestamp: now,
+          message: meta.nseSymbol
+            ? 'Live exchange OI requires DhanHQ credentials in Broker Connect when public option feeds rate-limit.'
+            : `${meta.canonical} live OI requires DhanHQ credentials in Broker Connect.`,
+          rows: [],
+        };
+      }
+
+      // Enrich missing spotPrice from live TradingView / Moneycontrol / Yahoo feed
+      if (!payload.spotPrice || payload.spotPrice <= 0) {
+        try {
+          const canonicalYahooMap: Record<string, string> = {
+            NIFTY: '^NSEI',
+            BANKNIFTY: '^NSEBANK',
+            FINNIFTY: 'NIFTY_FIN_SERVICE.NS',
+            MIDCPNIFTY: '^NSEMDCP50',
+            SENSEX: '^BSESN',
+            BANKEX: 'BSE-BANK.BO',
+          };
+          const symKey = canonicalYahooMap[meta.canonical] || (meta.isEquity ? `${meta.canonical}.NS` : undefined);
+          if (meta.canonical === 'SENSEX') {
+            const mc = await fetchMoneycontrolIndex('in%3BSEN', 'sensex', '^BSESN', 'BSE SENSEX', now);
+            if (mc?.price) {
+              payload.spotPrice = mc.price;
+              payload.spotChange = mc.change;
+              payload.spotChangePercent = mc.changePercent;
+            }
+          }
+          if ((!payload.spotPrice || payload.spotPrice <= 0) && symKey) {
+            const tvMap = await fetchTradingViewIndiaBatch([symKey], now);
+            const tvSpot = tvMap[symKey];
+            if (tvSpot?.price) {
+              payload.spotPrice = tvSpot.price;
+              payload.spotChange = tvSpot.change;
+              payload.spotChangePercent = tvSpot.changePercent;
+            }
+          }
+          if ((!payload.spotPrice || payload.spotPrice <= 0) && symKey) {
+            for (const host of ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']) {
+              try {
+                const yr = await fetch(`https://${host}/v8/finance/chart/${encodeURIComponent(symKey)}?interval=1d&range=1d`, {
+                  headers: { 'User-Agent': BROWSER_USER_AGENT },
+                  signal: AbortSignal.timeout(4500),
+                });
+                if (!yr.ok) continue;
+                const yj = (await yr.json()) as { chart?: { result?: Array<{ meta?: { regularMarketPrice?: number; chartPreviousClose?: number } }> } };
+                const lp = yj?.chart?.result?.[0]?.meta?.regularMarketPrice;
+                const prev = yj?.chart?.result?.[0]?.meta?.chartPreviousClose || lp || 0;
+                if (typeof lp === 'number' && lp > 0) {
+                  payload.spotPrice = Number(lp.toFixed(2));
+                  payload.spotChange = Number((lp - prev).toFixed(2));
+                  payload.spotChangePercent = prev > 0 ? Number((((lp - prev) / prev) * 100).toFixed(2)) : 0;
+                  break;
+                }
+              } catch {
+                // try next host
+              }
+            }
+          }
+        } catch {
+          // Keep payload unchanged if enrichment fails
+        }
+      }
+
+      if (payload.source !== 'UNAVAILABLE' || payload.spotPrice > 0) {
+        optionChainCache.set(cacheKey, { timestamp: Date.now(), payload });
+      }
+      return payload;
+    })().finally(() => {
+      optionChainInFlight.delete(cacheKey);
+    });
+
+    optionChainInFlight.set(cacheKey, p);
+    return p;
+  }
+
   async function loadOptionChainPayload(
     rawSymbol: string,
     requestedExpiry: string,
@@ -1662,85 +1837,20 @@ async function startServer() {
     const cacheKey = `${meta.canonical}:${requestedExpiry || 'NEAR'}:${isValidDhan ? 'DHAN' : 'PUB'}`;
     const cachedEntry = optionChainCache.get(cacheKey);
     const now = Date.now();
-    if (!force && cachedEntry && now - cachedEntry.timestamp < 15000) {
-      return { ...cachedEntry.payload, cached: true };
-    }
-
-    let payload: OptionChainPayload | null = null;
-
-    if (isValidDhan) {
-      payload = await fetchDhanOptionChain(meta, requestedExpiry, accessToken, clientId);
-    }
-
-    if (!payload && meta.growwSlug) {
-      payload = await fetchGrowwOptionChain(meta, requestedExpiry);
-    }
-
-    if (!payload && meta.nseSymbol) {
-      payload = await fetchNseOptionChain(meta, requestedExpiry);
-    }
-
-    if (!payload) {
-      const fallbackExpiries = getUpcomingFallbackExpiries(meta.canonical, 5);
-      payload = {
-        source: 'UNAVAILABLE',
-        symbol: meta.canonical,
-        spotPrice: 0,
-        expiryDates: fallbackExpiries,
-        activeExpiry:
-          requestedExpiry && fallbackExpiries.includes(requestedExpiry)
-            ? requestedExpiry
-            : fallbackExpiries[0] || '',
-        pcr: null,
-        totalCallOi: 0,
-        totalPutOi: 0,
-        totalCallOiChange: 0,
-        totalPutOiChange: 0,
-        maxPain: null,
-        maxCallOiStrike: null,
-        maxPutOiStrike: null,
-        timestamp: now,
-        message: meta.nseSymbol
-          ? 'Live exchange OI requires DhanHQ credentials in Broker Connect when NSE public feed blocks cloud server requests.'
-          : `${meta.canonical} live OI requires DhanHQ credentials in Broker Connect.`,
-        rows: [],
-      };
-    }
-
-    // Enrich missing spotPrice from live NSE / Moneycontrol index feed
-    if (!payload.spotPrice || payload.spotPrice <= 0) {
-      try {
-        const canonicalYahooMap: Record<string, string> = {
-          NIFTY: '^NSEI',
-          BANKNIFTY: '^NSEBANK',
-          FINNIFTY: 'NIFTY_FIN_SERVICE.NS',
-          MIDCPNIFTY: '^NSEMDCP50',
-          SENSEX: '^BSESN',
-        };
-        const symKey = canonicalYahooMap[meta.canonical];
-        if (meta.canonical === 'SENSEX') {
-          const mc = await fetchMoneycontrolIndex('in%3BSEN', 'sensex', '^BSESN', 'BSE SENSEX', now);
-          if (mc?.price) {
-            payload.spotPrice = mc.price;
-            payload.spotChange = mc.change;
-            payload.spotChangePercent = mc.changePercent;
-          }
-        } else if (symKey) {
-          const nseMap = await fetchNseOfficialAllIndices(now);
-          const nseSpot = nseMap[symKey];
-          if (nseSpot?.price) {
-            payload.spotPrice = nseSpot.price;
-            payload.spotChange = nseSpot.change;
-            payload.spotChangePercent = nseSpot.changePercent;
-          }
+    if (!force && cachedEntry) {
+      const age = now - cachedEntry.timestamp;
+      if (cachedEntry.payload.source !== 'UNAVAILABLE') {
+        if (age < 45_000) return { ...cachedEntry.payload, cached: true };
+        if (age < 180_000) {
+          refreshOptionChainPayload(meta, requestedExpiry, accessToken, clientId, cacheKey).catch(() => {});
+          return { ...cachedEntry.payload, cached: true };
         }
-      } catch {
-        // Keep payload unchanged if enrichment fails
+      } else if (age < 5_000) {
+        return { ...cachedEntry.payload, cached: true };
       }
     }
 
-    optionChainCache.set(cacheKey, { timestamp: now, payload });
-    return payload;
+    return refreshOptionChainPayload(meta, requestedExpiry, accessToken, clientId, cacheKey);
   }
 
   const handleOptionChainRequest = async (req: Request, res: Response) => {
@@ -1796,29 +1906,35 @@ async function startServer() {
       const force = req.query?.force === '1' || req.body?.force === true;
       const { accessToken, clientId } = resolveDhanHeaders(req);
 
-      const entries = await Promise.all(
-        uniqueSymbols.map(async (sym) => {
-          const payload = await loadOptionChainPayload(sym, '', force, accessToken, clientId);
-          return [
-            sym,
-            {
-              source: payload.source,
-              symbol: payload.symbol,
-              spotPrice: payload.spotPrice,
-              activeExpiry: payload.activeExpiry,
-              pcr: payload.pcr,
-              totalCallOi: payload.totalCallOi,
-              totalPutOi: payload.totalPutOi,
-              totalCallOiChange: payload.totalCallOiChange ?? 0,
-              totalPutOiChange: payload.totalPutOiChange ?? 0,
-              maxPain: payload.maxPain,
-              maxCallOiStrike: payload.maxCallOiStrike,
-              maxPutOiStrike: payload.maxPutOiStrike,
-              timestamp: payload.timestamp,
-            },
-          ] as const;
-        })
-      );
+      const entries: Array<readonly [string, Record<string, unknown>]> = [];
+      const SUMMARY_CHUNK = 4;
+      for (let i = 0; i < uniqueSymbols.length; i += SUMMARY_CHUNK) {
+        const batch = uniqueSymbols.slice(i, i + SUMMARY_CHUNK);
+        const batchEntries = await Promise.all(
+          batch.map(async (sym) => {
+            const payload = await loadOptionChainPayload(sym, '', force, accessToken, clientId);
+            return [
+              sym,
+              {
+                source: payload.source,
+                symbol: payload.symbol,
+                spotPrice: payload.spotPrice,
+                activeExpiry: payload.activeExpiry,
+                pcr: payload.pcr,
+                totalCallOi: payload.totalCallOi,
+                totalPutOi: payload.totalPutOi,
+                totalCallOiChange: payload.totalCallOiChange ?? 0,
+                totalPutOiChange: payload.totalPutOiChange ?? 0,
+                maxPain: payload.maxPain,
+                maxCallOiStrike: payload.maxCallOiStrike,
+                maxPutOiStrike: payload.maxPutOiStrike,
+                timestamp: payload.timestamp,
+              },
+            ] as const;
+          })
+        );
+        entries.push(...batchEntries);
+      }
 
       res.json({
         timestamp: Date.now(),
@@ -1987,7 +2103,7 @@ async function startServer() {
         const bLim = binLimitMap[interval] || 180;
         const resp = await fetch(
           `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(globalAlias.binance)}&interval=${bInt}&limit=${bLim}`,
-          { signal: AbortSignal.timeout(8500) }
+          { signal: AbortSignal.timeout(14000) }
         );
         if (resp.ok) {
           const rows = (await resp.json()) as Array<[number, string, string, string, string, string]>;
@@ -2028,7 +2144,7 @@ async function startServer() {
         const bInt = bybitIntMap[interval] || 'D';
         const resp = await fetch(
           `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(globalAlias.bybit)}&interval=${bInt}&limit=200`,
-          { signal: AbortSignal.timeout(8500) }
+          { signal: AbortSignal.timeout(11000) }
         );
         if (resp.ok) {
           const json = (await resp.json()) as { result?: { list?: Array<[string, string, string, string, string, string]> } };
@@ -2085,32 +2201,42 @@ async function startServer() {
     let lastHttpErr = '';
 
     for (const ySym of yahooCandidates) {
-      const target = new URL(
-        `/v8/finance/chart/${encodeURIComponent(ySym)}`,
-        'https://query1.finance.yahoo.com'
-      );
-      target.searchParams.set('interval', yahooInterval);
-      target.searchParams.set('range', yahooRange);
-      target.searchParams.set('events', 'div,splits');
+      for (const host of ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']) {
+        try {
+          const target = new URL(
+            `/v8/finance/chart/${encodeURIComponent(ySym)}`,
+            `https://${host}`
+          );
+          target.searchParams.set('interval', yahooInterval);
+          target.searchParams.set('range', yahooRange);
+          target.searchParams.set('events', 'div,splits');
 
-      const resp = await fetch(target.toString(), {
-        headers: { 'User-Agent': BROWSER_USER_AGENT },
-        signal: AbortSignal.timeout(7000),
-      });
+          const resp = await fetch(target.toString(), {
+            headers: { 'User-Agent': BROWSER_USER_AGENT },
+            signal: AbortSignal.timeout(7500),
+          });
 
-      if (!resp.ok) {
-        lastHttpErr = `HTTP ${resp.status} for ${ySym}`;
-        continue;
+          if (!resp.ok) {
+            lastHttpErr = `HTTP ${resp.status} for ${ySym}`;
+            continue;
+          }
+          const parsed = (await resp.json()) as YahooChartPayload;
+          if (parsed?.chart?.result?.[0]?.timestamp?.length) {
+            payload = parsed;
+            break;
+          }
+          lastHttpErr = parsed?.chart?.error?.description || `Empty Yahoo chart for ${ySym}`;
+        } catch (err) {
+          lastHttpErr = err instanceof Error ? err.message : String(err);
+        }
       }
-      const parsed = (await resp.json()) as YahooChartPayload;
-      if (parsed?.chart?.result?.[0]?.timestamp?.length) {
-        payload = parsed;
-        break;
-      }
-      lastHttpErr = parsed?.chart?.error?.description || `Empty Yahoo chart for ${ySym}`;
+      if (payload) break;
     }
 
     if (!payload) {
+      if (hit && hit.bars.length > 0 && now - hit.timestamp < 5 * 60_000) {
+        return { bars: hit.bars, cached: true };
+      }
       throw new Error(lastHttpErr || `HTTP error for ${symbol}`);
     }
 
@@ -2403,10 +2529,11 @@ async function startServer() {
       // 2. Global 11 Symbols + Multi-Website Indian Live Fallback
       const remainingAfterDhan = toFetch.filter((sym) => !quotes[sym]);
       if (remainingAfterDhan.length > 0) {
-        const hasGlobalSyms = remainingAfterDhan.some((s) => Boolean(GLOBAL_CANDLE_ALIAS[s]));
+        const aliasMap: Record<string, string> = { 'BTC-USD': 'BTCUSD', 'ETH-USD': 'ETHUSDT.P', 'SOL-USD': 'SOLUSD' };
+        const hasGlobalSyms = remainingAfterDhan.some((s) => Boolean(GLOBAL_CANDLE_ALIAS[s] || aliasMap[s]));
         const globalMap = hasGlobalSyms ? await fetchGlobalLiveTicksSnapshot(now) : {};
         for (const sym of remainingAfterDhan) {
-          const g = globalMap[sym];
+          const g = globalMap[sym] || (aliasMap[sym] ? globalMap[aliasMap[sym]] : undefined);
           if (g) {
             const entry = {
               price: g.price,
@@ -2477,7 +2604,7 @@ async function startServer() {
               return;
             }
 
-            for (const host of ['query1.finance.yahoo.com', 'query2.finance.yahoo.com']) {
+            for (const host of ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']) {
               try {
                 const url = `https://${host}/v8/finance/chart/${encodeURIComponent(sym)}?interval=1d&range=1d&_=${now}`;
                 const resp = await fetch(url, {
@@ -2720,6 +2847,10 @@ async function startServer() {
     lastSignalsCount: number;
     capital: number;
     positions: DaemonPosition[];
+    globalTrades?: FusionPaperTrade[];
+    seenGlobalKeys?: string[];
+    globalLastRunAt?: string | null;
+    globalActiveSetups?: number;
     logs: DaemonLogEntry[];
   }
 
@@ -2871,6 +3002,14 @@ async function startServer() {
         const enabled = permanentAuto ? true : parsed.enabled ?? true;
         const autoExecute = permanentAuto ? true : parsed.autoExecute ?? true;
         const mkt = getNseTradingStatusIst();
+        const rawGlobal = Array.isArray(parsed.globalTrades) ? parsed.globalTrades.slice(0, 120) : [];
+        const seenOpenSyms = new Set<string>();
+        const cleanedGlobal = rawGlobal.filter((t) => {
+          if (t.status !== 'OPEN') return true;
+          if (seenOpenSyms.has(t.symbol)) return false;
+          seenOpenSyms.add(t.symbol);
+          return true;
+        });
         return {
           enabled,
           autoExecute,
@@ -2884,6 +3023,10 @@ async function startServer() {
           lastSignalsCount: typeof parsed.lastSignalsCount === 'number' ? parsed.lastSignalsCount : 0,
           capital: typeof parsed.capital === 'number' ? parsed.capital : 100000,
           positions: Array.isArray(parsed.positions) ? parsed.positions.slice(0, 50) : [],
+          globalTrades: cleanedGlobal,
+          seenGlobalKeys: Array.isArray(parsed.seenGlobalKeys) ? parsed.seenGlobalKeys.slice(-300) : [],
+          globalLastRunAt: parsed.globalLastRunAt ?? null,
+          globalActiveSetups: typeof parsed.globalActiveSetups === 'number' ? parsed.globalActiveSetups : 0,
           logs: Array.isArray(parsed.logs) ? parsed.logs.slice(0, 60) : [],
         };
       }
@@ -2898,18 +3041,22 @@ async function startServer() {
       lastPausedDate: null,
       marketOpen: mkt.canTrade,
       marketStatus: mkt.statusText,
-      cycleSeconds: 180,
+      cycleSeconds: 60,
       cycleCount: 0,
       lastRunAt: null,
       lastSignalsCount: 0,
       capital: 100000,
       positions: [],
+      globalTrades: [],
+      seenGlobalKeys: [],
+      globalLastRunAt: null,
+      globalActiveSetups: 0,
       logs: [
         {
           id: `boot-${Date.now()}`,
           time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
           level: 'INFO',
-          message: `Algos 5.0 Permanent Auto Daemon armed (${todayIst}) · Trades strictly in NSE hours (09:15–15:15 IST).`,
+          message: `Algos 5.0 24/7 Daemon armed (${todayIst}) · Global 11 CSIF 24/7 + India NSE (09:15–15:15 IST).`,
         },
       ],
     };
@@ -2961,6 +3108,35 @@ async function startServer() {
     return 100 - 100 / (1 + rs);
   };
 
+  async function resolveNsePositionExitPrices(openPositions: DaemonPosition[]): Promise<Map<string, number>> {
+    const exitPrices = new Map<string, number>();
+    if (openPositions.length === 0) return exitPrices;
+    const syms = Array.from(new Set(openPositions.map((p) => p.symbol)));
+    try {
+      const tv = await fetchTradingViewIndiaBatch(syms, Date.now());
+      for (const s of syms) {
+        if (tv[s]?.price > 0) exitPrices.set(s, tv[s].price);
+      }
+    } catch {
+      // Fall back to Yahoo per-symbol below
+    }
+    const missing = syms.filter((s) => !exitPrices.has(s));
+    if (missing.length > 0) {
+      await Promise.allSettled(
+        missing.map(async (s) => {
+          try {
+            const c = await fetchSingleYahooCandles(s, '1d', '5d', false);
+            const lastClose = c.bars[c.bars.length - 1]?.close;
+            if (lastClose && lastClose > 0) exitPrices.set(s, lastClose);
+          } catch {
+            // Leave missing -> falls back to entry
+          }
+        })
+      );
+    }
+    return exitPrices;
+  }
+
   async function runAlgos5DaemonCycle(reason = 'AUTO') {
     const todayIst = getIstDateKey();
     const mkt = getNseTradingStatusIst();
@@ -2976,23 +3152,206 @@ async function startServer() {
     if (daemonCycleBusy || !daemonState.enabled) return;
     daemonCycleBusy = true;
     try {
-      // Outside NSE trading hours (09:15 - 15:15 IST): NEVER open new paper trades; auto-close any open intraday positions
+      // 1. ALWAYS run 24/7 Global 11 CSIF (DAILY_30M, 4H_5M, 1H_5M) cycle — even outside NSE hours / browser closed
+      try {
+        const globalPairs = APPROVED_MTF_PAIRS.filter(
+          (p) => p.id === 'DAILY_30M' || p.id === '4H_5M' || p.id === '1H_5M'
+        );
+        const liveTicks = await fetchGlobalLiveTicksSnapshot(Date.now());
+        const needed = new Map<string, { interval: string; range: string }>();
+        for (const p of globalPairs) {
+          const ck = `${p.crtInterval}|${p.crtInterval === '1d' ? '6mo' : p.crtRange}`;
+          if (!needed.has(ck)) needed.set(ck, { interval: p.crtInterval, range: p.crtInterval === '1d' ? '6mo' : p.crtRange });
+          const ek = `${p.entryInterval}|${p.entryRange}`;
+          if (!needed.has(ek)) needed.set(ek, { interval: p.entryInterval, range: p.entryRange });
+        }
+
+        const intervalBars: Record<string, Record<string, ScannerBar[]>> = {};
+        for (const [k, reqInfo] of needed.entries()) {
+          const map: Record<string, ScannerBar[]> = {};
+          const settled: PromiseSettledResult<{ sym: string; bars: ScannerBar[]; cached: boolean }>[] = [];
+          for (let ci = 0; ci < GLOBAL_11_UNIVERSE.length; ci += 6) {
+            const chunk = GLOBAL_11_UNIVERSE.slice(ci, ci + 6);
+            const chunkRes = await Promise.allSettled(
+              chunk.map(async (u) => ({
+                sym: u.symbol,
+                ...(await fetchSingleYahooCandles(u.symbol, reqInfo.interval, reqInfo.range, false)),
+              }))
+            );
+            settled.push(...chunkRes);
+          }
+          for (const res of settled) {
+            if (res.status !== 'fulfilled') continue;
+            const bars = res.value.bars.map((b) => ({ ...b }));
+            const tick = liveTicks[res.value.sym];
+            if (tick && tick.price > 0 && bars.length > 0) {
+              const lastBar = bars[bars.length - 1];
+              lastBar.close = tick.price;
+              if (tick.price > lastBar.high) lastBar.high = tick.price;
+              if (tick.price < lastBar.low) lastBar.low = tick.price;
+            }
+            map[res.value.sym] = bars;
+          }
+          intervalBars[k] = map;
+        }
+
+        const globalCfg = {
+          universe: 'GLOBAL_11' as const,
+          pairIds: globalPairs.map((p) => p.id),
+          directionFilter: 'BOTH' as const,
+          entryModel: 'AUTO' as const,
+          pivotLeft: 3,
+          pivotRight: 3,
+          entryValidCandles: 3,
+          dailyHistoryRange: '6mo' as const,
+          showOnlyActiveOrConfirmed: false,
+          highAccuracyFilter: false,
+          moneyFlowFilter: false,
+          nseOptionChainFilter: false,
+          autoScanIntervalSec: 60 as const,
+        };
+
+        const globalSetups = [];
+        const ltpMap = new Map<string, number>();
+        for (const [sym, t] of Object.entries(liveTicks)) {
+          if (t && t.price > 0) ltpMap.set(sym, t.price);
+        }
+        for (const item of GLOBAL_11_UNIVERSE) {
+          for (const pair of globalPairs) {
+            const ck = `${pair.crtInterval}|${pair.crtInterval === '1d' ? '6mo' : pair.crtRange}`;
+            const ek = `${pair.entryInterval}|${pair.entryRange}`;
+            const res = analyzeSingleSymbolPair(
+              item,
+              pair,
+              intervalBars[ck]?.[item.symbol] ?? [],
+              intervalBars[ek]?.[item.symbol] ?? [],
+              globalCfg
+            );
+            const tPrice = ltpMap.get(item.symbol);
+            if (tPrice && tPrice > 0) res.ltp = roundToTick(tPrice, res.tickSize);
+            else if (res.ltp > 0) ltpMap.set(item.symbol, res.ltp);
+            globalSetups.push(res);
+          }
+        }
+
+        const nowIstStr = new Date().toLocaleTimeString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        });
+
+        let workingGlobal: FusionPaperTrade[] = Array.isArray(daemonState.globalTrades)
+          ? [...daemonState.globalTrades]
+          : [];
+        const seenKeys = new Set<string>(
+          Array.isArray(daemonState.seenGlobalKeys) ? daemonState.seenGlobalKeys : []
+        );
+
+        // Evaluate open 24/7 Global trades for live MTM / SL / T2
+        workingGlobal = workingGlobal.map((pt) => {
+          if (pt.status !== 'OPEN') return pt;
+          const live = ltpMap.get(pt.symbol);
+          if (!live || live <= 0) return pt;
+          const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
+          const dir = pt.side === 'BUY' ? 1 : -1;
+          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
+          if (pt.side === 'BUY') {
+            if (live <= pt.stopLoss) {
+              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) SL_HIT @ ${live} ($${-Number((risk * pt.quantity).toFixed(2))})`);
+              return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: nowIstStr };
+            }
+            if (live >= pt.target2_3R) {
+              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) T2_3R_HIT @ ${live} (+$${Number((risk * 3 * pt.quantity).toFixed(2))})`);
+              return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: nowIstStr };
+            }
+          } else {
+            if (live >= pt.stopLoss) {
+              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) SL_HIT @ ${live} ($${-Number((risk * pt.quantity).toFixed(2))})`);
+              return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: nowIstStr };
+            }
+            if (live <= pt.target2_3R) {
+              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) T2_3R_HIT @ ${live} (+$${Number((risk * 3 * pt.quantity).toFixed(2))})`);
+              return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: nowIstStr };
+            }
+          }
+          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+        });
+
+        // Auto-open confirmed Global 11 BUY/SELL setups 24/7
+        const confirmedGlobal = globalSetups.filter((s) => s.status === 'BUY' || s.status === 'SELL');
+        daemonState.globalActiveSetups = confirmedGlobal.length;
+        daemonState.globalLastRunAt = nowIstStr;
+
+        if (daemonState.autoExecute) {
+          for (const setup of confirmedGlobal) {
+            const entryRaw = setup.confirmedEntry ?? setup.plannedEntry;
+            if (!entryRaw || !setup.stopLoss || !setup.target1_2R || !setup.target2_3R) continue;
+            const entry = roundToTick(entryRaw, setup.tickSize);
+            const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${entry}`;
+            if (seenKeys.has(sigKey)) continue;
+            if (workingGlobal.some((t) => t.status === 'OPEN' && t.symbol === setup.symbol)) continue;
+            if (workingGlobal.filter((t) => t.status === 'OPEN').length >= 11) break;
+
+            const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - setup.stopLoss));
+            const qty = Number(Math.max(0.001, 250 / riskPerUnit).toFixed(setup.ltp < 10 ? 0 : 4));
+            const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+            const matchedModel: CoreEntryZoneModel = setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
+
+            const newTrade: FusionPaperTrade = {
+              id: `PT-24X7-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
+              symbol: setup.symbol,
+              shortCode: setup.shortCode,
+              pairId: setup.pairId,
+              pairLabel: setup.pairLabel,
+              side,
+              entryModel: matchedModel,
+              entry,
+              stopLoss: setup.stopLoss,
+              target1_2R: setup.target1_2R,
+              target2_3R: setup.target2_3R,
+              quantity: qty,
+              ltp: setup.ltp || entry,
+              status: 'OPEN',
+              realizedPnl: 0,
+              rMultiple: 0,
+              openedAt: nowIstStr,
+              autoExecuted: true,
+              signalKey: sigKey,
+            };
+            workingGlobal = [newTrade, ...workingGlobal].slice(0, 120);
+            seenKeys.add(sigKey);
+            addDaemonLog('EXECUTION', `[24/7 AUTO] ${side} ${setup.shortCode} (${setup.pairLabel}) @ ${entry} · ${matchedModel}`);
+          }
+        }
+
+        daemonState.globalTrades = workingGlobal;
+        daemonState.seenGlobalKeys = Array.from(seenKeys).slice(-300);
+      } catch {
+        // Keep existing 24/7 Global trades safe if transient fetch error
+      }
+
+      // 2. Outside NSE trading hours (09:15 - 15:15 IST): NEVER open new NSE trades; auto-close open intraday NSE positions at live/last LTP
       if (!mkt.canTrade) {
-        const hadOpen = daemonState.positions.some((p) => p.status === 'OPEN');
-        if (hadOpen) {
-          daemonState.positions = daemonState.positions.map((p) =>
-            p.status === 'OPEN'
-              ? { ...p, status: 'SQUARED_OFF', exitPrice: p.entry, realizedPnl: 0 }
-              : p
-          );
+        const openPositions = daemonState.positions.filter((p) => p.status === 'OPEN');
+        if (openPositions.length > 0) {
+          const exitMap = await resolveNsePositionExitPrices(openPositions);
+          daemonState.positions = daemonState.positions.map((p) => {
+            if (p.status !== 'OPEN') return p;
+            const exitPx = exitMap.get(p.symbol) ?? p.entry;
+            const pnl = Number(((exitPx - p.entry) * p.quantity).toFixed(2));
+            return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl };
+          });
           addDaemonLog(
             'RISK',
             mkt.isSquareOffWindow
-              ? 'NSE 03:15 PM Auto Square-Off: Closed open daemon paper position(s).'
-              : `${mkt.statusText}: Auto-closed open intraday paper position(s).`
+              ? 'NSE 03:15 PM Auto Square-Off: Closed open daemon paper position(s) at market LTP.'
+              : `${mkt.statusText}: Auto-closed open intraday paper position(s) at last LTP.`
           );
         } else {
-          const closedBanner = `${mkt.statusText}: No paper trades placed outside NSE hours (09:15–15:15 IST). Auto-armed for next open.`;
+          const closedBanner = `${mkt.statusText}: NSE off-hours (Global 11 24/7 CSIF active).`;
           const alreadyLoggedClosed = daemonState.logs
             .slice(0, 6)
             .some((entry) => entry.message === closedBanner);
@@ -3134,19 +3493,35 @@ async function startServer() {
       daemonTimer = null;
     }
     if (daemonState.enabled || daemonState.permanentAuto) {
-      const intervalMs = daemonState.enabled
-        ? Math.max(60, daemonState.cycleSeconds) * 1000
-        : 60 * 1000;
+      const intervalMs = Math.max(60, Math.min(180, daemonState.cycleSeconds || 60)) * 1000;
       daemonTimer = setInterval(() => {
         runAlgos5DaemonCycle('AUTO');
       }, intervalMs);
     }
   };
 
-  app.get('/api/algos5/daemon', (_req: Request, res: Response) => {
+  app.get('/api/algos5/daemon', async (_req: Request, res: Response) => {
     const mkt = getNseTradingStatusIst();
     daemonState.marketOpen = mkt.canTrade;
     daemonState.marketStatus = mkt.statusText;
+    // Patch live Global MTM onto open 24/7 globalTrades on read
+    if (Array.isArray(daemonState.globalTrades) && daemonState.globalTrades.some((t) => t.status === 'OPEN')) {
+      try {
+        const ticks = await fetchGlobalLiveTicksSnapshot(Date.now());
+        daemonState.globalTrades = daemonState.globalTrades.map((pt) => {
+          if (pt.status !== 'OPEN') return pt;
+          const live = ticks[pt.symbol]?.price;
+          if (!live || live <= 0) return pt;
+          const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
+          const dir = pt.side === 'BUY' ? 1 : -1;
+          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
+          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+        });
+      } catch {
+        // Fallback to cached ltp
+      }
+    }
     res.json(daemonState);
   });
 
@@ -3179,11 +3554,43 @@ async function startServer() {
     if (typeof body.capital === 'number' && body.capital >= 1000) {
       daemonState.capital = body.capital;
     }
+    if (typeof body.closeGlobalTradeId === 'string' && body.closeGlobalTradeId.trim()) {
+      const targetId = body.closeGlobalTradeId.trim();
+      const nowIstStr = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
+      daemonState.globalTrades = (daemonState.globalTrades || []).map((t) =>
+        t.id === targetId && t.status === 'OPEN'
+          ? { ...t, status: 'SQUARED_OFF', closedAt: nowIstStr }
+          : t
+      );
+      addDaemonLog('RISK', `[24/7] Squared off paper trade ${targetId}.`);
+    }
+    if (typeof body.closePositionId === 'string' && body.closePositionId.trim()) {
+      const targetId = body.closePositionId.trim();
+      const targetPos = daemonState.positions.filter((p) => p.id === targetId && p.status === 'OPEN');
+      const exitMap = await resolveNsePositionExitPrices(targetPos);
+      daemonState.positions = daemonState.positions.map((p) => {
+        if (p.id !== targetId || p.status !== 'OPEN') return p;
+        const exitPx = exitMap.get(p.symbol) ?? p.entry;
+        const pnl = Number(((exitPx - p.entry) * p.quantity).toFixed(2));
+        return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl };
+      });
+      addDaemonLog('RISK', `Squared off server NSE position ${targetId}.`);
+    }
     if (body.squareOffAll === true) {
       daemonState.enabled = false;
       daemonState.lastPausedDate = todayIst;
-      daemonState.positions = daemonState.positions.map((p) =>
-        p.status === 'OPEN' ? { ...p, status: 'SQUARED_OFF', exitPrice: p.entry, realizedPnl: 0 } : p
+      const openNse = daemonState.positions.filter((p) => p.status === 'OPEN');
+      const exitMap = await resolveNsePositionExitPrices(openNse);
+      daemonState.positions = daemonState.positions.map((p) => {
+        if (p.status !== 'OPEN') return p;
+        const exitPx = exitMap.get(p.symbol) ?? p.entry;
+        const pnl = Number(((exitPx - p.entry) * p.quantity).toFixed(2));
+        return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl };
+      });
+      daemonState.globalTrades = (daemonState.globalTrades || []).map((t) =>
+        t.status === 'OPEN'
+          ? { ...t, status: 'SQUARED_OFF', closedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) }
+          : t
       );
       addDaemonLog('RISK', 'Server Algo Daemon KILLSWITCH: All daemon positions squared off.');
     }
@@ -3480,14 +3887,36 @@ async function startServer() {
     fetchedAt: number;
     payload: unknown;
   }
+  interface GlobalInstrumentSnapshotItem {
+    symbol: string;
+    name: string;
+    category: GlobalInstrumentDef['category'];
+    is24x7: boolean;
+    decimals: number;
+    price: number;
+    change: number;
+    changePercent: number;
+    feedSource: string;
+    sessionOpen: boolean;
+    sessionLabel: string;
+    isFreshLive: boolean;
+    candleTimestamp: number;
+    fetchedAt: number;
+    dataAgeMs: number;
+    dataQualityScore: number;
+    fetchError: string | null;
+    candles: { '1d': ScannerBar[]; '1h': ScannerBar[]; '15m': ScannerBar[] };
+  }
   let globalFeedCache: GlobalCandleSnapshot | null = null;
   let globalFeedInFlight: Promise<unknown> | null = null;
-  const GLOBAL_FEED_CACHE_TTL_MS = 10_000;
+  const lastGoodGlobalInstrumentMap = new Map<string, GlobalInstrumentSnapshotItem>();
+  const GLOBAL_FEED_CACHE_TTL_MS = 20_000;
+  const GLOBAL_FEED_STALE_TTL_MS = 120_000;
 
   async function fetchBinanceFuturesKlines(symbol: string, interval: '1d' | '1h' | '15m', limit = 140): Promise<ScannerBar[]> {
     const resp = await fetch(
       `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`,
-      { signal: AbortSignal.timeout(8500) }
+      { signal: AbortSignal.timeout(14000) }
     );
     if (!resp.ok) throw new Error(`Binance klines ${symbol} HTTP ${resp.status}`);
     const rows = (await resp.json()) as Array<[number, string, string, string, string, string]>;
@@ -3506,7 +3935,7 @@ async function startServer() {
   async function fetchBybitLinearKlines(symbol: string, interval: 'D' | '60' | '15', limit = 140): Promise<ScannerBar[]> {
     const resp = await fetch(
       `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`,
-      { signal: AbortSignal.timeout(8500) }
+      { signal: AbortSignal.timeout(11000) }
     );
     if (!resp.ok) throw new Error(`Bybit klines ${symbol} HTTP ${resp.status}`);
     const json = (await resp.json()) as { result?: { list?: Array<[string, string, string, string, string, string]> } };
@@ -3545,7 +3974,7 @@ async function startServer() {
             symbols: { tickers },
             columns: ['name', 'close', 'change', 'open', 'high', 'low'],
           }),
-          signal: AbortSignal.timeout(5000),
+          signal: AbortSignal.timeout(18000),
         });
         if (!resp.ok) return;
         const json = (await resp.json()) as { data?: Array<{ s: string; d: Array<number | string | null> }> };
@@ -3574,8 +4003,6 @@ async function startServer() {
     if (category === 'Cryptocurrency') {
       return { isOpen: true, sessionLabel: '24/7 CRYPTO CONTINUOUS' };
     }
-    // Crypto-pegged perpetual gold contracts trade 24/7, while Spot Silver closes on weekend
-    // Weekend closure for Forex / COMEX Futures / US Equities: Fri 22:00 UTC to Sun 22:00 UTC
     const isWeekendClosed =
       utcDay === 6 ||
       (utcDay === 5 && utcMin >= 22 * 60) ||
@@ -3584,7 +4011,6 @@ async function startServer() {
       return { isOpen: false, sessionLabel: 'WEEKEND CLOSED' };
     }
     if (category === 'US Equities') {
-      // Regular NYSE/NASDAQ hours approx 14:30 - 21:00 UTC
       const eqOpen = utcMin >= 14 * 60 + 30 && utcMin <= 21 * 60;
       return {
         isOpen: eqOpen,
@@ -3597,23 +4023,10 @@ async function startServer() {
     return { isOpen: true, sessionLabel: 'NEW YORK SESSION' };
   }
 
-  app.get('/api/global/intelligence-feed', async (req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    try {
-      const force = req.query.force === '1' || req.query.force === 'true';
+  async function refreshGlobalIntelligenceFeedSnapshot(force = false): Promise<unknown> {
+    if (globalFeedInFlight) return globalFeedInFlight;
+    globalFeedInFlight = (async () => {
       const now = Date.now();
-      if (!force && globalFeedCache && now - globalFeedCache.fetchedAt < GLOBAL_FEED_CACHE_TTL_MS) {
-        res.json(globalFeedCache.payload);
-        return;
-      }
-
-      if (globalFeedInFlight) {
-        const shared = await globalFeedInFlight;
-        res.json(shared);
-        return;
-      }
-
-      globalFeedInFlight = (async () => {
       const [tvQuotes, binance24hMap] = await Promise.all([
         fetchGlobalTvQuotes(),
         (async () => {
@@ -3621,7 +4034,7 @@ async function startServer() {
           const syms = GLOBAL_INSTRUMENTS.map((g) => g.binanceFutures).filter(Boolean) as string[];
           await Promise.allSettled(
             syms.map(async (bs) => {
-              const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(bs)}`, { signal: AbortSignal.timeout(6000) });
+              const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(bs)}`, { signal: AbortSignal.timeout(12000) });
               if (!r.ok) return;
               const j = (await r.json()) as Record<string, string>;
               const lp = Number(j.lastPrice);
@@ -3642,166 +4055,163 @@ async function startServer() {
         })(),
       ]);
 
-      const instrumentsData: Array<{
-        symbol: string;
-        name: string;
-        category: GlobalInstrumentDef['category'];
-        is24x7: boolean;
-        decimals: number;
-        price: number;
-        change: number;
-        changePercent: number;
-        feedSource: string;
-        sessionOpen: boolean;
-        sessionLabel: string;
-        isFreshLive: boolean;
-        candleTimestamp: number;
-        fetchedAt: number;
-        dataAgeMs: number;
-        dataQualityScore: number;
-        fetchError: string | null;
-        candles: { '1d': ScannerBar[]; '1h': ScannerBar[]; '15m': ScannerBar[] };
-      }> = [];
-
-      const CHUNK = 3;
+      const instrumentsData: GlobalInstrumentSnapshotItem[] = [];
+      const CHUNK = 6;
       for (let idx = 0; idx < GLOBAL_INSTRUMENTS.length; idx += CHUNK) {
         const batch = GLOBAL_INSTRUMENTS.slice(idx, idx + CHUNK);
         const batchOut = await Promise.all(
           batch.map(async (inst) => {
-          let bars1d: ScannerBar[] = [];
-          let bars1h: ScannerBar[] = [];
-          let bars15m: ScannerBar[] = [];
-          let feedSource = 'UNAVAILABLE';
-          let fetchError: string | null = null;
+            let bars1d: ScannerBar[] = [];
+            let bars1h: ScannerBar[] = [];
+            let bars15m: ScannerBar[] = [];
+            let feedSource = 'UNAVAILABLE';
+            let fetchError: string | null = null;
 
-          try {
-            if (inst.binanceFutures) {
-              const [d, h, m15] = await Promise.all([
-                fetchBinanceFuturesKlines(inst.binanceFutures, '1d', 90),
-                fetchBinanceFuturesKlines(inst.binanceFutures, '1h', 120),
-                fetchBinanceFuturesKlines(inst.binanceFutures, '15m', 140),
-              ]);
-              bars1d = d;
-              bars1h = h;
-              bars15m = m15;
-              feedSource = 'BINANCE_FUTURES_LIVE';
-            } else if (inst.bybitLinear) {
-              const [d, h, m15] = await Promise.all([
-                fetchBybitLinearKlines(inst.bybitLinear, 'D', 90),
-                fetchBybitLinearKlines(inst.bybitLinear, '60', 120),
-                fetchBybitLinearKlines(inst.bybitLinear, '15', 140),
-              ]);
-              bars1d = d;
-              bars1h = h;
-              bars15m = m15;
-              feedSource = 'BYBIT_LINEAR_LIVE';
-            }
-          } catch (e) {
-            fetchError = e instanceof Error ? e.message : String(e);
-          }
-
-          if (bars15m.length < 20 || bars1d.length < 15) {
-            for (const ySym of [inst.yahooSymbol, inst.yahooFallback].filter(Boolean) as string[]) {
-              try {
-                const [dRes, hRes, mRes] = await Promise.all([
-                  fetchSingleYahooCandles(ySym, '1d', '6mo', force),
-                  fetchSingleYahooCandles(ySym, '1h', '1mo', force),
-                  fetchSingleYahooCandles(ySym, '15m', '5d', force),
+            try {
+              if (inst.binanceFutures) {
+                const [dRes, hRes, mRes] = await Promise.allSettled([
+                  fetchBinanceFuturesKlines(inst.binanceFutures, '1d', 90),
+                  fetchBinanceFuturesKlines(inst.binanceFutures, '1h', 120),
+                  fetchBinanceFuturesKlines(inst.binanceFutures, '15m', 140),
                 ]);
-                if (dRes.bars.length >= 15 && mRes.bars.length >= 15) {
-                  bars1d = dRes.bars;
-                  bars1h = hRes.bars;
-                  bars15m = mRes.bars;
-                  feedSource = inst.tvScan && tvQuotes[inst.tvScan.ticker] ? 'TRADINGVIEW_YAHOO_HYBRID' : 'YAHOO_FINANCE';
-                  fetchError = null;
-                  break;
+                if (dRes.status === 'fulfilled') bars1d = dRes.value;
+                if (hRes.status === 'fulfilled') bars1h = hRes.value;
+                if (mRes.status === 'fulfilled') bars15m = mRes.value;
+                if (bars15m.length >= 15 || bars1d.length >= 15) {
+                  feedSource = 'BINANCE_FUTURES_LIVE';
                 }
-              } catch (ye) {
-                fetchError = ye instanceof Error ? ye.message : String(ye);
+              } else if (inst.bybitLinear) {
+                const [dRes, hRes, mRes] = await Promise.allSettled([
+                  fetchBybitLinearKlines(inst.bybitLinear, 'D', 90),
+                  fetchBybitLinearKlines(inst.bybitLinear, '60', 120),
+                  fetchBybitLinearKlines(inst.bybitLinear, '15', 140),
+                ]);
+                if (dRes.status === 'fulfilled') bars1d = dRes.value;
+                if (hRes.status === 'fulfilled') bars1h = hRes.value;
+                if (mRes.status === 'fulfilled') bars15m = mRes.value;
+                if (bars15m.length >= 15 || bars1d.length >= 15) {
+                  feedSource = 'BYBIT_LINEAR_LIVE';
+                }
+              }
+            } catch (e) {
+              fetchError = e instanceof Error ? e.message : String(e);
+            }
+
+            if (bars15m.length < 20 || bars1d.length < 15) {
+              for (const ySym of [inst.yahooSymbol, inst.yahooFallback].filter(Boolean) as string[]) {
+                try {
+                  const [dRes, hRes, mRes] = await Promise.allSettled([
+                    bars1d.length >= 15 ? Promise.resolve({ bars: bars1d, cached: true }) : fetchSingleYahooCandles(ySym, '1d', '6mo', force),
+                    bars1h.length >= 15 ? Promise.resolve({ bars: bars1h, cached: true }) : fetchSingleYahooCandles(ySym, '1h', '1mo', force),
+                    bars15m.length >= 20 ? Promise.resolve({ bars: bars15m, cached: true }) : fetchSingleYahooCandles(ySym, '15m', '5d', force),
+                  ]);
+                  if (dRes.status === 'fulfilled' && dRes.value.bars.length > bars1d.length) bars1d = dRes.value.bars;
+                  if (hRes.status === 'fulfilled' && hRes.value.bars.length > bars1h.length) bars1h = hRes.value.bars;
+                  if (mRes.status === 'fulfilled' && mRes.value.bars.length > bars15m.length) bars15m = mRes.value.bars;
+                  if (bars1d.length >= 15 && bars15m.length >= 15) {
+                    feedSource = inst.tvScan && tvQuotes[inst.tvScan.ticker] ? 'TRADINGVIEW_YAHOO_HYBRID' : 'YAHOO_FINANCE';
+                    fetchError = null;
+                    break;
+                  }
+                } catch (ye) {
+                  fetchError = ye instanceof Error ? ye.message : String(ye);
+                }
               }
             }
-          }
 
-          const latest15m = bars15m[bars15m.length - 1];
-          const latest1d = bars1d[bars1d.length - 1];
-          const prev1d = bars1d[bars1d.length - 2];
-
-          const bin24 = inst.binanceFutures ? binance24hMap[inst.binanceFutures] : undefined;
-          const tvQ = inst.tvScan ? tvQuotes[inst.tvScan.ticker] : undefined;
-
-          let price = latest15m?.close || latest1d?.close || 0;
-          let changePercent = 0;
-          let change = 0;
-
-          if (bin24) {
-            price = bin24.lastPrice;
-            changePercent = bin24.priceChangePercent;
-            change = bin24.priceChange;
-          } else if (tvQ && tvQ.price > 0) {
-            price = tvQ.price;
-            changePercent = tvQ.changePercent;
-            const prevClose = changePercent !== 0 ? price / (1 + changePercent / 100) : price;
-            change = price - prevClose;
-          } else if (latest1d && prev1d && prev1d.close > 0) {
-            price = latest15m?.close || latest1d.close;
-            change = price - prev1d.close;
-            changePercent = (change / prev1d.close) * 100;
-          }
-
-          // Align latest 15m bar close to live ticker price when verified live
-          if (bars15m.length > 0 && price > 0) {
-            const last = bars15m[bars15m.length - 1];
-            const ratioDiff = Math.abs(price - last.close) / Math.max(last.close, 1e-6);
-            // Only patch if same asset scale (< 10% divergence)
-            if (ratioDiff < 0.1) {
-              last.close = price;
-              if (price > last.high) last.high = price;
-              if (price < last.low) last.low = price;
+            // Preserve last good candles if transient network hiccup occurred
+            const prevGood = lastGoodGlobalInstrumentMap.get(inst.symbol);
+            if (bars1d.length < 15 && prevGood?.candles['1d']?.length) bars1d = prevGood.candles['1d'];
+            if (bars1h.length < 15 && prevGood?.candles['1h']?.length) bars1h = prevGood.candles['1h'];
+            if (bars15m.length < 15 && prevGood?.candles['15m']?.length) bars15m = prevGood.candles['15m'];
+            if (feedSource === 'UNAVAILABLE' && prevGood && prevGood.feedSource !== 'UNAVAILABLE') {
+              feedSource = prevGood.feedSource;
             }
-          }
 
-          const candleTimestamp = latest15m?.timestamp || latest1d?.timestamp || 0;
-          const dataAgeMs = candleTimestamp > 0 ? Math.max(0, now - candleTimestamp) : 999_999_999;
-          const sessionInfo = inst.is24x7
-            ? { isOpen: true, sessionLabel: '24/7 PERP CONTINUOUS' }
-            : isTradFiMarketOpenUtc(now, inst.category);
+            const latest15m = bars15m[bars15m.length - 1];
+            const latest1d = bars1d[bars1d.length - 1];
+            const prev1d = bars1d[bars1d.length - 2];
 
-          // Strict anti-stale rule: never label > 30 min old candles as "LIVE"
-          const isFreshLive =
-            bars15m.length >= 20 &&
-            price > 0 &&
-            (inst.is24x7 ? dataAgeMs <= 25 * 60 * 1000 : sessionInfo.isOpen && dataAgeMs <= 45 * 60 * 1000);
+            const bin24 = inst.binanceFutures ? binance24hMap[inst.binanceFutures] : undefined;
+            const tvQ = inst.tvScan ? tvQuotes[inst.tvScan.ticker] : undefined;
 
-          const completenessScore =
-            (bars1d.length >= 30 ? 35 : bars1d.length > 0 ? 20 : 0) +
-            (bars1h.length >= 40 ? 30 : bars1h.length > 0 ? 15 : 0) +
-            (bars15m.length >= 50 ? 25 : bars15m.length > 0 ? 10 : 0) +
-            (isFreshLive ? 10 : dataAgeMs < 72 * 3600 * 1000 ? 5 : 0);
+            let price = latest15m?.close || latest1d?.close || prevGood?.price || 0;
+            let changePercent = prevGood?.changePercent ?? 0;
+            let change = prevGood?.change ?? 0;
 
-          return {
-            symbol: inst.symbol,
-            name: inst.name,
-            category: inst.category,
-            is24x7: inst.is24x7,
-            decimals: inst.decimals,
-            price: Number(price.toFixed(inst.decimals)),
-            change: Number(change.toFixed(inst.decimals)),
-            changePercent: Number(changePercent.toFixed(2)),
-            feedSource,
-            sessionOpen: sessionInfo.isOpen,
-            sessionLabel: sessionInfo.sessionLabel,
-            isFreshLive,
-            candleTimestamp,
-            fetchedAt: now,
-            dataAgeMs,
-            dataQualityScore: Math.min(100, completenessScore),
-            fetchError,
-            candles: {
-              '1d': bars1d.slice(-90),
-              '1h': bars1h.slice(-120),
-              '15m': bars15m.slice(-140),
-            },
+            if (bin24) {
+              price = bin24.lastPrice;
+              changePercent = bin24.priceChangePercent;
+              change = bin24.priceChange;
+              if (feedSource === 'UNAVAILABLE') feedSource = 'BINANCE_FAPI_LIVE';
+            } else if (tvQ && tvQ.price > 0) {
+              price = tvQ.price;
+              changePercent = tvQ.changePercent;
+              const prevClose = changePercent !== 0 ? price / (1 + changePercent / 100) : price;
+              change = price - prevClose;
+              if (feedSource === 'UNAVAILABLE') feedSource = 'TRADINGVIEW_LIVE';
+            } else if (latest1d && prev1d && prev1d.close > 0) {
+              price = latest15m?.close || latest1d.close;
+              change = price - prev1d.close;
+              changePercent = (change / prev1d.close) * 100;
+            }
+
+            if (bars15m.length > 0 && price > 0) {
+              const last = { ...bars15m[bars15m.length - 1] };
+              const ratioDiff = Math.abs(price - last.close) / Math.max(last.close, 1e-6);
+              if (ratioDiff < 0.1) {
+                last.close = price;
+                if (price > last.high) last.high = price;
+                if (price < last.low) last.low = price;
+                bars15m = [...bars15m.slice(0, -1), last];
+              }
+            }
+
+            const candleTimestamp = latest15m?.timestamp || latest1d?.timestamp || 0;
+            const dataAgeMs = candleTimestamp > 0 ? Math.max(0, now - candleTimestamp) : 999_999_999;
+            const sessionInfo = inst.is24x7
+              ? { isOpen: true, sessionLabel: '24/7 PERP CONTINUOUS' }
+              : isTradFiMarketOpenUtc(now, inst.category);
+
+            const isFreshLive =
+              bars15m.length >= 15 &&
+              price > 0 &&
+              (inst.is24x7 ? (dataAgeMs <= 45 * 60 * 1000 || Boolean(bin24 || tvQ)) : sessionInfo.isOpen && dataAgeMs <= 60 * 60 * 1000);
+
+            const completenessScore =
+              (bars1d.length >= 30 ? 35 : bars1d.length > 0 ? 20 : 0) +
+              (bars1h.length >= 40 ? 30 : bars1h.length > 0 ? 15 : 0) +
+              (bars15m.length >= 50 ? 25 : bars15m.length > 0 ? 10 : 0) +
+              (isFreshLive ? 10 : dataAgeMs < 72 * 3600 * 1000 ? 5 : 0);
+
+            const itemOut: GlobalInstrumentSnapshotItem = {
+              symbol: inst.symbol,
+              name: inst.name,
+              category: inst.category,
+              is24x7: inst.is24x7,
+              decimals: inst.decimals,
+              price: Number(price.toFixed(inst.decimals)),
+              change: Number(change.toFixed(inst.decimals)),
+              changePercent: Number(changePercent.toFixed(2)),
+              feedSource,
+              sessionOpen: sessionInfo.isOpen,
+              sessionLabel: sessionInfo.sessionLabel,
+              isFreshLive,
+              candleTimestamp,
+              fetchedAt: now,
+              dataAgeMs,
+              dataQualityScore: Math.min(100, completenessScore),
+              fetchError,
+              candles: {
+                '1d': bars1d.slice(-90),
+                '1h': bars1h.slice(-120),
+                '15m': bars15m.slice(-140),
+              },
             };
+            if (itemOut.price > 0 && itemOut.candles['15m'].length >= 15) {
+              lastGoodGlobalInstrumentMap.set(inst.symbol, itemOut);
+            }
+            return itemOut;
           })
         );
         instrumentsData.push(...batchOut);
@@ -3835,13 +4245,36 @@ async function startServer() {
         instruments: instrumentsData,
       };
 
-      globalFeedCache = { fetchedAt: now, payload };
+      globalFeedCache = {
+        fetchedAt: availableCount < 9 ? Date.now() - GLOBAL_FEED_STALE_TTL_MS + 4000 : Date.now(),
+        payload,
+      };
       return payload;
-      })().finally(() => {
-        globalFeedInFlight = null;
-      });
+    })().finally(() => {
+      globalFeedInFlight = null;
+    });
+    return globalFeedInFlight;
+  }
 
-      const payload = await globalFeedInFlight;
+  app.get('/api/global/intelligence-feed', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const now = Date.now();
+      if (!force && globalFeedCache) {
+        const age = now - globalFeedCache.fetchedAt;
+        if (age < GLOBAL_FEED_CACHE_TTL_MS) {
+          res.json(globalFeedCache.payload);
+          return;
+        }
+        if (age < GLOBAL_FEED_STALE_TTL_MS) {
+          refreshGlobalIntelligenceFeedSnapshot(false).catch(() => {});
+          res.json(globalFeedCache.payload);
+          return;
+        }
+      }
+
+      const payload = await refreshGlobalIntelligenceFeedSnapshot(force);
       res.json(payload);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -3849,7 +4282,7 @@ async function startServer() {
     }
   });
 
-  // Fast 1s-cached Live Tick Snapshot for all 11 Global Instruments (Binance Futures + Bybit Linear + TradingView + Yahoo)
+  // Fast cached Live Tick Snapshot for all 11 Global Instruments (Binance Futures + Bybit Linear + TradingView + Yahoo)
   interface GlobalLiveTickRecord {
     symbol: string;
     price: number;
@@ -3862,29 +4295,24 @@ async function startServer() {
   }
   let globalLiveTicksCache: { fetchedAt: number; ticks: Record<string, GlobalLiveTickRecord> } | null = null;
   let globalLiveTicksInFlight: Promise<Record<string, GlobalLiveTickRecord>> | null = null;
+  const lastGoodGlobalTicks: Record<string, GlobalLiveTickRecord> = {};
 
-  async function fetchGlobalLiveTicksSnapshot(now = Date.now()): Promise<Record<string, GlobalLiveTickRecord>> {
-    if (globalLiveTicksCache && now - globalLiveTicksCache.fetchedAt < 1200) {
-      return globalLiveTicksCache.ticks;
-    }
-    if (globalLiveTicksInFlight) {
-      return globalLiveTicksInFlight;
-    }
+  async function refreshGlobalLiveTicksSnapshot(now = Date.now()): Promise<Record<string, GlobalLiveTickRecord>> {
+    if (globalLiveTicksInFlight) return globalLiveTicksInFlight;
 
     globalLiveTicksInFlight = (async () => {
       const ticks: Record<string, GlobalLiveTickRecord> = {};
       const [tvQuotes, bybitResp] = await Promise.all([
         fetchGlobalTvQuotes().catch(() => ({} as Record<string, { price: number; changePercent: number }>)),
-        fetch('https://api.bybit.com/v5/market/tickers?category=linear&symbol=XAUTUSDT', { signal: AbortSignal.timeout(5000) })
+        fetch('https://api.bybit.com/v5/market/tickers?category=linear&symbol=XAUTUSDT', { signal: AbortSignal.timeout(10000) })
           .then((r) => (r.ok ? r.json() : null))
           .catch(() => null),
       ]);
 
-      // Binance Futures fast 24hr tickers in parallel
       await Promise.allSettled(
         GLOBAL_INSTRUMENTS.filter((g) => g.binanceFutures).map(async (inst) => {
           const r = await fetch(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(inst.binanceFutures!)}`, {
-            signal: AbortSignal.timeout(5000),
+            signal: AbortSignal.timeout(12000),
           });
           if (!r.ok) return;
           const j = (await r.json()) as Record<string, string>;
@@ -3904,7 +4332,6 @@ async function startServer() {
         })
       );
 
-      // Bybit Linear XAUTUSDT.P
       const bybItem = (bybitResp as { result?: { list?: Array<{ lastPrice?: string; price24hPcnt?: string; prevPrice24h?: string }> } } | null)?.result?.list?.[0];
       if (bybItem && Number(bybItem.lastPrice) > 0) {
         const lp = Number(bybItem.lastPrice);
@@ -3922,7 +4349,6 @@ async function startServer() {
         };
       }
 
-      // TradingView Scan for TradFi / remaining symbols
       for (const inst of GLOBAL_INSTRUMENTS) {
         if (ticks[inst.symbol]) continue;
         const tv = inst.tvScan ? tvQuotes[inst.tvScan.ticker] : undefined;
@@ -3942,54 +4368,77 @@ async function startServer() {
         }
       }
 
-      // Parallel Yahoo Finance fallback for any missing instruments (e.g. US30 or if TV/Binance had a transient hiccup)
       const missingInsts = GLOBAL_INSTRUMENTS.filter((inst) => !ticks[inst.symbol]);
       if (missingInsts.length > 0) {
         await Promise.allSettled(
           missingInsts.map(async (inst) => {
             for (const ySym of [inst.yahooSymbol, inst.yahooFallback].filter(Boolean) as string[]) {
-              try {
-                const resp = await fetch(
-                  `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ySym)}?interval=1d&range=2d`,
-                  { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(4500) }
-                );
-                if (!resp.ok) continue;
-                const json = (await resp.json()) as {
-                  chart?: { result?: Array<{ meta?: { regularMarketPrice?: number; chartPreviousClose?: number; regularMarketTime?: number } }> };
-                };
-                const meta = json?.chart?.result?.[0]?.meta;
-                const lp = meta?.regularMarketPrice;
-                if (typeof lp === 'number' && Number.isFinite(lp) && lp > 0) {
-                  const prev = meta?.chartPreviousClose || lp;
-                  const chg = lp - prev;
-                  const sess = inst.is24x7 ? { isOpen: true } : isTradFiMarketOpenUtc(now, inst.category);
-                  ticks[inst.symbol] = {
-                    symbol: inst.symbol,
-                    price: Number(lp.toFixed(inst.decimals)),
-                    change: Number(chg.toFixed(inst.decimals)),
-                    changePercent: Number((prev > 0 ? (chg / prev) * 100 : 0).toFixed(2)),
-                    decimals: inst.decimals,
-                    source: `YAHOO_${ySym.replace(/[^A-Z0-9]/gi, '_')}`,
-                    isLive: sess.isOpen,
-                    timestamp: meta?.regularMarketTime ? meta.regularMarketTime * 1000 : now,
+              for (const host of ['query2.finance.yahoo.com', 'query1.finance.yahoo.com']) {
+                try {
+                  const resp = await fetch(
+                    `https://${host}/v8/finance/chart/${encodeURIComponent(ySym)}?interval=1d&range=2d`,
+                    { headers: { 'User-Agent': BROWSER_USER_AGENT }, signal: AbortSignal.timeout(6500) }
+                  );
+                  if (!resp.ok) continue;
+                  const json = (await resp.json()) as {
+                    chart?: { result?: Array<{ meta?: { regularMarketPrice?: number; chartPreviousClose?: number; regularMarketTime?: number } }> };
                   };
-                  break;
+                  const meta = json?.chart?.result?.[0]?.meta;
+                  const lp = meta?.regularMarketPrice;
+                  if (typeof lp === 'number' && Number.isFinite(lp) && lp > 0) {
+                    const prev = meta?.chartPreviousClose || lp;
+                    const chg = lp - prev;
+                    const sess = inst.is24x7 ? { isOpen: true } : isTradFiMarketOpenUtc(now, inst.category);
+                    ticks[inst.symbol] = {
+                      symbol: inst.symbol,
+                      price: Number(lp.toFixed(inst.decimals)),
+                      change: Number(chg.toFixed(inst.decimals)),
+                      changePercent: Number((prev > 0 ? (chg / prev) * 100 : 0).toFixed(2)),
+                      decimals: inst.decimals,
+                      source: `YAHOO_${ySym.replace(/[^A-Z0-9]/gi, '_')}`,
+                      isLive: sess.isOpen,
+                      timestamp: meta?.regularMarketTime ? meta.regularMarketTime * 1000 : now,
+                    };
+                    break;
+                  }
+                } catch {
+                  // try next host
                 }
-              } catch {
-                // try fallback alias
               }
+              if (ticks[inst.symbol]) break;
             }
           })
         );
       }
 
-      globalLiveTicksCache = { fetchedAt: now, ticks };
+      for (const [k, v] of Object.entries(ticks)) {
+        lastGoodGlobalTicks[k] = v;
+      }
+      for (const inst of GLOBAL_INSTRUMENTS) {
+        if (!ticks[inst.symbol] && lastGoodGlobalTicks[inst.symbol]) {
+          ticks[inst.symbol] = lastGoodGlobalTicks[inst.symbol];
+        }
+      }
+
+      globalLiveTicksCache = { fetchedAt: Date.now(), ticks };
       return ticks;
     })().finally(() => {
       globalLiveTicksInFlight = null;
     });
 
     return globalLiveTicksInFlight;
+  }
+
+  async function fetchGlobalLiveTicksSnapshot(now = Date.now()): Promise<Record<string, GlobalLiveTickRecord>> {
+    if (globalLiveTicksCache) {
+      const age = now - globalLiveTicksCache.fetchedAt;
+      if (age < 5000) return globalLiveTicksCache.ticks;
+      if (age < 45000) {
+        refreshGlobalLiveTicksSnapshot(now).catch(() => {});
+        return globalLiveTicksCache.ticks;
+      }
+    }
+    return refreshGlobalLiveTicksSnapshot(now);
   }
 
   app.get('/api/global/live-ticks', async (_req: Request, res: Response) => {
@@ -4029,7 +4478,7 @@ async function startServer() {
     rescheduleDaemon();
     setTimeout(() => {
       runAlgos5DaemonCycle('BOOT');
-    }, 3500);
+    }, 7000);
   });
 }
 

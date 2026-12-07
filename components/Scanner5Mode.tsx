@@ -85,6 +85,8 @@ type FusionTab = 'scanner' | 'global' | 'watchlist' | 'backtest' | 'paper' | 'or
 
 const WATCHLIST_STORAGE_KEY = 'csif_fusion_watchlist_v1';
 const PAPER_TRADES_STORAGE_KEY = 'csif_fusion_paper_v1';
+const AUTO_PAPER_CFG_STORAGE_KEY = 'csif_fusion_auto_paper_cfg_v1';
+const AUTO_PAPER_KEYS_STORAGE_KEY = 'csif_fusion_auto_paper_keys_v1';
 const TELEGRAM_CFG_STORAGE_KEY = 'csif_fusion_telegram_v1';
 const WHATSAPP_CFG_STORAGE_KEY = 'csif_fusion_whatsapp_v1';
 const SCAN_CFG_STORAGE_KEY = 'csif_fusion_config_v4';
@@ -121,6 +123,23 @@ function statusTone(status: FusionSetupStatus): string {
     default:
       return 'bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700';
   }
+}
+
+function isMcxMarketOpenIst(): boolean {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(now);
+  const wd = parts.find((p) => p.type === 'weekday')?.value ?? '';
+  if (wd === 'Sat' || wd === 'Sun') return false;
+  const hh = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+  const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  const mins = hh * 60 + mm;
+  return mins >= 9 * 60 && mins < 23 * 60 + 30;
 }
 
 function tierTone(tier: SetupTier): string {
@@ -470,7 +489,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [modelPerformance, setModelPerformance] = useState<EntryModelPerformance[]>([]);
   const [backtestTrades, setBacktestTrades] = useState<FusionBacktestTrade[]>([]);
 
-  // Paper Trading state (Research Only — NO broker auto execution)
+  // Paper Trading state (Automatic on Confirmed Setup · Research Only — NO broker auto execution)
   const [paperTrades, setPaperTrades] = useState<FusionPaperTrade[]>(() => {
     try {
       const saved = localStorage.getItem(PAPER_TRADES_STORAGE_KEY);
@@ -478,8 +497,65 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     } catch {}
     return [];
   });
+  const [daemonStateSync, setDaemonStateSync] = useState<{
+    globalTrades: FusionPaperTrade[];
+    positions: Array<{
+      id: string;
+      symbol: string;
+      shortCode: string;
+      strategyCode: string;
+      side: 'BUY';
+      entry: number;
+      stop: number;
+      target: number;
+      quantity: number;
+      status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+      exitPrice?: number;
+      realizedPnl?: number;
+      recordedAt: string;
+    }>;
+    globalLastRunAt?: string | null;
+    cycleCount?: number;
+  }>({ globalTrades: [], positions: [] });
+  const [paperRegionFilter, setPaperRegionFilter] = useState<'ALL' | 'INDIA' | 'GLOBAL'>('ALL');
+  const [paperStatusFilter, setPaperStatusFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [paperCapital, setPaperCapital] = useState<number>(200000);
   const [paperNotice, setPaperNotice] = useState<string | null>(null);
+  const [autoPaperEnabled, setAutoPaperEnabled] = useState<boolean>(() => {
+    try {
+      const s = localStorage.getItem(AUTO_PAPER_CFG_STORAGE_KEY);
+      if (s) return JSON.parse(s).enabled !== false;
+    } catch {}
+    return true;
+  });
+  const [autoPaperScope, setAutoPaperScope] = useState<'CONFIRMED_ONLY' | 'CONFIRMED_AND_READY'>(() => {
+    try {
+      const s = localStorage.getItem(AUTO_PAPER_CFG_STORAGE_KEY);
+      if (s) {
+        const sc = JSON.parse(s).scope;
+        if (sc === 'CONFIRMED_AND_READY') return 'CONFIRMED_AND_READY';
+      }
+    } catch {}
+    return 'CONFIRMED_ONLY';
+  });
+  const autoPaperKeysRef = React.useRef<Set<string>>(
+    (() => {
+      try {
+        const raw = localStorage.getItem(AUTO_PAPER_KEYS_STORAGE_KEY);
+        if (raw) {
+          const arr = JSON.parse(raw);
+          if (Array.isArray(arr)) return new Set(arr.slice(-300));
+        }
+      } catch {}
+      return new Set<string>();
+    })()
+  );
+  const autoPaperEnabledRef = React.useRef(autoPaperEnabled);
+  autoPaperEnabledRef.current = autoPaperEnabled;
+  const autoPaperScopeRef = React.useRef(autoPaperScope);
+  autoPaperScopeRef.current = autoPaperScope;
+  const paperCapitalRef = React.useRef(paperCapital);
+  paperCapitalRef.current = paperCapital;
 
   // Telegram Alert settings
   const [tgBotToken, setTgBotToken] = useState<string>(() => {
@@ -610,8 +686,18 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   useEffect(() => {
     try {
       localStorage.setItem(PAPER_TRADES_STORAGE_KEY, JSON.stringify(paperTrades));
+      window.dispatchEvent(new Event('csif-fusion-snapshot-updated'));
     } catch {}
   }, [paperTrades]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        AUTO_PAPER_CFG_STORAGE_KEY,
+        JSON.stringify({ enabled: autoPaperEnabled, scope: autoPaperScope })
+      );
+    } catch {}
+  }, [autoPaperEnabled, autoPaperScope]);
 
   useEffect(() => {
     try {
@@ -642,7 +728,27 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     } catch {}
   }, [waPhone, waProvider, waApiKey, waPhoneNumberId, waAccessToken, waTwilioSid, waTwilioToken, waTwilioFrom, waAutoNotify, waAlertScope]);
 
-  // Subscribe to NSE Market Hours & Global Killswitch
+  // Subscribe to NSE Market Hours, External Paper Sync & Server 24/7 Daemon Book
+  const fetchDaemonBook = useCallback(async () => {
+    try {
+      const r = await fetch('/api/algos5/daemon');
+      if (!r.ok) return;
+      const d = await r.json();
+      setDaemonStateSync({
+        globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
+        positions: Array.isArray(d.positions) ? d.positions : [],
+        globalLastRunAt: d.globalLastRunAt ?? null,
+        cycleCount: typeof d.cycleCount === 'number' ? d.cycleCount : 0,
+      });
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    fetchDaemonBook();
+    const t = window.setInterval(fetchDaemonBook, 12000);
+    return () => window.clearInterval(t);
+  }, [fetchDaemonBook]);
+
   useEffect(() => {
     const unsub = marketHoursService.subscribe((st) => setMarketHours(st));
     const onKillswitch = () => {
@@ -651,12 +757,24 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       );
       setPaperNotice('Global Killswitch triggered: All open Paper Trades squared off.');
     };
+    const onExternalPaperSync = () => {
+      try {
+        const saved = localStorage.getItem(PAPER_TRADES_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) setPaperTrades(parsed);
+        }
+      } catch {}
+      fetchDaemonBook();
+    };
     window.addEventListener('smc-emergency-killswitch', onKillswitch);
+    window.addEventListener('csif-external-paper-trade-sync', onExternalPaperSync);
     return () => {
       unsub();
       window.removeEventListener('smc-emergency-killswitch', onKillswitch);
+      window.removeEventListener('csif-external-paper-trade-sync', onExternalPaperSync);
     };
-  }, []);
+  }, [fetchDaemonBook]);
 
   const hasWaProviderCreds = useMemo(() => {
     if (waProvider === 'callmebot') return waApiKey.trim().length >= 4;
@@ -986,33 +1104,135 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         return prev.map((w) => freshMap.get(w.id) ?? w);
       });
 
-      // Update open Paper Trades mark-to-market & T1(2R)/T2(3R)/SL simulation (only within market hours)
-      if (marketHours.isOpen || config.universe === 'GLOBAL_11') {
-        const ltpMap = new Map<string, number>();
-        allSetups.forEach((s) => {
-          if (s.ltp > 0) ltpMap.set(s.symbol, s.ltp);
+      // Update open Paper Trades mark-to-market & T1(2R)/T2(3R)/SL simulation
+      const ltpMap = new Map<string, number>();
+      allSetups.forEach((s) => {
+        if (s.ltp > 0) ltpMap.set(s.symbol, s.ltp);
+      });
+      setPaperTrades((prev) => {
+        let changed = false;
+        const nextTrades = prev.map((pt) => {
+          if (pt.status !== 'OPEN') return pt;
+          const ptGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
+          const isMcx = pt.symbol.endsWith('=F') || pt.symbol.includes('GOLD') || pt.symbol.includes('SILVER') || pt.symbol.includes('CRUDE');
+          if (!ptGlobal && !(isMcx ? isMcxMarketOpenIst() : marketHours.isOpen)) return pt;
+          const live = ltpMap.get(pt.symbol) ?? pt.ltp;
+          if (!live) return pt;
+          const risk = Math.max(ptGlobal ? 0.00001 : 0.05, Math.abs(pt.entry - pt.stopLoss));
+          const dir = pt.side === 'BUY' ? 1 : -1;
+          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
+          if (!ptGlobal && !isMcx && marketHours.status === 'AUTO_SQUARE_OFF') {
+            changed = true;
+            return {
+              ...pt,
+              ltp: live,
+              status: 'SQUARED_OFF' as const,
+              realizedPnl: pnl,
+              rMultiple: rMult,
+              closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+            };
+          }
+          if (live !== pt.ltp || pnl !== pt.realizedPnl) changed = true;
+          if (pt.side === 'BUY') {
+            if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          } else {
+            if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          }
+          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
         });
-        setPaperTrades((prev) =>
-          prev.map((pt) => {
-            if (pt.status !== 'OPEN') return pt;
-            const ptGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
-            if (!ptGlobal && !marketHours.isOpen) return pt;
-            const live = ltpMap.get(pt.symbol);
-            if (!live) return pt;
-            const risk = Math.max(ptGlobal ? 0.00001 : 0.05, Math.abs(pt.entry - pt.stopLoss));
-            const dir = pt.side === 'BUY' ? 1 : -1;
-            const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
-            const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
-            if (pt.side === 'BUY') {
-              if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT', realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-              if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT', realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            } else {
-              if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT', realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-              if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT', realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+        return changed ? nextTrades : prev;
+      });
+
+      // Automatic Paper Trading on Confirmed Setups (Global 24/7, MCX 09:00-23:30 IST, NSE 09:15-15:15 IST)
+      if (autoPaperEnabledRef.current) {
+        const eligible = allSetups.filter((s) => {
+          const isMatch =
+            autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
+              ? s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
+              : s.status === 'BUY' || s.status === 'SELL';
+          if (!isMatch) return false;
+          const isGl = isGlobalSymbol(s.symbol, s.exchange);
+          const isMcx = s.exchange === 'COMMODITY';
+          if (!isGl && !(isMcx ? isMcxMarketOpenIst() : marketHours.canExecuteLiveOrders)) return false;
+          const entry = s.confirmedEntry ?? s.plannedEntry;
+          return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
+        });
+        if (eligible.length > 0) {
+          const newlyOpened: FusionPaperTrade[] = [];
+          setPaperTrades((prev) => {
+            let next = [...prev];
+            for (const setup of eligible) {
+              const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
+              const sl = setup.stopLoss as number;
+              const isGl = isGlobalSymbol(setup.symbol, setup.exchange);
+              const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+              const liveFill = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedRaw, setup.tickSize);
+              // Reject stale setups where live LTP has already breached SL or moved too far from setup level
+              if (side === 'BUY' && liveFill <= sl) continue;
+              if (side === 'SELL' && liveFill >= sl) continue;
+              const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
+              if (Math.abs(liveFill - plannedRaw) > plannedRisk * 1.25) continue;
+
+              const entry = liveFill;
+              const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
+              if (autoPaperKeysRef.current.has(sigKey)) continue;
+              // Never stack multiple open trades on the same Indian/Global symbol across different pairs
+              if (next.some((t) => t.status === 'OPEN' && t.symbol === setup.symbol)) continue;
+              if (!isGl && next.filter((t) => t.status === 'OPEN' && !GLOBAL_11_SYMBOL_SET.has(t.symbol)).length >= 4) continue;
+              if (next.filter((t) => t.status === 'OPEN').length >= 8) break;
+
+              const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
+              const maxRisk = isGl ? 250 : paperCapitalRef.current * 0.01;
+              const rawQty = maxRisk / riskPerUnit;
+              const qty = isGl
+                ? Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4))
+                : Math.max(1, Math.floor(rawQty));
+              const matchedModel: CoreEntryZoneModel =
+                setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
+              const trade: FusionPaperTrade = {
+                id: `PT-AUTO-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
+                symbol: setup.symbol,
+                shortCode: setup.shortCode,
+                pairId: setup.pairId,
+                pairLabel: setup.pairLabel,
+                side,
+                entryModel: matchedModel,
+                entry,
+                stopLoss: sl,
+                target1_2R: setup.target1_2R as number,
+                target2_3R: setup.target2_3R as number,
+                quantity: qty,
+                ltp: entry,
+                status: 'OPEN',
+                realizedPnl: 0,
+                rMultiple: 0,
+                openedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+                autoExecuted: true,
+                signalKey: sigKey,
+              };
+              autoPaperKeysRef.current.add(sigKey);
+              newlyOpened.push(trade);
+              next = [trade, ...next];
             }
-            return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
-          })
-        );
+            if (newlyOpened.length > 0) {
+              try {
+                localStorage.setItem(
+                  AUTO_PAPER_KEYS_STORAGE_KEY,
+                  JSON.stringify(Array.from(autoPaperKeysRef.current).slice(-300))
+                );
+              } catch {}
+            }
+            return newlyOpened.length > 0 ? next.slice(0, 120) : prev;
+          });
+          if (newlyOpened.length > 0) {
+            setPaperNotice(
+              `Auto Paper Executed (${newlyOpened.length}): ${newlyOpened.map((t) => `${t.side} ${t.shortCode} @ ${t.entry}`).join(', ')}`
+            );
+          }
+        }
       }
 
       // Auto Telegram & WhatsApp alerts for newly forming / confirmed setups (deduplicated per scan) with automatic chart PNG
@@ -1066,7 +1286,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       setIsScanning(false);
       setNextAutoScanIn(config.autoScanIntervalSec ?? 60);
     }
-  }, [config, isScanning, marketHours.isOpen, tgAutoNotify, tgBotToken, tgChatId, sendTelegramAlert, waAutoNotify, hasWaProviderCreds, normalizedWaPhone, waAlertScope, formatWhatsAppSetupText, sendWhatsAppAlert, getEntryBarsForSetup]);
+  }, [config, isScanning, marketHours.isOpen, marketHours.canExecuteLiveOrders, marketHours.status, tgAutoNotify, tgBotToken, tgChatId, sendTelegramAlert, waAutoNotify, hasWaProviderCreds, normalizedWaPhone, waAlertScope, formatWhatsAppSetupText, sendWhatsAppAlert, getEntryBarsForSetup]);
 
   // Dedicated Global 11 CSIF Fusion Scan (exact same Layer 1-3 CSIF engine across all 11 Global symbols)
   const runGlobalFusionScan = useCallback(async (forceRefresh = false) => {
@@ -1174,6 +1394,112 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         const freshMap = new Map(allSetups.map((s) => [s.id, s]));
         return prev.map((w) => freshMap.get(w.id) ?? w);
       });
+
+      // Update Global 24/7 open Paper Trades MTM & Target/SL simulation
+      const globalLtpMap = new Map<string, number>();
+      allSetups.forEach((s) => {
+        if (s.ltp > 0) globalLtpMap.set(s.symbol, s.ltp);
+      });
+      setPaperTrades((prev) => {
+        let changed = false;
+        const nextTrades = prev.map((pt) => {
+          if (pt.status !== 'OPEN' || !GLOBAL_11_SYMBOL_SET.has(pt.symbol)) return pt;
+          const live = globalLtpMap.get(pt.symbol);
+          if (!live) return pt;
+          const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
+          const dir = pt.side === 'BUY' ? 1 : -1;
+          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
+          if (live !== pt.ltp || pnl !== pt.realizedPnl) changed = true;
+          if (pt.side === 'BUY') {
+            if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          } else {
+            if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+            if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          }
+          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+        });
+        return changed ? nextTrades : prev;
+      });
+
+      // Automatic 24/7 Paper Trading on Confirmed Global 11 CSIF Setups
+      if (autoPaperEnabledRef.current) {
+        const eligible = allSetups.filter((s) => {
+          const isMatch =
+            autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
+              ? s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
+              : s.status === 'BUY' || s.status === 'SELL';
+          if (!isMatch) return false;
+          const entry = s.confirmedEntry ?? s.plannedEntry;
+          return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
+        });
+        if (eligible.length > 0) {
+          const newlyOpened: FusionPaperTrade[] = [];
+          setPaperTrades((prev) => {
+            let next = [...prev];
+            for (const setup of eligible) {
+              const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
+              const sl = setup.stopLoss as number;
+              const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+              const liveFill = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedRaw, setup.tickSize);
+              if (side === 'BUY' && liveFill <= sl) continue;
+              if (side === 'SELL' && liveFill >= sl) continue;
+              const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
+              if (Math.abs(liveFill - plannedRaw) > plannedRisk * 1.25) continue;
+
+              const entry = liveFill;
+              const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
+              if (autoPaperKeysRef.current.has(sigKey)) continue;
+              if (next.some((t) => t.status === 'OPEN' && t.symbol === setup.symbol)) continue;
+              if (next.filter((t) => t.status === 'OPEN').length >= 11) break;
+              const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
+              const rawQty = 250 / riskPerUnit;
+              const qty = Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4));
+              const matchedModel: CoreEntryZoneModel =
+                setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
+              const trade: FusionPaperTrade = {
+                id: `PT-AUTO-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
+                symbol: setup.symbol,
+                shortCode: setup.shortCode,
+                pairId: setup.pairId,
+                pairLabel: setup.pairLabel,
+                side,
+                entryModel: matchedModel,
+                entry,
+                stopLoss: sl,
+                target1_2R: setup.target1_2R as number,
+                target2_3R: setup.target2_3R as number,
+                quantity: qty,
+                ltp: entry,
+                status: 'OPEN',
+                realizedPnl: 0,
+                rMultiple: 0,
+                openedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+                autoExecuted: true,
+                signalKey: sigKey,
+              };
+              autoPaperKeysRef.current.add(sigKey);
+              newlyOpened.push(trade);
+              next = [trade, ...next];
+            }
+            if (newlyOpened.length > 0) {
+              try {
+                localStorage.setItem(
+                  AUTO_PAPER_KEYS_STORAGE_KEY,
+                  JSON.stringify(Array.from(autoPaperKeysRef.current).slice(-300))
+                );
+              } catch {}
+            }
+            return newlyOpened.length > 0 ? next.slice(0, 120) : prev;
+          });
+          if (newlyOpened.length > 0) {
+            setPaperNotice(
+              `Global Auto Paper Executed (${newlyOpened.length}): ${newlyOpened.map((t) => `${t.side} ${t.shortCode} @ ${t.entry}`).join(', ')}`
+            );
+          }
+        }
+      }
     } catch (err: any) {
       setGlobalScanError(err?.message || 'Global 11 scan failed.');
     } finally {
@@ -1187,12 +1513,13 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.universe, config.dailyHistoryRange]);
 
-  // Auto-run Global 11 CSIF scan when user opens Global 11 tab or changes Global history range
+  // Auto-run Global 11 CSIF scan on initial mount (even from other tabs) so 24/7 setups & Auto Paper execute automatically
   useEffect(() => {
-    if (activeTab === 'global' && globalResultsRef.current.length === 0 && !isScanningGlobal) {
+    if (globalResultsRef.current.length === 0 && !isScanningGlobal) {
       runGlobalFusionScan(false);
     }
-  }, [activeTab, isScanningGlobal, runGlobalFusionScan]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab]);
 
   // Automatic periodic live scanner (re-scans OHLCV + NSE Option Chain OI + Money Flow automatically)
   const runFusionScanRef = React.useRef(runFusionScan);
@@ -1224,15 +1551,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     const intervalSec = config.autoScanIntervalSec ?? 60;
     if (intervalSec > 0 && nextAutoScanIn === 0 && !isScanning && !isScanningGlobal) {
       setNextAutoScanIn(intervalSec);
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        if (activeTab === 'global') {
-          runGlobalFusionScanRef.current();
-        } else {
-          runFusionScanRef.current();
-        }
-      }
+      // Run BOTH Global 11 (24/7) AND India/MCX continuously regardless of which tab or mode is visible
+      runGlobalFusionScanRef.current(false);
+      runFusionScanRef.current(false);
     }
-  }, [nextAutoScanIn, config.autoScanIntervalSec, isScanning, isScanningGlobal, activeTab]);
+  }, [nextAutoScanIn, config.autoScanIntervalSec, isScanning, isScanningGlobal]);
 
   useEffect(() => {
     resultsRef.current = results;
@@ -1556,28 +1879,44 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       })
     );
 
-    if (marketHours.isOpen) {
-      setPaperTrades((prev) =>
-        prev.map((pt) => {
-          if (pt.status !== 'OPEN') return pt;
-          const live = mergedQuotes[pt.symbol]?.price;
-          if (!live || live <= 0) return pt;
-          const risk = Math.max(0.05, Math.abs(pt.entry - pt.stopLoss));
-          const dir = pt.side === 'BUY' ? 1 : -1;
-          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
-          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
-          if (pt.side === 'BUY') {
-            if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT', realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT', realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          } else {
-            if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT', realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT', realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          }
-          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
-        })
-      );
-    }
-  }, [marketHours.isOpen]);
+    setPaperTrades((prev) => {
+      if (!prev.some((pt) => pt.status === 'OPEN')) return prev;
+      let changed = false;
+      const next = prev.map((pt) => {
+        if (pt.status !== 'OPEN') return pt;
+        const ptGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
+        const isMcx = pt.symbol.endsWith('=F') || pt.symbol.includes('GOLD') || pt.symbol.includes('SILVER') || pt.symbol.includes('CRUDE');
+        if (!ptGlobal && !(isMcx ? isMcxMarketOpenIst() : marketHours.isOpen)) return pt;
+        const live = mergedQuotes[pt.symbol]?.price ?? pt.ltp;
+        if (!live || live <= 0) return pt;
+        const risk = Math.max(ptGlobal ? 0.00001 : 0.05, Math.abs(pt.entry - pt.stopLoss));
+        const dir = pt.side === 'BUY' ? 1 : -1;
+        const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+        const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
+        if (!ptGlobal && !isMcx && marketHours.status === 'AUTO_SQUARE_OFF') {
+          changed = true;
+          return {
+            ...pt,
+            ltp: live,
+            status: 'SQUARED_OFF' as const,
+            realizedPnl: pnl,
+            rMultiple: rMult,
+            closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+          };
+        }
+        if (live !== pt.ltp || pnl !== pt.realizedPnl) changed = true;
+        if (pt.side === 'BUY') {
+          if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+        } else {
+          if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+          if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
+        }
+        return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+      });
+      return changed ? next : prev;
+    });
+  }, [marketHours.isOpen, marketHours.status]);
 
   useEffect(() => {
     const ms = marketHours.isOpen ? 4000 : 10000;
@@ -1931,7 +2270,31 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     setActiveTab('paper');
   };
 
-  const closePaperTrade = (id: string) => {
+  const closePaperTrade = async (id: string) => {
+    if (id.startsWith('PT-24X7-')) {
+      try {
+        await fetch('/api/algos5/daemon/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ closeGlobalTradeId: id }),
+        });
+        fetchDaemonBook();
+        window.dispatchEvent(new Event('csif-fusion-snapshot-updated'));
+      } catch {}
+      return;
+    }
+    if (id.startsWith('DMN-')) {
+      try {
+        await fetch('/api/algos5/daemon/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ closePositionId: id }),
+        });
+        fetchDaemonBook();
+        window.dispatchEvent(new Event('csif-fusion-snapshot-updated'));
+      } catch {}
+      return;
+    }
     setPaperTrades((prev) =>
       prev.map((t) =>
         t.id === id && t.status === 'OPEN'
@@ -1940,6 +2303,77 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       )
     );
   };
+
+  // Merge local browser CSIF paper trades + 24/7 Server Daemon Global & NSE trades (deduped)
+  const combinedPositions = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: Array<FusionPaperTrade & { sourceTag: '24/7 SERVER' | 'AUTO/LOCAL'; isIndiaAsset: boolean }> = [];
+
+    for (const pt of paperTrades) {
+      const key = pt.signalKey || pt.id;
+      seen.add(key);
+      merged.push({
+        ...pt,
+        sourceTag: 'AUTO/LOCAL',
+        isIndiaAsset: !GLOBAL_11_SYMBOL_SET.has(pt.symbol),
+      });
+    }
+
+    for (const dt of daemonStateSync.globalTrades) {
+      const key = dt.signalKey || dt.id;
+      if (seen.has(key) || merged.some((m) => m.id === dt.id)) continue;
+      seen.add(key);
+      merged.push({
+        ...dt,
+        sourceTag: '24/7 SERVER',
+        isIndiaAsset: false,
+      });
+    }
+
+    for (const dp of daemonStateSync.positions) {
+      if (merged.some((m) => m.id === dp.id)) continue;
+      const liveLtp = dp.exitPrice ?? dp.entry;
+      const pnl = dp.status === 'OPEN' ? 0 : (dp.realizedPnl ?? 0);
+      merged.push({
+        id: dp.id,
+        symbol: dp.symbol,
+        shortCode: dp.shortCode,
+        pairId: 'DAILY_30M',
+        pairLabel: dp.strategyCode || 'NSE Daemon',
+        side: dp.side,
+        entryModel: 'FVG',
+        entry: dp.entry,
+        stopLoss: dp.stop,
+        target1_2R: dp.target,
+        target2_3R: dp.target,
+        quantity: dp.quantity,
+        ltp: liveLtp,
+        status: dp.status === 'TARGET_HIT' ? 'T2_3R_HIT' : dp.status,
+        realizedPnl: pnl,
+        rMultiple: 0,
+        openedAt: dp.recordedAt,
+        autoExecuted: true,
+        sourceTag: '24/7 SERVER',
+        isIndiaAsset: true,
+      });
+    }
+
+    return merged.sort((a, b) => {
+      const ao = a.status === 'OPEN' ? 0 : 1;
+      const bo = b.status === 'OPEN' ? 0 : 1;
+      return ao - bo;
+    });
+  }, [paperTrades, daemonStateSync]);
+
+  const filteredPositions = useMemo(() => {
+    return combinedPositions.filter((pt) => {
+      if (paperRegionFilter === 'INDIA' && !pt.isIndiaAsset) return false;
+      if (paperRegionFilter === 'GLOBAL' && pt.isIndiaAsset) return false;
+      if (paperStatusFilter === 'OPEN' && pt.status !== 'OPEN') return false;
+      if (paperStatusFilter === 'CLOSED' && pt.status === 'OPEN') return false;
+      return true;
+    });
+  }, [combinedPositions, paperRegionFilter, paperStatusFilter]);
 
   const filterRows = useCallback(
     (source: FusionScannerResult[]) => {
@@ -2172,7 +2606,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 { id: 'global', label: 'Global 11 (Live CSIF)', icon: Globe },
                 { id: 'watchlist', label: `Qualified Watchlist (${watchlist.length})`, icon: Bookmark },
                 { id: 'backtest', label: '5-Pair MTF Backtest', icon: BarChart3 },
-                { id: 'paper', label: `Paper Trading (${paperTrades.filter((p) => p.status === 'OPEN').length} Open)`, icon: Briefcase },
+                { id: 'paper', label: `Positions (${combinedPositions.filter((p) => p.status === 'OPEN').length} Open)`, icon: Briefcase },
                 { id: 'orderflow', label: 'Limit vs Market DOM', icon: Activity },
                 { id: 'alerts', label: 'WhatsApp / Telegram & Rules', icon: BookOpen },
               ] as const
@@ -2217,6 +2651,19 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   : `Auto-Scan: ${nextAutoScanIn}s`
                 : 'Auto-Scan: OFF'}
             </span>
+            <span>·</span>
+            <button
+              type="button"
+              onClick={() => setAutoPaperEnabled((v) => !v)}
+              className={`px-2 py-0.5 rounded border text-[11px] font-semibold transition-colors ${
+                autoPaperEnabled
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400'
+              }`}
+              title="Setup confirm hone par automatically Paper Trade open ho jayega"
+            >
+              Auto Paper: {autoPaperEnabled ? 'ON' : 'OFF'}
+            </button>
           </div>
         </div>
       </section>
@@ -4167,28 +4614,75 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         </section>
       )}
 
-      {/* TAB 4: PAPER TRADING (RESEARCH ONLY) */}
+      {/* TAB 4: POSITIONS / PAPER TRADING (24/7 SERVER + AUTO LOCAL) */}
       {activeTab === 'paper' && (
         <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-5">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-              <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                Paper Trading Ledger (Research Only · No Auto Broker Order)
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <span>Taken Positions &amp; Auto Paper Book (24/7 Active)</span>
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Indian Markets: {marketHours.isOpen ? 'Market Open — Active' : `${marketHours.statusText} (Band)`} · Global 11 Paper Trades: 24/7 Live Active
+                Indian NSE: {marketHours.isOpen ? 'Open' : `${marketHours.statusText}`} · MCX: {isMcxMarketOpenIst() ? 'Open' : 'Closed'} · Global 11 + 24/7 Server Daemon: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">LIVE 24/7 ({daemonStateSync.globalLastRunAt || 'Synced'})</span> ·{' '}
+                <span className={autoPaperEnabled ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
+                  Auto Execute: {autoPaperEnabled ? 'ON' : 'OFF'}
+                </span>
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                {(['ALL', 'INDIA', 'GLOBAL'] as const).map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setPaperRegionFilter(r)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium ${paperRegionFilter === r ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'}`}
+                  >
+                    {r === 'ALL' ? 'All' : r === 'INDIA' ? 'India' : 'Global'}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                {(['ALL', 'OPEN', 'CLOSED'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setPaperStatusFilter(st)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium ${paperStatusFilter === st ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'}`}
+                  >
+                    {st === 'ALL' ? 'All' : st === 'OPEN' ? 'Open' : 'Cut'}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setAutoPaperEnabled((v) => !v)}
+                className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                  autoPaperEnabled
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Auto Paper: {autoPaperEnabled ? 'ON' : 'OFF'}
+              </button>
+              <select
+                aria-label="Auto paper execution scope"
+                value={autoPaperScope}
+                onChange={(e) => setAutoPaperScope(e.target.value as 'CONFIRMED_ONLY' | 'CONFIRMED_AND_READY')}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="CONFIRMED_ONLY">Confirmed BUY/SELL Only</option>
+                <option value="CONFIRMED_AND_READY">Confirmed + Retest Pending</option>
+              </select>
               <label className="text-xs text-slate-600 dark:text-slate-400 flex items-center gap-2">
-                <span>Paper Capital (₹):</span>
+                <span>Capital (₹):</span>
                 <input
                   type="number"
                   min={10000}
                   step={10000}
                   value={paperCapital}
                   onChange={(e) => setPaperCapital(Math.max(10000, Number(e.target.value) || 200000))}
-                  className="w-28 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono tabular-nums"
+                  className="w-24 px-2 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono tabular-nums"
                 />
               </label>
               <button
@@ -4196,7 +4690,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 disabled={paperTrades.length === 0}
                 className="px-3 py-1.5 rounded-lg border border-rose-500/30 text-xs font-medium text-rose-600 dark:text-rose-400 disabled:opacity-40"
               >
-                Clear History
+                Clear Local
               </button>
             </div>
           </div>
@@ -4210,12 +4704,14 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             </div>
           )}
 
-          {paperTrades.length === 0 ? (
+          {filteredPositions.length === 0 ? (
             <div className="py-12 text-center text-slate-500 dark:text-slate-400 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">
               <Clock size={24} className="mx-auto mb-2 opacity-60" />
-              <p className="text-sm font-medium">Abhi koi Paper Trade record nahi hai.</p>
+              <p className="text-sm font-medium">Is filter me koi position nahi hai.</p>
               <p className="text-xs mt-1">
-                Fusion Scanner ya Global 11 tab se kisi bhi Planned/Confirmed setup par "Paper" click karein.
+                {autoPaperEnabled
+                  ? '24/7 Auto Paper ON hai — Global 11 (24/7) aur India (NSE/MCX) me setup confirm hote hi trade automatically Positions me dikh jayega.'
+                  : 'Auto Paper ON karein ya kisi bhi setup par manual Paper trade open karein.'}
               </p>
             </div>
           ) : (
@@ -4223,11 +4719,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400">
-                    <th className="py-2.5 px-3">Symbol / Pair</th>
+                    <th className="py-2.5 px-3">Symbol / Pair / Time</th>
                     <th className="py-2.5 px-3">Side / Model</th>
                     <th className="py-2.5 px-3 text-right">Qty</th>
                     <th className="py-2.5 px-3 text-right">Entry</th>
-                    <th className="py-2.5 px-3 text-right">LTP</th>
+                    <th className="py-2.5 px-3 text-right">LTP / Exit</th>
                     <th className="py-2.5 px-3 text-right">SL</th>
                     <th className="py-2.5 px-3 text-right">T1 (2R) / T2 (3R)</th>
                     <th className="py-2.5 px-3 text-right">P&L / R</th>
@@ -4235,17 +4731,24 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
-                  {paperTrades.map((pt) => {
-                    const isGl = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
-                    const pnlSym = isGl ? '$' : '₹';
+                  {filteredPositions.map((pt) => {
+                    const pnlSym = pt.isIndiaAsset ? '₹' : '$';
                     return (
                       <tr key={pt.id}>
                         <td className="py-3 px-3 font-sans">
-                          <div className="font-semibold text-slate-900 dark:text-white">{pt.shortCode}</div>
-                          <div className="text-[11px] text-slate-500">{pt.pairLabel}</div>
+                          <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <span>{pt.shortCode}</span>
+                            <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">{pt.sourceTag}</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {pt.pairLabel} · {pt.openedAt}{pt.closedAt ? ` → ${pt.closedAt}` : ''}
+                          </div>
                         </td>
                         <td className="py-3 px-3">
-                          {pt.side} · {pt.entryModel}
+                          <span className={pt.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-rose-600 dark:text-rose-400 font-semibold'}>
+                            {pt.side}
+                          </span>{' '}
+                          · {pt.entryModel}{pt.autoExecuted ? ' · AUTO' : ''}
                         </td>
                         <td className="py-3 px-3 text-right">{pt.quantity}</td>
                         <td className="py-3 px-3 text-right">{formatAssetPrice(pt.entry, pt.symbol)}</td>

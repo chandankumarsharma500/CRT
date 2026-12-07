@@ -24,6 +24,7 @@ import {
   GlobalOpportunity,
   GlobalPaperTrade,
   scanAndRankGlobalMarkets,
+  updatePaperTradesFromPrices,
 } from '../services/globalMarketEngine';
 import {
   formatAssetPrice,
@@ -69,6 +70,62 @@ interface LocalIndiaAlgoOrder {
   status: string;
   strategyName?: string;
   timestamp?: string;
+  tradeDate?: string;
+}
+
+function getIstDateKeyFromMs(tsMs: number): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(tsMs));
+}
+
+function getTodayIstDateKey(): string {
+  return getIstDateKeyFromMs(Date.now());
+}
+
+function getIstWeekStartDateKey(todayIst: string): string {
+  const [y, m, d] = todayIst.split('-').map(Number);
+  const utcDate = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  const dow = utcDate.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMonday = dow === 0 ? -6 : 1 - dow;
+  utcDate.setUTCDate(utcDate.getUTCDate() + diffToMonday);
+  return utcDate.toISOString().slice(0, 10);
+}
+
+function extractTradeTimestampMs(rawId: string, explicitMs?: number, tradeDate?: string): number {
+  if (explicitMs && Number.isFinite(explicitMs) && explicitMs > 1e12) return explicitMs;
+  const epochMatch = rawId.match(/(?:^|\D)(1[6-9]\d{11})(?:\D|$)/);
+  if (epochMatch) {
+    const parsed = Number(epochMatch[1]);
+    if (Number.isFinite(parsed) && parsed > 1e12) return parsed;
+  }
+  if (tradeDate && /^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) {
+    const parsedDate = Date.parse(`${tradeDate}T12:00:00+05:30`);
+    if (Number.isFinite(parsedDate)) return parsedDate;
+  }
+  return Date.now();
+}
+
+function readCleanIndiaAlgoOrders(): LocalIndiaAlgoOrder[] {
+  const all = readJsonStorage<LocalIndiaAlgoOrder[]>('algo_orders_v2', []);
+  if (!Array.isArray(all)) return [];
+  try {
+    if (!localStorage.getItem('smc_algo_orders_v3_migrated')) {
+      const cleaned = all.filter((o) => o && o.status === 'OPEN');
+      localStorage.setItem('algo_orders_v2', JSON.stringify(cleaned));
+      localStorage.setItem('smc_algo_orders_v3_migrated', '1');
+      return cleaned;
+    }
+  } catch {}
+  const monthPrefix = getTodayIstDateKey().slice(0, 7);
+  return all.filter((o) => {
+    if (!o) return false;
+    if (o.status === 'OPEN' || !o.tradeDate) return true;
+    return o.tradeDate.startsWith(monthPrefix);
+  });
 }
 
 interface SnapshotPayload {
@@ -100,11 +157,74 @@ interface UnifiedSignalRow {
   onOpen: () => void;
 }
 
+type MarketBucketKey = 'INDIA_NSE' | 'CRYPTO' | 'METALS' | 'FOREX' | 'US_GLOBAL';
+type PnlPeriodFilter = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'ALL';
+
+const MARKET_BUCKET_META: Record<
+  MarketBucketKey,
+  { label: string; sub: string; currency: 'INR' | 'USD' }
+> = {
+  INDIA_NSE: {
+    label: 'India NSE & BSE',
+    sub: 'Nifty, BankNifty, Indices & Stocks',
+    currency: 'INR',
+  },
+  CRYPTO: {
+    label: 'Cryptocurrency (24/7)',
+    sub: 'BTCUSD, ETHUSDT.P, SOLUSD',
+    currency: 'USD',
+  },
+  METALS: {
+    label: 'Gold & Silver',
+    sub: 'XAUUSDT.P, XAUTUSD.P, XAGUSD',
+    currency: 'USD',
+  },
+  FOREX: {
+    label: 'Forex Majors',
+    sub: 'NZDUSD, USDJPY',
+    currency: 'USD',
+  },
+  US_GLOBAL: {
+    label: 'US Equities & Global Indices',
+    sub: 'US30, DXY, NVDA',
+    currency: 'USD',
+  },
+};
+
+const MARKET_BUCKET_ORDER: MarketBucketKey[] = [
+  'INDIA_NSE',
+  'CRYPTO',
+  'METALS',
+  'FOREX',
+  'US_GLOBAL',
+];
+
+function resolveMarketBucket(
+  symbol: string,
+  currency: 'INR' | 'USD',
+  category?: string
+): MarketBucketKey {
+  if (currency === 'INR') return 'INDIA_NSE';
+  const cat = (category || '').toLowerCase();
+  const sym = symbol.trim().toUpperCase();
+  if (cat.includes('crypto') || sym.includes('BTC') || sym.includes('ETH') || sym.includes('SOL')) {
+    return 'CRYPTO';
+  }
+  if (cat.includes('gold') || cat.includes('silver') || sym.includes('XAU') || sym.includes('XAG')) {
+    return 'METALS';
+  }
+  if (cat.includes('forex') || sym === 'NZDUSD' || sym === 'USDJPY') {
+    return 'FOREX';
+  }
+  return 'US_GLOBAL';
+}
+
 interface UnifiedTradeRow {
   id: string;
   engine: 'TERMINAL' | 'GLOBAL' | 'ALGOS_5';
   engineLabel: string;
   symbol: string;
+  marketBucket: MarketBucketKey;
   side: 'BUY' | 'SELL';
   qty: number;
   entry: number;
@@ -117,7 +237,13 @@ interface UnifiedTradeRow {
   formattedLive: string;
   formattedPnl: string;
   status: string;
+  isOpen: boolean;
+  openedAt?: string;
+  openedAtMs: number;
+  istDateKey: string;
+  modelTag?: string;
   onManage: () => void;
+  onSquareOff?: () => void;
 }
 
 interface UnifiedAlertRow {
@@ -165,6 +291,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   const [sourceFilter, setSourceFilter] = useState<TerminalSourceFilter>('ALL');
   const [dirFilter, setDirFilter] = useState<DirectionFilter>('ALL');
   const [readyOnly, setReadyOnly] = useState<boolean>(false);
+  const [tradeStatusFilter, setTradeStatusFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
+  const [tradeRegionFilter, setTradeRegionFilter] = useState<'ALL' | 'INDIA' | 'GLOBAL' | MarketBucketKey>('ALL');
+  const [pnlPeriodFilter, setPnlPeriodFilter] = useState<PnlPeriodFilter>('DAILY');
 
   // Live Global Feed & Ticks
   const [globalFeed, setGlobalFeed] = useState<GlobalFeedResponse | null>(null);
@@ -187,7 +316,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
   // Paper & Live Trade Books from all 3 engines
   const [indiaOrders, setIndiaOrders] = useState<LocalIndiaAlgoOrder[]>(() =>
-    readJsonStorage<LocalIndiaAlgoOrder[]>('algo_orders_v2', [])
+    readCleanIndiaAlgoOrders()
   );
   const [globalPaperTrades, setGlobalPaperTrades] = useState<GlobalPaperTrade[]>(() =>
     readJsonStorage<GlobalPaperTrade[]>('apex_global_paper_trades_v1', [])
@@ -198,6 +327,25 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   const [globalAlerts, setGlobalAlerts] = useState<GlobalAlertEvent[]>(() =>
     readJsonStorage<GlobalAlertEvent[]>('apex_global_alerts_log_v1', [])
   );
+  const [daemonBook, setDaemonBook] = useState<{
+    globalTrades: FusionPaperTrade[];
+    positions: Array<{
+      id: string;
+      symbol: string;
+      shortCode: string;
+      strategyCode: string;
+      side: 'BUY';
+      entry: number;
+      stop: number;
+      target: number;
+      quantity: number;
+      status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+      exitPrice?: number;
+      realizedPnl?: number;
+      recordedAt: string;
+    }>;
+    globalLastRunAt?: string | null;
+  }>({ globalTrades: [], positions: [] });
 
   useEffect(() => {
     try {
@@ -205,25 +353,41 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     } catch {}
   }, [layoutMode]);
 
+  const fetchDaemonState = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/algos5/daemon');
+      if (!resp.ok) return;
+      const d = await resp.json();
+      setDaemonBook({
+        globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
+        positions: Array.isArray(d.positions) ? d.positions : [],
+        globalLastRunAt: d.globalLastRunAt ?? null,
+      });
+    } catch {}
+  }, []);
+
   const syncLocalSnapshots = useCallback(() => {
     setCsifIndiaSnap(readJsonStorage<SnapshotPayload | null>('csif_fusion_india_snapshot_v1', null));
     setCsifGlobalSnap(readJsonStorage<SnapshotPayload | null>('csif_fusion_global_snapshot_v1', null));
-    setIndiaOrders(readJsonStorage<LocalIndiaAlgoOrder[]>('algo_orders_v2', []));
+    setIndiaOrders(readCleanIndiaAlgoOrders());
     setGlobalPaperTrades(readJsonStorage<GlobalPaperTrade[]>('apex_global_paper_trades_v1', []));
     setCsifPaperTrades(readJsonStorage<FusionPaperTrade[]>('csif_fusion_paper_v1', []));
     setGlobalAlerts(readJsonStorage<GlobalAlertEvent[]>('apex_global_alerts_log_v1', []));
   }, []);
 
   useEffect(() => {
+    fetchDaemonState();
     window.addEventListener('csif-fusion-snapshot-updated', syncLocalSnapshots);
     window.addEventListener('storage', syncLocalSnapshots);
-    const timer = window.setInterval(syncLocalSnapshots, 2000);
+    const localTimer = window.setInterval(syncLocalSnapshots, 2000);
+    const daemonTimer = window.setInterval(fetchDaemonState, 10000);
     return () => {
       window.removeEventListener('csif-fusion-snapshot-updated', syncLocalSnapshots);
       window.removeEventListener('storage', syncLocalSnapshots);
-      window.clearInterval(timer);
+      window.clearInterval(localTimer);
+      window.clearInterval(daemonTimer);
     };
-  }, [syncLocalSnapshots]);
+  }, [syncLocalSnapshots, fetchDaemonState]);
 
   const fetchGlobalFeed = useCallback(async (force = false) => {
     try {
@@ -348,6 +512,99 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     if (!globalFeed) return null;
     return scanAndRankGlobalMarkets(globalFeed);
   }, [globalFeed]);
+
+  // Automatic Paper Trading + Live MTM sync for Global Market Intelligence directly from Unified Command Center
+  useEffect(() => {
+    if (!globalScan) return;
+    let working = readJsonStorage<GlobalPaperTrade[]>('apex_global_paper_trades_v1', []);
+    const { nextTrades, updated } = updatePaperTradesFromPrices(working, globalScan.watchlist);
+    working = updated ? nextTrades : working;
+    let changed = updated;
+
+    const autoEnabled = (() => {
+      try {
+        const s = localStorage.getItem('apex_global_auto_paper_enabled_v1');
+        return s === null ? true : s !== 'false';
+      } catch {
+        return true;
+      }
+    })();
+
+    if (autoEnabled) {
+      const seenKeys = new Set<string>(readJsonStorage<string[]>('apex_global_auto_paper_keys_v1', []));
+      const todayKey = new Date().toLocaleDateString('en-CA');
+      const seenSyms = new Set<string>();
+      const candidates = [...globalScan.top5Opportunities, ...globalScan.allDirectionSetups]
+        .filter((opp) => opp.classification === 'ENTRY_READY' && opp.isConfirmed && opp.isFreshLive && opp.price > 0)
+        .sort((a, b) => b.confluenceScore - a.confluenceScore);
+
+      let keysAdded = false;
+      for (const opp of candidates) {
+        if (seenSyms.has(opp.symbol)) continue;
+        seenSyms.add(opp.symbol);
+        const sigKey = `${opp.symbol}|${opp.direction}|${opp.entryPrice.toFixed(opp.decimals)}|${todayKey}`;
+        if (seenKeys.has(sigKey)) continue;
+        if (working.some((t) => t.status === 'OPEN' && t.symbol === opp.symbol)) continue;
+        if (working.filter((t) => t.status === 'OPEN').length >= 11) break;
+        seenKeys.add(sigKey);
+        keysAdded = true;
+        changed = true;
+        const riskPerUnit = Math.max(Math.abs(opp.entryPrice - opp.stopLoss), opp.price * 0.001);
+        const units = Number((250 / riskPerUnit).toFixed(opp.price < 10 ? 0 : 4));
+        working = [
+          {
+            id: `GP-${Date.now()}-${opp.symbol}`,
+            symbol: opp.symbol,
+            category: opp.category,
+            decimals: opp.decimals,
+            direction: opp.direction,
+            algorithmName: `${opp.algorithmName} · AUTO`,
+            classificationAtEntry: opp.classification,
+            confluenceScore: opp.confluenceScore,
+            entryPrice: opp.price,
+            currentPrice: opp.price,
+            stopLoss: opp.stopLoss,
+            target1: opp.target1,
+            target2: opp.target2,
+            target3: opp.target3,
+            units: Math.max(0.0001, units),
+            riskUsd: 250,
+            unrealizedPnlUsd: 0,
+            realizedPnlUsd: 0,
+            status: 'OPEN' as const,
+            openedAtMs: Date.now(),
+            openedAtLabel: new Date().toLocaleTimeString('en-US', { hour12: false }),
+            tradeDateKey: todayKey,
+          },
+          ...working,
+        ].slice(0, 120);
+      }
+      if (keysAdded) {
+        try {
+          localStorage.setItem('apex_global_auto_paper_keys_v1', JSON.stringify(Array.from(seenKeys).slice(-300)));
+        } catch {}
+      }
+    }
+
+    if (changed) {
+      try {
+        localStorage.setItem('apex_global_paper_trades_v1', JSON.stringify(working.slice(0, 120)));
+      } catch {}
+      setGlobalPaperTrades(working.slice(0, 120));
+    }
+  }, [globalScan]);
+
+  // Trigger background CSIF scan on Scanner5Mode (which owns csif_fusion_paper_v1 across all timeframes) & keep server daemon synced
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const existing = readJsonStorage<SnapshotPayload | null>('csif_fusion_global_snapshot_v1', null);
+      if (!existing || Date.now() - existing.updatedAt > 45000) {
+        window.dispatchEvent(new CustomEvent('smc-scanner5-navigate', { detail: { triggerScan: 'global' } }));
+      }
+      fetchDaemonState();
+    }, 800);
+    return () => window.clearTimeout(t);
+  }, [fetchDaemonState]);
 
   // Helper to resolve live price for Indian symbols from quotes map
   const resolveIndiaLiveQuote = useCallback(
@@ -511,21 +768,89 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     });
   }, [unifiedSignals, sourceFilter, dirFilter, readyOnly]);
 
-  // Unified Open + Active Trades across all 3 engines
-  const unifiedTrades = useMemo<UnifiedTradeRow[]>(() => {
+  const squareOffUnifiedTrade = useCallback(
+    async (kind: 'IND' | 'GLB' | 'CSIF' | 'DMN_GLB' | 'DMN_IND', rawId: string, exitPrice: number, pnl: number) => {
+      const nowLabel = new Date().toLocaleTimeString('en-IN', { hour12: false });
+      if (kind === 'DMN_GLB' || kind === 'DMN_IND') {
+        try {
+          await fetch('/api/algos5/daemon/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(kind === 'DMN_GLB' ? { closeGlobalTradeId: rawId } : { closePositionId: rawId }),
+          });
+          fetchDaemonState();
+          window.dispatchEvent(new Event('csif-external-paper-trade-sync'));
+        } catch {}
+        return;
+      }
+      if (kind === 'IND') {
+        const next = readJsonStorage<LocalIndiaAlgoOrder[]>('algo_orders_v2', []).map((o) =>
+          o.id === rawId && o.status === 'OPEN' ? { ...o, status: 'CLOSED', currentPrice: exitPrice, pnl } : o
+        );
+        try { localStorage.setItem('algo_orders_v2', JSON.stringify(next)); } catch {}
+        setIndiaOrders(next);
+      } else if (kind === 'GLB') {
+        const next = readJsonStorage<GlobalPaperTrade[]>('apex_global_paper_trades_v1', []).map((g) =>
+          g.id === rawId && g.status === 'OPEN'
+            ? { ...g, status: 'CLOSED_MANUAL' as const, currentPrice: exitPrice, realizedPnlUsd: pnl, closedAtMs: Date.now() }
+            : g
+        );
+        try { localStorage.setItem('apex_global_paper_trades_v1', JSON.stringify(next)); } catch {}
+        setGlobalPaperTrades(next);
+      } else if (kind === 'CSIF') {
+        const next = readJsonStorage<FusionPaperTrade[]>('csif_fusion_paper_v1', []).map((c) =>
+          c.id === rawId && c.status === 'OPEN'
+            ? { ...c, status: 'SQUARED_OFF' as const, ltp: exitPrice, realizedPnl: pnl, closedAt: nowLabel }
+            : c
+        );
+        try { localStorage.setItem('csif_fusion_paper_v1', JSON.stringify(next)); } catch {}
+        setCsifPaperTrades(next);
+        window.dispatchEvent(new Event('csif-external-paper-trade-sync'));
+      }
+    },
+    [fetchDaemonState]
+  );
+
+  const clearClosedIndiaHistory = useCallback(() => {
+    const remainingOrders = readJsonStorage<LocalIndiaAlgoOrder[]>('algo_orders_v2', []).filter(
+      (o) => o.status === 'OPEN'
+    );
+    try {
+      localStorage.setItem('algo_orders_v2', JSON.stringify(remainingOrders));
+    } catch {}
+    setIndiaOrders(remainingOrders);
+
+    const remainingCsif = readJsonStorage<FusionPaperTrade[]>('csif_fusion_paper_v1', []).filter(
+      (c) => GLOBAL_11_SYMBOL_SET.has(c.symbol) || c.status === 'OPEN'
+    );
+    try {
+      localStorage.setItem('csif_fusion_paper_v1', JSON.stringify(remainingCsif));
+    } catch {}
+    setCsifPaperTrades(remainingCsif);
+    window.dispatchEvent(new Event('csif-external-paper-trade-sync'));
+    window.dispatchEvent(new Event('csif-fusion-snapshot-updated'));
+  }, []);
+
+  // Unified Open + Cut/Closed Trades across all 3 engines + 24/7 Server Daemon
+  const unifiedAllTrades = useMemo<UnifiedTradeRow[]>(() => {
     const list: UnifiedTradeRow[] = [];
+    const seenSignalKeys = new Set<string>();
 
     for (const o of indiaOrders) {
-      if (o.status !== 'OPEN') continue;
+      const isOpen = o.status === 'OPEN';
       const q = resolveIndiaLiveQuote(o.symbol);
-      const live = q && q.price > 0 ? q.price : o.currentPrice || o.entryPrice;
+      const live = isOpen && q && q.price > 0 ? q.price : o.currentPrice || o.entryPrice;
       const dir = o.side === 'BUY' ? 1 : -1;
-      const pnl = Number(((live - o.entryPrice) * o.quantity * dir).toFixed(2));
+      const pnl = isOpen
+        ? Number(((live - o.entryPrice) * o.quantity * dir).toFixed(2))
+        : Number((Number(o.pnl) || 0).toFixed(2));
+      const tsMs = extractTradeTimestampMs(o.id, undefined, o.tradeDate);
       list.push({
         id: `IND:${o.id}`,
         engine: 'TERMINAL',
         engineLabel: 'India Algo Bots',
         symbol: o.symbol,
+        marketBucket: 'INDIA_NSE',
         side: o.side,
         qty: o.quantity,
         entry: o.entryPrice,
@@ -538,20 +863,30 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         formattedLive: formatInr(live),
         formattedPnl: `${pnl >= 0 ? '+' : ''}₹${pnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
         status: o.status,
+        isOpen,
+        openedAt: o.timestamp || '--',
+        openedAtMs: tsMs,
+        istDateKey: o.tradeDate || getIstDateKeyFromMs(tsMs),
+        modelTag: o.strategyName || 'Algo Bot',
         onManage: () => onOpenTerminal('algos'),
+        onSquareOff: isOpen ? () => squareOffUnifiedTrade('IND', o.id, live, pnl) : undefined,
       });
     }
 
     for (const g of globalPaperTrades) {
-      if (g.status !== 'OPEN') continue;
-      const live = globalTicks[g.symbol]?.price || g.currentPrice;
+      const isOpen = g.status === 'OPEN';
+      const live = isOpen ? (globalTicks[g.symbol]?.price || g.currentPrice) : g.currentPrice;
       const dir = g.direction === 'LONG' ? 1 : -1;
-      const pnl = Number(((live - g.entryPrice) * g.units * dir).toFixed(2));
+      const pnl = isOpen
+        ? Number(((live - g.entryPrice) * g.units * dir).toFixed(2))
+        : Number((Number(g.realizedPnlUsd) || 0).toFixed(2));
+      const tsMs = extractTradeTimestampMs(g.id, g.openedAtMs, g.tradeDateKey);
       list.push({
         id: `GLB:${g.id}`,
         engine: 'GLOBAL',
         engineLabel: 'Global Intel',
         symbol: g.symbol,
+        marketBucket: resolveMarketBucket(g.symbol, 'USD', g.category),
         side: g.direction === 'LONG' ? 'BUY' : 'SELL',
         qty: g.units,
         entry: g.entryPrice,
@@ -564,23 +899,36 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         formattedLive: formatAssetPrice(live, g.symbol, 'GLOBAL'),
         formattedPnl: `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
         status: g.status,
+        isOpen,
+        openedAt: g.openedAtLabel || '--',
+        openedAtMs: tsMs,
+        istDateKey: getIstDateKeyFromMs(tsMs),
+        modelTag: g.algorithmName,
         onManage: onOpenGlobalIntel,
+        onSquareOff: isOpen ? () => squareOffUnifiedTrade('GLB', g.id, live, pnl) : undefined,
       });
     }
 
     for (const c of csifPaperTrades) {
-      if (c.status !== 'OPEN') continue;
+      const isOpen = c.status === 'OPEN';
       const isGlob = GLOBAL_11_SYMBOL_SET.has(c.symbol);
-      const live = isGlob
-        ? globalTicks[c.symbol]?.price || c.ltp
-        : resolveIndiaLiveQuote(c.symbol)?.price || c.ltp;
+      const live = isOpen
+        ? (isGlob
+            ? globalTicks[c.symbol]?.price || c.ltp
+            : resolveIndiaLiveQuote(c.symbol)?.price || c.ltp)
+        : c.ltp;
       const dir = c.side === 'BUY' ? 1 : -1;
-      const pnl = Number(((live - c.entry) * c.quantity * dir).toFixed(2));
+      const pnl = isOpen
+        ? Number(((live - c.entry) * c.quantity * dir).toFixed(2))
+        : Number((Number(c.realizedPnl) || 0).toFixed(2));
+      if (c.signalKey) seenSignalKeys.add(c.signalKey);
+      const tsMs = extractTradeTimestampMs(c.id);
       list.push({
         id: `CSIF:${c.id}`,
         engine: 'ALGOS_5',
         engineLabel: isGlob ? 'Algos 5.0 Global' : 'Algos 5.0 India',
         symbol: c.shortCode,
+        marketBucket: resolveMarketBucket(c.symbol, isGlob ? 'USD' : 'INR'),
         side: c.side,
         qty: c.quantity,
         entry: c.entry,
@@ -595,39 +943,266 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`
           : `${pnl >= 0 ? '+' : ''}₹${pnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
         status: c.status,
+        isOpen,
+        openedAt: c.openedAt || '--',
+        openedAtMs: tsMs,
+        istDateKey: getIstDateKeyFromMs(tsMs),
+        modelTag: `${c.pairLabel} · ${c.entryModel}${c.autoExecuted ? ' · AUTO' : ''}`,
         onManage: () => onOpenAlgos5('paper'),
+        onSquareOff: isOpen ? () => squareOffUnifiedTrade('CSIF', c.id, live, pnl) : undefined,
+      });
+    }
+
+    for (const dt of daemonBook.globalTrades) {
+      if (dt.signalKey && seenSignalKeys.has(dt.signalKey)) continue;
+      const isOpen = dt.status === 'OPEN';
+      const live = isOpen ? (globalTicks[dt.symbol]?.price || dt.ltp) : dt.ltp;
+      const dir = dt.side === 'BUY' ? 1 : -1;
+      const pnl = isOpen
+        ? Number(((live - dt.entry) * dt.quantity * dir).toFixed(2))
+        : Number((Number(dt.realizedPnl) || 0).toFixed(2));
+      const tsMs = extractTradeTimestampMs(dt.id);
+      list.push({
+        id: `DMN_GLB:${dt.id}`,
+        engine: 'ALGOS_5',
+        engineLabel: '24/7 Server Global',
+        symbol: dt.shortCode,
+        marketBucket: resolveMarketBucket(dt.symbol, 'USD'),
+        side: dt.side,
+        qty: dt.quantity,
+        entry: dt.entry,
+        live,
+        sl: dt.stopLoss,
+        target: dt.target1_2R,
+        pnl,
+        currency: 'USD',
+        formattedEntry: formatAssetPrice(dt.entry, dt.symbol, 'GLOBAL'),
+        formattedLive: formatAssetPrice(live, dt.symbol, 'GLOBAL'),
+        formattedPnl: `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`,
+        status: dt.status,
+        isOpen,
+        openedAt: dt.openedAt || '--',
+        openedAtMs: tsMs,
+        istDateKey: getIstDateKeyFromMs(tsMs),
+        modelTag: `${dt.pairLabel} · ${dt.entryModel} · 24/7`,
+        onManage: () => onOpenAlgos5('paper'),
+        onSquareOff: isOpen ? () => squareOffUnifiedTrade('DMN_GLB', dt.id, live, pnl) : undefined,
+      });
+    }
+
+    for (const dp of daemonBook.positions) {
+      const isOpen = dp.status === 'OPEN';
+      const q = resolveIndiaLiveQuote(dp.symbol);
+      const live = isOpen && q && q.price > 0 ? q.price : (dp.exitPrice || dp.entry);
+      const dir = dp.side === 'BUY' ? 1 : -1;
+      const pnl = isOpen
+        ? Number(((live - dp.entry) * dp.quantity * dir).toFixed(2))
+        : Number((Number(dp.realizedPnl) || 0).toFixed(2));
+      const tsMs = extractTradeTimestampMs(dp.id);
+      list.push({
+        id: `DMN_IND:${dp.id}`,
+        engine: 'ALGOS_5',
+        engineLabel: 'Server India Daemon',
+        symbol: dp.shortCode,
+        marketBucket: 'INDIA_NSE',
+        side: dp.side,
+        qty: dp.quantity,
+        entry: dp.entry,
+        live,
+        sl: dp.stop,
+        target: dp.target,
+        pnl,
+        currency: 'INR',
+        formattedEntry: formatInr(dp.entry),
+        formattedLive: formatInr(live),
+        formattedPnl: `${pnl >= 0 ? '+' : ''}₹${pnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
+        status: dp.status,
+        isOpen,
+        openedAt: dp.recordedAt || '--',
+        openedAtMs: tsMs,
+        istDateKey: getIstDateKeyFromMs(tsMs),
+        modelTag: `${dp.strategyCode} · 24/7`,
+        onManage: () => onOpenAlgos5('paper'),
+        onSquareOff: isOpen ? () => squareOffUnifiedTrade('DMN_IND', dp.id, live, pnl) : undefined,
       });
     }
 
     const seenTradeIds = new Set<string>();
-    return list.filter((t) => {
-      if (seenTradeIds.has(t.id)) return false;
-      seenTradeIds.add(t.id);
+    return list
+      .filter((t) => {
+        if (seenTradeIds.has(t.id)) return false;
+        seenTradeIds.add(t.id);
+        return true;
+      })
+      .sort((a, b) => {
+        if (a.isOpen !== b.isOpen) return a.isOpen ? -1 : 1;
+        return b.openedAtMs - a.openedAtMs;
+      });
+  }, [
+    indiaOrders,
+    globalPaperTrades,
+    csifPaperTrades,
+    daemonBook,
+    resolveIndiaLiveQuote,
+    globalTicks,
+    onOpenTerminal,
+    onOpenGlobalIntel,
+    onOpenAlgos5,
+    squareOffUnifiedTrade,
+  ]);
+
+  const unifiedTrades = useMemo(
+    () => unifiedAllTrades.filter((t) => t.isOpen),
+    [unifiedAllTrades]
+  );
+
+  const filteredBookTrades = useMemo(() => {
+    return unifiedAllTrades.filter((t) => {
+      if (tradeStatusFilter === 'OPEN' && !t.isOpen) return false;
+      if (tradeStatusFilter === 'CLOSED' && t.isOpen) return false;
+      if (tradeRegionFilter === 'INDIA' && t.currency !== 'INR') return false;
+      if (tradeRegionFilter === 'GLOBAL' && t.currency !== 'USD') return false;
+      if (
+        tradeRegionFilter !== 'ALL' &&
+        tradeRegionFilter !== 'INDIA' &&
+        tradeRegionFilter !== 'GLOBAL' &&
+        t.marketBucket !== tradeRegionFilter
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [indiaOrders, globalPaperTrades, csifPaperTrades, resolveIndiaLiveQuote, globalTicks, onOpenTerminal, onOpenGlobalIntel, onOpenAlgos5]);
+  }, [unifiedAllTrades, tradeStatusFilter, tradeRegionFilter]);
 
-  // Unified P&L split transparently by currency
+  // Unified P&L split transparently by currency, Daily/Weekly/Monthly IST periods, and each market bucket
   const pnlSummary = useMemo(() => {
-    const indiaOpen = unifiedTrades.filter((t) => t.currency === 'INR').reduce((s, t) => s + t.pnl, 0);
-    const indiaClosed =
-      indiaOrders.filter((o) => o.status !== 'OPEN').reduce((s, o) => s + (Number(o.pnl) || 0), 0) +
-      csifPaperTrades
-        .filter((c) => c.status !== 'OPEN' && !GLOBAL_11_SYMBOL_SET.has(c.symbol))
-        .reduce((s, c) => s + (Number(c.realizedPnl) || 0), 0);
+    const todayIst = getTodayIstDateKey();
+    const weekStartIst = getIstWeekStartDateKey(todayIst);
+    const monthPrefix = todayIst.slice(0, 7);
 
-    const globalOpen = unifiedTrades.filter((t) => t.currency === 'USD').reduce((s, t) => s + t.pnl, 0);
-    const globalClosed =
-      globalPaperTrades.filter((g) => g.status !== 'OPEN').reduce((s, g) => s + (Number(g.realizedPnlUsd) || 0), 0) +
-      csifPaperTrades
-        .filter((c) => c.status !== 'OPEN' && GLOBAL_11_SYMBOL_SET.has(c.symbol))
-        .reduce((s, c) => s + (Number(c.realizedPnl) || 0), 0);
+    const indiaAll = unifiedAllTrades.filter((t) => t.currency === 'INR');
+    const indiaToday = indiaAll.filter((t) => t.isOpen || t.istDateKey === todayIst);
+    const indiaOpenTrades = indiaAll.filter((t) => t.isOpen);
+    const indiaClosedTrades = indiaAll.filter((t) => !t.isOpen);
+    const globalAll = unifiedAllTrades.filter((t) => t.currency === 'USD');
+    const globalToday = globalAll.filter((t) => t.isOpen || t.istDateKey === todayIst);
+    const globalOpenTrades = globalAll.filter((t) => t.isOpen);
+    const globalClosedTrades = globalAll.filter((t) => !t.isOpen);
 
-    return {
-      indiaNet: Number((indiaOpen + indiaClosed).toFixed(2)),
-      globalNet: Number((globalOpen + globalClosed).toFixed(2)),
+    const indiaOpen = Number(indiaOpenTrades.reduce((s, t) => s + t.pnl, 0).toFixed(2));
+    const indiaClosed = Number(indiaClosedTrades.reduce((s, t) => s + t.pnl, 0).toFixed(2));
+    const indiaDailyNet = Number(indiaToday.reduce((s, t) => s + t.pnl, 0).toFixed(2));
+    const globalOpen = Number(globalOpenTrades.reduce((s, t) => s + t.pnl, 0).toFixed(2));
+    const globalClosed = Number(globalClosedTrades.reduce((s, t) => s + t.pnl, 0).toFixed(2));
+    const globalDailyNet = Number(globalToday.reduce((s, t) => s + t.pnl, 0).toFixed(2));
+
+    const indiaTopLosers = [...indiaToday]
+      .filter((t) => t.pnl < 0)
+      .sort((a, b) => a.pnl - b.pnl)
+      .slice(0, 3)
+      .map((t) => `${t.symbol} ${t.pnl >= 0 ? '+' : ''}₹${Math.round(t.pnl).toLocaleString('en-IN')}`);
+
+    const buildWindowStats = (rows: UnifiedTradeRow[]) => {
+      let net = 0;
+      let grossProfit = 0;
+      let grossLoss = 0;
+      let wins = 0;
+      let losses = 0;
+      let openCount = 0;
+      for (const r of rows) {
+        net += r.pnl;
+        if (r.isOpen) openCount += 1;
+        if (r.pnl > 0) {
+          grossProfit += r.pnl;
+          wins += 1;
+        } else if (r.pnl < 0) {
+          grossLoss += Math.abs(r.pnl);
+          losses += 1;
+        }
+      }
+      const decided = wins + losses;
+      return {
+        tradesCount: rows.length,
+        openCount,
+        wins,
+        losses,
+        winRatePct: decided > 0 ? Math.round((wins / decided) * 100) : 0,
+        grossProfit: Number(grossProfit.toFixed(2)),
+        grossLoss: Number(grossLoss.toFixed(2)),
+        netPnl: Number(net.toFixed(2)),
+      };
     };
-  }, [unifiedTrades, indiaOrders, csifPaperTrades, globalPaperTrades]);
+
+    const matchesPeriod = (t: UnifiedTradeRow, period: PnlPeriodFilter) => {
+      if (period === 'ALL') return true;
+      if (period === 'DAILY') return t.isOpen || t.istDateKey === todayIst;
+      if (period === 'WEEKLY') return t.isOpen || (t.istDateKey >= weekStartIst && t.istDateKey <= todayIst);
+      return t.isOpen || t.istDateKey.startsWith(monthPrefix);
+    };
+
+    const marketRows = MARKET_BUCKET_ORDER.map((bucket) => {
+      const meta = MARKET_BUCKET_META[bucket];
+      const bucketTrades = unifiedAllTrades.filter((t) => t.marketBucket === bucket);
+      const daily = buildWindowStats(bucketTrades.filter((t) => matchesPeriod(t, 'DAILY')));
+      const weekly = buildWindowStats(bucketTrades.filter((t) => matchesPeriod(t, 'WEEKLY')));
+      const monthly = buildWindowStats(bucketTrades.filter((t) => matchesPeriod(t, 'MONTHLY')));
+      const allTime = buildWindowStats(bucketTrades);
+      return {
+        bucket,
+        ...meta,
+        daily,
+        weekly,
+        monthly,
+        allTime,
+      };
+    });
+
+    const sumGlobalPeriod = (key: 'daily' | 'weekly' | 'monthly' | 'allTime') => {
+      const glbRows = marketRows.filter((m) => m.currency === 'USD');
+      return {
+        tradesCount: glbRows.reduce((s, m) => s + m[key].tradesCount, 0),
+        openCount: glbRows.reduce((s, m) => s + m[key].openCount, 0),
+        wins: glbRows.reduce((s, m) => s + m[key].wins, 0),
+        losses: glbRows.reduce((s, m) => s + m[key].losses, 0),
+        grossProfit: Number(glbRows.reduce((s, m) => s + m[key].grossProfit, 0).toFixed(2)),
+        grossLoss: Number(glbRows.reduce((s, m) => s + m[key].grossLoss, 0).toFixed(2)),
+        netPnl: Number(glbRows.reduce((s, m) => s + m[key].netPnl, 0).toFixed(2)),
+      };
+    };
+
+    const indiaRow = marketRows[0];
+    return {
+      todayIst,
+      weekStartIst,
+      monthPrefix,
+      indiaOpen,
+      indiaClosed,
+      indiaOpenCount: indiaOpenTrades.length,
+      indiaClosedCount: indiaClosedTrades.length,
+      indiaTotalCount: indiaAll.length,
+      indiaNet: indiaDailyNet,
+      indiaTopLosersText: indiaTopLosers.join(', '),
+      globalOpen,
+      globalClosed,
+      globalOpenCount: globalOpenTrades.length,
+      globalClosedCount: globalClosedTrades.length,
+      globalTotalCount: globalAll.length,
+      globalNet: globalDailyNet,
+      marketRows,
+      indiaPeriods: {
+        daily: indiaRow.daily,
+        weekly: indiaRow.weekly,
+        monthly: indiaRow.monthly,
+        allTime: indiaRow.allTime,
+      },
+      globalPeriods: {
+        daily: sumGlobalPeriod('daily'),
+        weekly: sumGlobalPeriod('weekly'),
+        monthly: sumGlobalPeriod('monthly'),
+        allTime: sumGlobalPeriod('allTime'),
+      },
+    };
+  }, [unifiedAllTrades]);
 
   // Unified Alerts Feed across all 3 engines
   const unifiedAlerts = useMemo<UnifiedAlertRow[]>(() => {
@@ -660,10 +1235,14 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     }
 
     const seenAlertIds = new Set<string>();
+    const seenAlertFingerprints = new Set<string>();
     return alerts
       .filter((a) => {
         if (seenAlertIds.has(a.id)) return false;
+        const fp = `${a.engine}:${a.symbol}:${a.direction}:${a.title}`;
+        if (seenAlertFingerprints.has(fp)) return false;
         seenAlertIds.add(a.id);
+        seenAlertFingerprints.add(fp);
         return true;
       })
       .slice(0, 20);
@@ -694,14 +1273,14 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   }, [globalFeed]);
 
   return (
-    <div className="max-w-[1720px] mx-auto space-y-6">
+    <div className="max-w-[1720px] w-full min-w-0 mx-auto space-y-6">
       {/* Header Control Bar */}
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
             Unified 3-Terminal Command Desk
           </h1>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
             <span>Terminal India ({marketHours.status})</span>
             <span aria-hidden="true">·</span>
             <span>Global 11 ({globalFeed?.activeGlobalSession || 'Syncing'})</span>
@@ -712,8 +1291,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="flex items-center p-1 rounded-lg bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 max-w-full overflow-x-auto no-scrollbar">
             <button
               onClick={() => {
                 setLayoutMode('RADAR');
@@ -762,9 +1341,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
       {/* 4-Cell Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <div className="bg-white dark:bg-slate-950 p-4">
+        <div className="bg-white dark:bg-slate-950 p-3 sm:p-4 min-w-0">
           <div className="text-xs text-slate-500 dark:text-slate-400">Ready Signals (All 3)</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+          <div className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
             {readyCounts.total}
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -772,9 +1351,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-950 p-4">
+        <div className="bg-white dark:bg-slate-950 p-3 sm:p-4 min-w-0">
           <div className="text-xs text-slate-500 dark:text-slate-400">Live Market Feeds</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
+          <div className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
             {indiaIndexTape.length + liveGlobalCount} Active
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
@@ -782,32 +1361,314 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-950 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Open Positions</div>
-          <div className="mt-1 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+        <div
+          onClick={() => {
+            setLayoutMode('RADAR');
+            window.setTimeout(() => {
+              document.getElementById('unified-positions-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 40);
+          }}
+          className="bg-white dark:bg-slate-950 p-3 sm:p-4 min-w-0 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/60 transition-colors"
+          title="Click karke seedha Positions (Taken Trades) par jaayein"
+        >
+          <div className="text-xs text-slate-500 dark:text-slate-400">Open Positions (Tap to view)</div>
+          <div className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
             {unifiedTrades.length}
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            India + Global + 5.0 Paper Book
+            India {pnlSummary.indiaOpenCount} open · {pnlSummary.indiaClosedCount} cut | Global {pnlSummary.globalOpenCount} open
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-950 p-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Combined Session P&amp;L</div>
-          <div className="mt-1 flex items-baseline gap-3 font-mono tabular-nums">
-            <span className={`text-lg font-bold ${pnlSummary.indiaNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+        <div className="bg-white dark:bg-slate-950 p-3 sm:p-4 min-w-0">
+          <div className="text-xs text-slate-500 dark:text-slate-400">Combined Session P&amp;L (Tap to inspect)</div>
+          <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono tabular-nums">
+            <button
+              type="button"
+              onClick={() => {
+                setLayoutMode('RADAR');
+                setTradeRegionFilter('INDIA');
+                setTradeStatusFilter('ALL');
+                window.setTimeout(() => {
+                  document.getElementById('unified-positions-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 40);
+              }}
+              title="Tap karke sirf India trades (Bots + 5.0 India) dekhein"
+              className={`text-sm sm:text-lg font-bold underline decoration-dotted underline-offset-4 hover:opacity-80 ${pnlSummary.indiaNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
+            >
               {pnlSummary.indiaNet >= 0 ? '+' : ''}₹{pnlSummary.indiaNet.toLocaleString('en-IN', { maximumFractionDigits: 2 })}
-            </span>
-            <span className="text-slate-400">/</span>
-            <span className={`text-lg font-bold ${pnlSummary.globalNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+            </button>
+            <span className="text-slate-400 text-xs sm:text-base">/</span>
+            <button
+              type="button"
+              onClick={() => {
+                setLayoutMode('RADAR');
+                setTradeRegionFilter('GLOBAL');
+                setTradeStatusFilter('ALL');
+                window.setTimeout(() => {
+                  document.getElementById('unified-positions-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 40);
+              }}
+              title="Tap karke Global 11 trades dekhein"
+              className={`text-sm sm:text-lg font-bold underline decoration-dotted underline-offset-4 hover:opacity-80 ${pnlSummary.globalNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
+            >
               {pnlSummary.globalNet >= 0 ? '+' : ''}${pnlSummary.globalNet.toFixed(2)}
-            </span>
+            </button>
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-            Realized + live open MTM
+          <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+            {pnlSummary.indiaTopLosersText
+              ? `India: ${pnlSummary.indiaTopLosersText}`
+              : `Week ${pnlSummary.globalPeriods.weekly.netPnl >= 0 ? '+' : ''}$${pnlSummary.globalPeriods.weekly.netPnl.toFixed(0)} · Month ${pnlSummary.globalPeriods.monthly.netPnl >= 0 ? '+' : ''}$${pnlSummary.globalPeriods.monthly.netPnl.toFixed(0)}`}
           </div>
         </div>
       </div>
+
+      {/* Multi-Market P&L Performance Ledger (Daily / Weekly / Monthly for Every Market) */}
+      {layoutMode === 'RADAR' && (
+        <section
+          id="market-pnl-ledger"
+          className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+        >
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Multi-Market P&amp;L Statement (Daily · Weekly · Monthly)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Har market ka gross profit, gross loss aur net P&amp;L (Today {pnlSummary.todayIst} · Week from {pnlSummary.weekStartIst} · Month {pnlSummary.monthPrefix})
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                {(
+                  [
+                    ['DAILY', 'Daily'],
+                    ['WEEKLY', 'Weekly'],
+                    ['MONTHLY', 'Monthly'],
+                    ['ALL', 'All Time'],
+                  ] as Array<[PnlPeriodFilter, string]>
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setPnlPeriodFilter(key)}
+                    className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      pnlPeriodFilter === key
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 3-Period Portfolio Totals Strip (Daily vs Weekly vs Monthly) */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-px bg-slate-200 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-800">
+            {(
+              [
+                ['daily', 'Daily P&L (Today)', pnlSummary.todayIst],
+                ['weekly', 'Weekly P&L (Mon–Sun)', `${pnlSummary.weekStartIst} → Today`],
+                ['monthly', 'Monthly P&L (Month)', pnlSummary.monthPrefix],
+              ] as const
+            ).map(([pKey, title, subLabel]) => {
+              const ind = pnlSummary.indiaPeriods[pKey];
+              const glb = pnlSummary.globalPeriods[pKey];
+              const totalTrades = ind.tradesCount + glb.tradesCount;
+              return (
+                <div key={pKey} className="bg-white dark:bg-slate-950 px-4 py-3 min-w-0">
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">{title}</span>
+                    <span className="font-mono tabular-nums text-[11px]">{subLabel}</span>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono tabular-nums">
+                    <span className={`text-base font-bold ${ind.netPnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      {ind.netPnl >= 0 ? '+' : '-'}₹{Math.abs(ind.netPnl).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </span>
+                    <span className="text-slate-400 text-xs">/</span>
+                    <span className={`text-base font-bold ${glb.netPnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      {glb.netPnl >= 0 ? '+' : '-'}${Math.abs(glb.netPnl).toFixed(2)}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                    {totalTrades} trades · {glb.wins + ind.wins}W / {glb.losses + ind.losses}L
+                    {(ind.grossProfit > 0 || ind.grossLoss > 0) && ` · India +₹${Math.round(ind.grossProfit).toLocaleString('en-IN')} / -₹${Math.round(ind.grossLoss).toLocaleString('en-IN')}`}
+                    {` · Global +$${glb.grossProfit.toFixed(0)} / -$${glb.grossLoss.toFixed(0)}`}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Per-Market Matrix Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                  <th className="py-2.5 px-4">Market</th>
+                  <th className="py-2.5 px-3 text-right">
+                    {pnlPeriodFilter === 'DAILY'
+                      ? 'Today Trades'
+                      : pnlPeriodFilter === 'WEEKLY'
+                      ? 'Week Trades'
+                      : pnlPeriodFilter === 'MONTHLY'
+                      ? 'Month Trades'
+                      : 'All Trades'}
+                  </th>
+                  <th className="py-2.5 px-3 text-right">Win %</th>
+                  <th className="py-2.5 px-3 text-right">Gross Profit</th>
+                  <th className="py-2.5 px-3 text-right">Gross Loss</th>
+                  <th className="py-2.5 px-3 text-right">Daily P&amp;L</th>
+                  <th className="py-2.5 px-3 text-right">Weekly P&amp;L</th>
+                  <th className="py-2.5 px-3 text-right">Monthly P&amp;L</th>
+                  <th className="py-2.5 px-4 text-right">Trades</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                {pnlSummary.marketRows.map((row) => {
+                  const activeStats =
+                    pnlPeriodFilter === 'DAILY'
+                      ? row.daily
+                      : pnlPeriodFilter === 'WEEKLY'
+                      ? row.weekly
+                      : pnlPeriodFilter === 'MONTHLY'
+                      ? row.monthly
+                      : row.allTime;
+                  const fmtVal = (val: number, showPlus = true) => {
+                    const sign = val > 0 ? (showPlus ? '+' : '') : val < 0 ? '-' : '';
+                    if (row.currency === 'INR') {
+                      return `${sign}₹${Math.abs(val).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+                    }
+                    return `${sign}$${Math.abs(val).toFixed(2)}`;
+                  };
+                  const pColor = (val: number) =>
+                    val > 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : val < 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-500 dark:text-slate-400';
+
+                  return (
+                    <tr key={row.bucket} className="hover:bg-slate-50 dark:hover:bg-slate-900/40">
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <div className="font-bold text-slate-900 dark:text-white">{row.label}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {row.sub} · {row.currency}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {activeStats.tradesCount} ({activeStats.wins}W / {activeStats.losses}L)
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                        {activeStats.wins + activeStats.losses > 0 ? `${activeStats.winRatePct}%` : '--'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                        {activeStats.grossProfit > 0 ? fmtVal(activeStats.grossProfit) : '--'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                        {activeStats.grossLoss > 0 ? fmtVal(-activeStats.grossLoss) : '--'}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${pColor(row.daily.netPnl)}`}>
+                        {fmtVal(row.daily.netPnl)}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${pColor(row.weekly.netPnl)}`}>
+                        {fmtVal(row.weekly.netPnl)}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${pColor(row.monthly.netPnl)}`}>
+                        {fmtVal(row.monthly.netPnl)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTradeRegionFilter(row.bucket);
+                            setTradeStatusFilter('ALL');
+                            window.setTimeout(() => {
+                              document.getElementById('unified-positions-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }, 40);
+                          }}
+                          className="px-2.5 py-1 rounded text-[11px] font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+                        >
+                          Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+              <tfoot>
+                {(() => {
+                  const glbKey =
+                    pnlPeriodFilter === 'DAILY'
+                      ? 'daily'
+                      : pnlPeriodFilter === 'WEEKLY'
+                      ? 'weekly'
+                      : pnlPeriodFilter === 'MONTHLY'
+                      ? 'monthly'
+                      : 'allTime';
+                  const gActive = pnlSummary.globalPeriods[glbKey];
+                  const gDecided = gActive.wins + gActive.losses;
+                  const gWinPct = gDecided > 0 ? Math.round((gActive.wins / gDecided) * 100) : 0;
+                  const fmtUsd = (val: number) =>
+                    `${val > 0 ? '+' : val < 0 ? '-' : ''}$${Math.abs(val).toFixed(2)}`;
+                  const usdColor = (val: number) =>
+                    val > 0
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : val < 0
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-600 dark:text-slate-300';
+                  return (
+                    <tr className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/50 text-xs font-semibold">
+                      <td className="py-2.5 px-4 text-slate-900 dark:text-white whitespace-nowrap">
+                        All Global Markets Total (USD)
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                        {gActive.tradesCount} ({gActive.wins}W / {gActive.losses}L)
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-white whitespace-nowrap">
+                        {gDecided > 0 ? `${gWinPct}%` : '--'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                        {gActive.grossProfit > 0 ? fmtUsd(gActive.grossProfit) : '--'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                        {gActive.grossLoss > 0 ? fmtUsd(-gActive.grossLoss) : '--'}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${usdColor(pnlSummary.globalPeriods.daily.netPnl)}`}>
+                        {fmtUsd(pnlSummary.globalPeriods.daily.netPnl)}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${usdColor(pnlSummary.globalPeriods.weekly.netPnl)}`}>
+                        {fmtUsd(pnlSummary.globalPeriods.weekly.netPnl)}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono tabular-nums font-bold whitespace-nowrap ${usdColor(pnlSummary.globalPeriods.monthly.netPnl)}`}>
+                        {fmtUsd(pnlSummary.globalPeriods.monthly.netPnl)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTradeRegionFilter('GLOBAL');
+                            setTradeStatusFilter('ALL');
+                            window.setTimeout(() => {
+                              document.getElementById('unified-positions-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }, 40);
+                          }}
+                          className="px-2.5 py-1 rounded text-[11px] font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 whitespace-nowrap shrink-0"
+                        >
+                          Inspect
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })()}
+              </tfoot>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Mode B: 3-Screen Side-by-Side Split Desk */}
       {layoutMode === 'SPLIT_3' ? (
@@ -1077,11 +1938,195 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       ) : (
         /* Mode A: Unified Radar (All 3 Terminals Combined into 1 Master Screen) */
         <>
+          {/* Top Grid: Unified Taken Positions (24/7 Server + Global + India) + Merged Cross-Terminal Alerts */}
+          <div id="unified-positions-panel" className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
+            <section className="lg:col-span-7 min-w-0 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Positions — Taken Trades (Open + Cut)
+                    </h2>
+                    <span className="text-[10px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                      24/7 AUTO ACTIVE{daemonBook.globalLastRunAt ? ` · ${daemonBook.globalLastRunAt}` : ''}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Global 11 (24/7) aur India (NSE/MCX) ke sabhi chalte (OPEN) aur cut chuke (SL/Target/Closed) trades
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
+                  <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar max-w-full">
+                    {(
+                      [
+                        ['ALL', `All (${unifiedAllTrades.length})`],
+                        ['INDIA', `India (${pnlSummary.indiaTotalCount})`],
+                        ['GLOBAL', `Global (${pnlSummary.globalTotalCount})`],
+                        ['CRYPTO', 'Crypto'],
+                        ['METALS', 'Gold/Silver'],
+                        ['FOREX', 'Forex'],
+                        ['US_GLOBAL', 'US/Idx'],
+                      ] as Array<['ALL' | 'INDIA' | 'GLOBAL' | MarketBucketKey, string]>
+                    ).map(([reg, label]) => (
+                      <button
+                        key={reg}
+                        onClick={() => setTradeRegionFilter(reg)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          tradeRegionFilter === reg
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    {(['ALL', 'OPEN', 'CLOSED'] as const).map((st) => (
+                      <button
+                        key={st}
+                        onClick={() => setTradeStatusFilter(st)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                          tradeStatusFilter === st
+                            ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {st === 'ALL' ? 'All' : st === 'OPEN' ? `Open (${unifiedTrades.length})` : `Cut (${unifiedAllTrades.length - unifiedTrades.length})`}
+                      </button>
+                    ))}
+                  </div>
+                  {pnlSummary.indiaClosedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearClosedIndiaHistory}
+                      className="px-2 py-0.5 rounded border border-rose-500/30 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 whitespace-nowrap"
+                      title="Purane cut ho chuke local India paper trades clear karein (Open / 24x7 Global safe rahenge)"
+                    >
+                      Clear India Cut
+                    </button>
+                  )}
+                  <button onClick={() => onOpenAlgos5('paper')} className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium whitespace-nowrap ml-1">
+                    5.0 Positions →
+                  </button>
+                </div>
+              </div>
+
+              {filteredBookTrades.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Is filter me abhi koi position nahi hai. Global 11 (24/7) ya India setup confirm hote hi trade automatically yahan aa jayega.
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-[360px] overflow-y-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                        <th className="py-2 px-4">Engine / Time</th>
+                        <th className="py-2 px-3">Symbol / Qty</th>
+                        <th className="py-2 px-3">Side</th>
+                        <th className="py-2 px-3">Status</th>
+                        <th className="py-2 px-3 text-right">Entry</th>
+                        <th className="py-2 px-3 text-right">Live / Exit</th>
+                        <th className="py-2 px-3 text-right">P&amp;L</th>
+                        <th className="py-2 px-4 text-right">Manage</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                      {filteredBookTrades.map((t) => (
+                        <tr key={t.id} className="hover:bg-slate-50 dark:hover:bg-slate-900/40">
+                          <td className="py-2 px-4 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            <div className="font-medium">{t.engineLabel}</div>
+                            <div className="text-[10px] text-slate-400 truncate max-w-[160px]">{t.openedAt || '--'}{t.modelTag ? ` · ${t.modelTag}` : ''}</div>
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <div className="font-bold text-slate-900 dark:text-white">{t.symbol}</div>
+                            <div className="text-[10px] font-mono text-slate-400">
+                              Qty {t.qty}{t.sl > 0 ? ` · SL ${t.currency === 'INR' ? formatInr(t.sl) : formatAssetPrice(t.sl, t.symbol, 'GLOBAL')}` : ''}
+                            </div>
+                          </td>
+                          <td className={`py-2 px-3 font-semibold whitespace-nowrap ${t.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                            {t.side}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span className={`font-semibold text-[11px] ${t.isOpen ? 'text-cyan-600 dark:text-cyan-400' : 'text-slate-500 dark:text-slate-400'}`}>
+                              {t.isOpen ? 'OPEN' : `CUT (${t.status})`}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">{t.formattedEntry}</td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-white">{t.formattedLive}</td>
+                          <td className={`py-2 px-3 text-right font-mono tabular-nums font-bold ${t.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                            {t.formattedPnl}
+                          </td>
+                          <td className="py-2 px-4 text-right whitespace-nowrap space-x-1">
+                            {t.isOpen && t.onSquareOff && (
+                              <button
+                                onClick={t.onSquareOff}
+                                className="px-2 py-1 rounded text-[11px] font-medium bg-rose-600 hover:bg-rose-500 text-white"
+                              >
+                                Cut
+                              </button>
+                            )}
+                            <button
+                              onClick={t.onManage}
+                              className="px-2 py-1 rounded text-[11px] font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            >
+                              View
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            <section className="lg:col-span-5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Bell size={14} className="text-amber-500" />
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Merged Alerts Feed</h2>
+                </div>
+                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {unifiedAlerts.length} items
+                </span>
+              </div>
+
+              <div className="divide-y divide-slate-200 dark:divide-slate-800 overflow-y-auto max-h-[340px]">
+                {unifiedAlerts.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                    Naye ENTRY READY, Sweep, ya MSS alerts aate hi yahan dikhai denge.
+                  </div>
+                ) : (
+                  unifiedAlerts.map((a) => (
+                    <div
+                      key={a.id}
+                      onClick={a.onOpen}
+                      className="px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-900/50 cursor-pointer flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="font-bold text-slate-900 dark:text-white">{a.symbol}</span>
+                          <span className={a.direction === 'BULLISH' ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-rose-600 dark:text-rose-400 font-semibold'}>
+                            {a.direction}
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400 truncate">{a.title}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">{a.detail}</div>
+                      </div>
+                      <span className="text-[10px] font-mono tabular-nums text-slate-400 shrink-0">{a.timeLabel}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </section>
+          </div>
+
           {/* Live Ticker Strip: India Indices + Global 11 */}
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-            <div className="xl:col-span-5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 min-w-0">
+            <div className="xl:col-span-5 min-w-0 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-3 sm:p-4">
               <div className="flex items-center justify-between gap-2 mb-3">
-                <div>
+                <div className="min-w-0">
                   <h2 className="text-sm font-bold text-slate-900 dark:text-white">Terminal India Indices</h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">{marketHours.status} · {marketHours.istTimeString}</p>
                 </div>
@@ -1099,7 +2144,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                     <div
                       key={q.symbol}
                       onClick={() => onOpenTerminal('india-crt')}
-                      className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer transition-colors"
+                      className="min-w-0 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer transition-colors"
                     >
                       <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 truncate">{q.name}</div>
                       <div className="mt-0.5 text-sm font-bold font-mono tabular-nums text-slate-900 dark:text-white">
@@ -1114,15 +2159,15 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
               </div>
             </div>
 
-            <div className="xl:col-span-7 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div>
+            <div className="xl:col-span-7 min-w-0 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-3 sm:p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <div className="min-w-0">
                   <h2 className="text-sm font-bold text-slate-900 dark:text-white">Global 11 Live Matrix</h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
                     {liveGlobalCount}/11 Live WebSocket &amp; 2s Ticks · {globalFeed?.activeGlobalSession || 'Connecting'}
                   </p>
                 </div>
-                <div className="flex items-center gap-3 shrink-0">
+                <div className="flex flex-wrap items-center gap-3 shrink-0">
                   <button
                     onClick={onOpenGlobalIntel}
                     className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap"
@@ -1333,113 +2378,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
               </table>
             </div>
           </section>
-
-          {/* Bottom Grid: Unified Open Trades + Merged Cross-Terminal Alerts */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-            <section className="lg:col-span-7 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                    Unified Open Trades (Terminal + Global + Algos 5.0)
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Teeno engines ki sabhi open positions live MTM ke saath
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 text-xs">
-                  <button onClick={() => onOpenAlgos5('paper')} className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium whitespace-nowrap">
-                    5.0 Paper Book →
-                  </button>
-                </div>
-              </div>
-
-              {unifiedTrades.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                  Teeno terminals me abhi koi open trade nahi hai. Kisi bhi terminal ya Ready signal par paper trade open karein.
-                </div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                        <th className="py-2 px-4">Engine</th>
-                        <th className="py-2 px-3">Symbol</th>
-                        <th className="py-2 px-3">Side</th>
-                        <th className="py-2 px-3 text-right">Entry</th>
-                        <th className="py-2 px-3 text-right">Live</th>
-                        <th className="py-2 px-3 text-right">MTM P&amp;L</th>
-                        <th className="py-2 px-4 text-right">Manage</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                      {unifiedTrades.map((t) => (
-                        <tr key={t.id} className="hover:bg-slate-50 dark:hover:bg-slate-900/40">
-                          <td className="py-2 px-4 text-slate-600 dark:text-slate-300 whitespace-nowrap">{t.engineLabel}</td>
-                          <td className="py-2 px-3 font-bold text-slate-900 dark:text-white whitespace-nowrap">{t.symbol}</td>
-                          <td className={`py-2 px-3 font-semibold whitespace-nowrap ${t.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                            {t.side}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">{t.formattedEntry}</td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900 dark:text-white">{t.formattedLive}</td>
-                          <td className={`py-2 px-3 text-right font-mono tabular-nums font-bold ${t.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                            {t.formattedPnl}
-                          </td>
-                          <td className="py-2 px-4 text-right">
-                            <button
-                              onClick={t.onManage}
-                              className="px-2 py-1 rounded text-[11px] font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                            >
-                              View
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-
-            <section className="lg:col-span-5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Bell size={14} className="text-amber-500" />
-                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Merged Alerts Feed</h2>
-                </div>
-                <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                  {unifiedAlerts.length} items
-                </span>
-              </div>
-
-              <div className="divide-y divide-slate-200 dark:divide-slate-800 overflow-y-auto max-h-[340px]">
-                {unifiedAlerts.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                    Naye ENTRY READY, Sweep, ya MSS alerts aate hi yahan dikhai denge.
-                  </div>
-                ) : (
-                  unifiedAlerts.map((a) => (
-                    <div
-                      key={a.id}
-                      onClick={a.onOpen}
-                      className="px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-900/50 cursor-pointer flex items-start justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-bold text-slate-900 dark:text-white">{a.symbol}</span>
-                          <span className={a.direction === 'BULLISH' ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-rose-600 dark:text-rose-400 font-semibold'}>
-                            {a.direction}
-                          </span>
-                          <span className="text-slate-500 dark:text-slate-400 truncate">{a.title}</span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">{a.detail}</div>
-                      </div>
-                      <span className="text-[10px] font-mono tabular-nums text-slate-400 shrink-0">{a.timeLabel}</span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </section>
-          </div>
         </>
       )}
     </div>

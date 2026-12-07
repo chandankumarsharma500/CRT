@@ -432,6 +432,8 @@ export interface FusionPaperTrade {
   rMultiple: number;
   openedAt: string;
   closedAt?: string;
+  autoExecuted?: boolean;
+  signalKey?: string;
 }
 
 export function getInstrumentTickSize(price: number, exchange: string): number {
@@ -943,10 +945,15 @@ function runLayer1CrtEngine(crtBars: ScannerBar[]): CrtLayer1Result {
   const priorInfo = priorM1 && priorM2 ? checkPair(priorM1, priorM2) : null;
   const priorStillValid =
     Boolean(priorInfo?.reclaimed) &&
+    priorM1 !== null &&
     priorM2 !== null &&
     (priorInfo!.dir === 'BULLISH'
-      ? completedM2.low >= priorM2.low && liveM2.low >= priorM2.low
-      : completedM2.high <= priorM2.high && liveM2.high <= priorM2.high);
+      ? completedM2.low >= priorM2.low &&
+        liveM2.low >= priorM2.low &&
+        completedM2.close <= priorM1.high
+      : completedM2.high <= priorM2.high &&
+        liveM2.high <= priorM2.high &&
+        completedM2.close >= priorM1.low);
 
   let chosenM1 = liveM1;
   let chosenM2 = liveM2;
@@ -961,6 +968,11 @@ function runLayer1CrtEngine(crtBars: ScannerBar[]): CrtLayer1Result {
     chosenM1 = completedM1;
     chosenM2 = completedM2;
     sweepInfo = completedInfo;
+  } else if (priorStillValid && priorM1 && priorM2 && priorInfo) {
+    // Active M3 expansion from prior confirmed CRT (neither invalidated at M2 extreme nor M1 full target closed past)
+    chosenM1 = priorM1;
+    chosenM2 = priorM2;
+    sweepInfo = priorInfo;
   } else if (liveInfo.type !== 'NONE') {
     chosenM1 = liveM1;
     chosenM2 = liveM2;
@@ -970,10 +982,6 @@ function runLayer1CrtEngine(crtBars: ScannerBar[]): CrtLayer1Result {
     chosenM1 = completedM1;
     chosenM2 = completedM2;
     sweepInfo = completedInfo;
-  } else if (priorStillValid && priorM1 && priorM2 && priorInfo) {
-    chosenM1 = priorM1;
-    chosenM2 = priorM2;
-    sweepInfo = priorInfo;
   } else {
     chosenM1 = liveM1;
     chosenM2 = liveM2;
@@ -1141,12 +1149,6 @@ function evaluateEntryTimeframe(
         cisdIndex = i;
         cisdLevel = entryBars[seqStart].open;
         cisdTime = cur.time;
-        const prevHigh = Math.max(...entryBars.slice(Math.max(0, i - 5), i).map((b) => b.high));
-        if (cur.close > prevHigh) {
-          chochConfirmed = true;
-          chochLevel = prevHigh;
-          chochTime = cur.time;
-        }
         break;
       }
     } else {
@@ -1163,12 +1165,6 @@ function evaluateEntryTimeframe(
         cisdIndex = i;
         cisdLevel = entryBars[seqStart].open;
         cisdTime = cur.time;
-        const prevLow = Math.min(...entryBars.slice(Math.max(0, i - 5), i).map((b) => b.low));
-        if (cur.close < prevLow) {
-          chochConfirmed = true;
-          chochLevel = prevLow;
-          chochTime = cur.time;
-        }
         break;
       }
     }
@@ -1176,7 +1172,7 @@ function evaluateEntryTimeframe(
 
   if (!cisdConfirmed) return { ...empty, sweepTime };
 
-  // 2. CHoCH (First Swing Reversal Break after Sweep), BOS (Continuation Structure Break), & Displacement
+  // 2. CHoCH (Post-Sweep / Nearest Lower-High or Higher-Low Swing Reversal Break), BOS & Displacement
   const atrEntry = Math.max(0.0001, calcAtr(entryBars, 14));
   let bosConfirmed = false;
   let bosLevel: number | null = null;
@@ -1184,16 +1180,47 @@ function evaluateEntryTimeframe(
   let displacementConfirmed = false;
   let maxDispScore = 0;
 
-  // Identify pre-CISD opposing swing extreme around the sweep
-  const preSweepSlice = entryBars.slice(Math.max(0, sweepIdx - 6), Math.max(sweepIdx + 1, cisdIndex));
-  const preSweepSwingHigh =
-    preSweepSlice.length > 0 ? Math.max(...preSweepSlice.map((b) => b.high)) : entryBars[cisdIndex].high;
-  const preSweepSwingLow =
-    preSweepSlice.length > 0 ? Math.min(...preSweepSlice.map((b) => b.low)) : entryBars[cisdIndex].low;
+  let chochTarget: number | null = null;
+  // First priority: clean swing pivot between sweepIdx+1 and cisdIndex (post-sweep internal high/low)
+  for (let p = cisdIndex - 1; p > sweepIdx; p--) {
+    if (p - 1 < 0 || p + 1 >= entryBars.length) continue;
+    if (direction === 'BULLISH' && entryBars[p].high > entryBars[p - 1].high && entryBars[p].high >= entryBars[p + 1].high) {
+      chochTarget = entryBars[p].high;
+      break;
+    }
+    if (direction === 'BEARISH' && entryBars[p].low < entryBars[p - 1].low && entryBars[p].low <= entryBars[p + 1].low) {
+      chochTarget = entryBars[p].low;
+      break;
+    }
+  }
+  // Second priority: nearest opposing swing pivot shortly before sweepIdx
+  if (chochTarget === null) {
+    for (let p = Math.max(1, cisdIndex - 1); p >= Math.max(1, sweepIdx - 6); p--) {
+      if (p + 1 >= entryBars.length) continue;
+      if (direction === 'BULLISH' && entryBars[p].high > entryBars[p - 1].high && entryBars[p].high >= entryBars[p + 1].high) {
+        chochTarget = entryBars[p].high;
+        break;
+      }
+      if (direction === 'BEARISH' && entryBars[p].low < entryBars[p - 1].low && entryBars[p].low <= entryBars[p + 1].low) {
+        chochTarget = entryBars[p].low;
+        break;
+      }
+    }
+  }
+  if (chochTarget === null) {
+    const preSweepSlice = entryBars.slice(Math.max(0, sweepIdx - 4), Math.max(sweepIdx + 1, cisdIndex));
+    chochTarget =
+      direction === 'BULLISH'
+        ? preSweepSlice.length > 0
+          ? Math.max(...preSweepSlice.map((b) => b.high))
+          : entryBars[cisdIndex].high
+        : preSweepSlice.length > 0
+        ? Math.min(...preSweepSlice.map((b) => b.low))
+        : entryBars[cisdIndex].low;
+  }
 
-  let chochIdx = chochConfirmed ? cisdIndex : -1;
-  let postChochSwing =
-    direction === 'BULLISH' ? preSweepSwingHigh : preSweepSwingLow;
+  let chochIdx = -1;
+  let postChochSwing = chochTarget;
 
   for (let i = cisdIndex; i < entryBars.length; i++) {
     const b = entryBars[i];
@@ -1209,10 +1236,10 @@ function evaluateEntryTimeframe(
     }
 
     if (direction === 'BULLISH') {
-      if (!chochConfirmed && b.close > preSweepSwingHigh) {
+      if (!chochConfirmed && b.close > chochTarget) {
         chochConfirmed = true;
         chochIdx = i;
-        chochLevel = preSweepSwingHigh;
+        chochLevel = chochTarget;
         chochTime = b.time;
         postChochSwing = b.high;
       } else if (chochConfirmed && i > chochIdx) {
@@ -1226,10 +1253,10 @@ function evaluateEntryTimeframe(
         postChochSwing = Math.max(postChochSwing, b.high);
       }
     } else {
-      if (!chochConfirmed && b.close < preSweepSwingLow) {
+      if (!chochConfirmed && b.close < chochTarget) {
         chochConfirmed = true;
         chochIdx = i;
-        chochLevel = preSweepSwingLow;
+        chochLevel = chochTarget;
         chochTime = b.time;
         postChochSwing = b.low;
       } else if (chochConfirmed && i > chochIdx) {
