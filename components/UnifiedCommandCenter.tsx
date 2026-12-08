@@ -33,7 +33,9 @@ import {
   formatAssetPrice,
   FusionPaperTrade,
   FusionScannerResult,
+  getCorrelationGroup,
   GLOBAL_11_SYMBOL_SET,
+  isCryptoBetaSymbol,
   roundToTick,
   TrailingStage,
 } from '../services/csifFusionEngine';
@@ -309,6 +311,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   const [globalTicks, setGlobalTicks] = useState<Record<string, GlobalLiveTick>>({});
   const [globalLoading, setGlobalLoading] = useState<boolean>(true);
   const lastTickPatchRef = useRef<number>(0);
+  const daemonBootTriggerRef = useRef<boolean>(false);
+  const [daemonScanning, setDaemonScanning] = useState<boolean>(false);
 
   // India Core CRT Scan
   const [indiaCrtRows, setIndiaCrtRows] = useState<MonthlyDailyCRTResult[]>([]);
@@ -337,6 +341,11 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     readJsonStorage<GlobalAlertEvent[]>('apex_global_alerts_log_v1', [])
   );
   const [daemonBook, setDaemonBook] = useState<{
+    enabled?: boolean;
+    autoExecute?: boolean;
+    lastRunAt?: string | null;
+    globalActiveSetups?: number;
+    cycleCount?: number;
     globalTrades: FusionPaperTrade[];
     positions: Array<{
       id: string;
@@ -368,16 +377,76 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
   const fetchDaemonState = useCallback(async () => {
     try {
-      const resp = await fetch('/api/algos5/daemon');
+      const resp = await fetch('/api/algos5/daemon', { cache: 'no-store' });
       if (!resp.ok) return;
       const d = await resp.json();
       setDaemonBook({
+        enabled: d.enabled !== false,
+        autoExecute: d.autoExecute !== false,
+        lastRunAt: d.lastRunAt ?? null,
+        globalActiveSetups: Number(d.globalActiveSetups ?? 0),
+        cycleCount: Number(d.cycleCount ?? 0),
         globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
         positions: Array.isArray(d.positions) ? d.positions : [],
         globalLastRunAt: d.globalLastRunAt ?? null,
       });
+      if (!daemonBootTriggerRef.current && !d.globalLastRunAt) {
+        daemonBootTriggerRef.current = true;
+        fetch('/api/algos5/daemon/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true, autoExecute: true, runNow: true }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((res) => {
+            const nextState = res?.state || res;
+            if (nextState && Array.isArray(nextState.globalTrades)) {
+              setDaemonBook({
+                enabled: nextState.enabled !== false,
+                autoExecute: nextState.autoExecute !== false,
+                lastRunAt: nextState.lastRunAt ?? null,
+                globalActiveSetups: Number(nextState.globalActiveSetups ?? 0),
+                cycleCount: Number(nextState.cycleCount ?? 0),
+                globalTrades: nextState.globalTrades,
+                positions: Array.isArray(nextState.positions) ? nextState.positions : [],
+                globalLastRunAt: nextState.globalLastRunAt ?? null,
+              });
+            }
+          })
+          .catch(() => {});
+      }
     } catch {}
   }, []);
+
+  const triggerDaemonScanNow = useCallback(async () => {
+    if (daemonScanning) return;
+    setDaemonScanning(true);
+    try {
+      const resp = await fetch('/api/algos5/daemon/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true, autoExecute: true, runNow: true }),
+      });
+      if (resp.ok) {
+        const res = await resp.json();
+        const nextState = res?.state || res;
+        if (nextState && Array.isArray(nextState.globalTrades)) {
+          setDaemonBook({
+            enabled: nextState.enabled !== false,
+            autoExecute: nextState.autoExecute !== false,
+            lastRunAt: nextState.lastRunAt ?? null,
+            globalActiveSetups: Number(nextState.globalActiveSetups ?? 0),
+            cycleCount: Number(nextState.cycleCount ?? 0),
+            globalTrades: nextState.globalTrades,
+            positions: Array.isArray(nextState.positions) ? nextState.positions : [],
+            globalLastRunAt: nextState.globalLastRunAt ?? null,
+          });
+        }
+      }
+    } catch {} finally {
+      setDaemonScanning(false);
+    }
+  }, [daemonScanning]);
 
   const syncLocalSnapshots = useCallback(() => {
     setCsifIndiaSnap(readJsonStorage<SnapshotPayload | null>('csif_fusion_india_snapshot_v1', null));
@@ -393,7 +462,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     window.addEventListener('csif-fusion-snapshot-updated', syncLocalSnapshots);
     window.addEventListener('storage', syncLocalSnapshots);
     const localTimer = window.setInterval(syncLocalSnapshots, 2000);
-    const daemonTimer = window.setInterval(fetchDaemonState, 10000);
+    const daemonTimer = window.setInterval(fetchDaemonState, 4000);
     return () => {
       window.removeEventListener('csif-fusion-snapshot-updated', syncLocalSnapshots);
       window.removeEventListener('storage', syncLocalSnapshots);
@@ -516,8 +585,10 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
   const handleRefreshAll = () => {
     onRefreshIndiaQuotes();
+    globalLiveTickerService.refreshNow();
     fetchGlobalFeed(true);
     fetchIndiaCoreCrt();
+    triggerDaemonScanNow();
     window.dispatchEvent(new CustomEvent('smc-scanner5-navigate', { detail: { triggerScan: 'global' } }));
   };
 
@@ -550,7 +621,15 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     if (autoEnabled) {
       const seenKeys = new Set<string>(readJsonStorage<string[]>('apex_global_auto_paper_keys_v1', []));
       const todayKey = new Date().toLocaleDateString('en-CA');
+      const nowMs = Date.now();
       const seenSyms = new Set<string>();
+      const openGroups = new Set<string>(
+        working
+          .filter((t) => t.status === 'OPEN')
+          .map((t) => getCorrelationGroup(t.symbol))
+      );
+      let openCryptoCount = working.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length;
+
       const candidates = [...globalScan.top5Opportunities, ...globalScan.allDirectionSetups]
         .filter(
           (opp) =>
@@ -558,7 +637,10 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             opp.isConfirmed &&
             opp.isFreshLive &&
             opp.price > 0 &&
-            opp.symbol !== 'NVDA'
+            opp.symbol !== 'NVDA' &&
+            opp.confluenceScore >= 80 &&
+            opp.mtfBias.alignedCount >= 2 &&
+            (opp.direction === 'LONG' ? opp.premiumDiscountPct <= 55 : opp.premiumDiscountPct >= 45)
         )
         .sort((a, b) => b.confluenceScore - a.confluenceScore);
 
@@ -569,11 +651,29 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         const sigKey = `${opp.symbol}|${opp.direction}|${opp.entryPrice.toFixed(opp.decimals)}|${todayKey}`;
         if (seenKeys.has(sigKey)) continue;
         if (working.some((t) => t.status === 'OPEN' && t.symbol === opp.symbol)) continue;
-        if (working.filter((t) => t.status === 'OPEN').length >= 11) break;
+        const recentSl = working.some(
+          (t) =>
+            t.symbol === opp.symbol &&
+            (t.status === 'SL_HIT' || t.status === 'TRAIL_SL_HIT') &&
+            nowMs - (t.closedAtMs ?? t.openedAtMs) < 45 * 60_000
+        );
+        if (recentSl) continue;
+        const corrGroup = getCorrelationGroup(opp.symbol);
+        if (openGroups.has(corrGroup)) continue;
+        if (isCryptoBetaSymbol(opp.symbol) && openCryptoCount >= 2) continue;
+        if (working.filter((t) => t.status === 'OPEN').length >= 6) break;
         seenKeys.add(sigKey);
         keysAdded = true;
         changed = true;
-        const riskPerUnit = Math.max(Math.abs(opp.entryPrice - opp.stopLoss), opp.price * 0.001);
+        openGroups.add(corrGroup);
+        if (isCryptoBetaSymbol(opp.symbol)) openCryptoCount += 1;
+        const rawRisk = Math.abs(opp.price - opp.stopLoss);
+        const minRisk = opp.price * 0.0012;
+        const riskPerUnit = Math.max(rawRisk, minRisk);
+        const effectiveStop =
+          rawRisk >= minRisk
+            ? opp.stopLoss
+            : Number((opp.direction === 'LONG' ? opp.price - minRisk : opp.price + minRisk).toFixed(opp.decimals));
         const units = Number((250 / riskPerUnit).toFixed(opp.price < 10 ? 0 : 4));
         working = [
           {
@@ -582,12 +682,16 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             category: opp.category,
             decimals: opp.decimals,
             direction: opp.direction,
-            algorithmName: `${opp.algorithmName} · AUTO`,
+            algorithmName: `${opp.algorithmName} · STRICT`,
             classificationAtEntry: opp.classification,
             confluenceScore: opp.confluenceScore,
             entryPrice: opp.price,
             currentPrice: opp.price,
-            stopLoss: opp.stopLoss,
+            stopLoss: effectiveStop,
+            initialStopLoss: effectiveStop,
+            peakPrice: opp.price,
+            trailingStage: 'NONE' as const,
+            trailingSlActive: false,
             target1: opp.target1,
             target2: opp.target2,
             target3: opp.target3,
@@ -1444,8 +1548,43 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   }, [globalTicks, globalFeed]);
 
   const globalInstrumentsList = useMemo(() => {
-    return globalFeed?.instruments ?? [];
-  }, [globalFeed]);
+    if (globalFeed?.instruments && globalFeed.instruments.length > 0) {
+      return globalFeed.instruments;
+    }
+    const order = ['BTCUSD', 'SOLUSD', 'ETHUSDT.P', 'XAGUSD', 'XAUTUSD.P', 'XAUUSDT.P', 'NZDUSD', 'USDJPY', 'US30', 'DXY'];
+    return order
+      .map((sym) => globalTicks[sym])
+      .filter((t): t is GlobalLiveTick => Boolean(t && t.price > 0))
+      .map((t) => ({
+        symbol: t.symbol,
+        name: t.symbol,
+        category: 'Global',
+        is24x7: true,
+        decimals: t.decimals,
+        price: t.price,
+        change: t.change,
+        changePercent: t.changePercent,
+        feedSource: t.source,
+        sessionOpen: t.isLive,
+        sessionLabel: 'LIVE',
+        isFreshLive: t.isLive,
+        candleTimestamp: t.timestamp,
+        fetchedAt: t.timestamp,
+        dataAgeMs: 0,
+        dataQualityScore: 100,
+        fetchError: null,
+        candles: { '1d': [], '1h': [], '15m': [] },
+      }));
+  }, [globalFeed, globalTicks]);
+
+  const latestGlobalTickLabel = useMemo(() => {
+    const maxTs = Object.values(globalTicks).reduce((m, t) => Math.max(m, t.timestamp || 0), 0);
+    if (!maxTs) return '';
+    return new Date(maxTs).toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour12: false,
+    });
+  }, [globalTicks]);
 
   return (
     <div className="max-w-[1720px] w-full min-w-0 mx-auto space-y-6">
@@ -1527,12 +1666,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         </div>
 
         <div className="bg-white dark:bg-slate-950 p-3 sm:p-4 min-w-0">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Live Market Feeds</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">Market Data Feeds</div>
           <div className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-            {indiaIndexTape.length + liveGlobalCount} Active
+            {indiaIndexTape.length + liveGlobalCount} Feeds Live
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            India {indiaIndexTape.length} indices · Global {liveGlobalCount}/{globalInstrumentsList.length || 10} live
+            India {indiaIndexTape.length} · Global {liveGlobalCount}/{globalInstrumentsList.length || 10} (Prices Only)
           </div>
         </div>
 
@@ -1546,12 +1685,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           className="bg-white dark:bg-slate-950 p-3 sm:p-4 min-w-0 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/60 transition-colors"
           title="Click karke seedha Positions (Taken Trades) par jaayein"
         >
-          <div className="text-xs text-slate-500 dark:text-slate-400">Open Positions (Tap to view)</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">Auto &amp; Paper Trades (Tap to view)</div>
           <div className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-            {unifiedTrades.length}
+            {unifiedTrades.length} Open
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            India {pnlSummary.indiaOpenCount} open · {pnlSummary.indiaClosedCount} cut | Global {pnlSummary.globalOpenCount} open
+            India {pnlSummary.indiaOpenCount} · Global {pnlSummary.globalOpenCount} · 24/7 Algo {daemonBook.enabled === false ? 'PAUSED' : 'ON'}
           </div>
         </div>
 
@@ -2411,11 +2550,23 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                       Positions — Taken Trades (Open + Cut)
                     </h2>
                     <span className="text-[10px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
-                      24/7 AUTO ACTIVE{daemonBook.globalLastRunAt ? ` · ${daemonBook.globalLastRunAt}` : ''}
+                      {daemonBook.enabled === false ? '24/7 AUTO PAUSED' : '24/7 AUTO STRICT ON'}
+                      {daemonBook.globalLastRunAt ? ` · ${daemonBook.globalLastRunAt}` : ''}
+                      {typeof daemonBook.globalActiveSetups === 'number' && daemonBook.globalActiveSetups > 0
+                        ? ` · ${daemonBook.globalActiveSetups} Setups`
+                        : ''}
                     </span>
+                    <button
+                      type="button"
+                      onClick={triggerDaemonScanNow}
+                      disabled={daemonScanning}
+                      className="px-2 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold hover:bg-emerald-500/20 disabled:opacity-60 transition-colors"
+                    >
+                      {daemonScanning ? 'Scanning...' : 'Run Auto Scan'}
+                    </button>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Global 10 (24/7) aur India (NSE Indices/MCX) ke sabhi chalte (OPEN) aur cut chuke (SL/Target/Closed) trades
+                    Global 10 (24/7) aur India (NSE Indices/MCX) ke sabhi strict SMC auto (OPEN) aur cut chuke (SL/Target/Closed) trades
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
@@ -2606,7 +2757,10 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
               <div className="flex items-center justify-between gap-2 mb-3">
                 <div className="min-w-0">
                   <h2 className="text-sm font-bold text-slate-900 dark:text-white">Terminal India Indices</h2>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">{marketHours.status} · {marketHours.istTimeString}</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {marketHours.status} · {marketHours.istTimeString}
+                    {marketHours.status !== 'OPEN' ? ' · NSE 09:15–15:30 IST' : ''}
+                  </p>
                 </div>
                 <button
                   onClick={() => onOpenTerminal('dashboard')}
@@ -2642,7 +2796,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 <div className="min-w-0">
                   <h2 className="text-sm font-bold text-slate-900 dark:text-white">Global 10 Live Matrix</h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {liveGlobalCount}/{globalInstrumentsList.length || 10} Live WebSocket &amp; 2s Ticks · {globalFeed?.activeGlobalSession || 'Connecting'}
+                    {liveGlobalCount}/{globalInstrumentsList.length || 10} Live WS &amp; 1.5s Ticks · {globalFeed?.activeGlobalSession || 'Streaming'}{latestGlobalTickLabel ? ` · ${latestGlobalTickLabel} IST` : ''}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 shrink-0">
@@ -2667,6 +2821,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   const pct = gt ? gt.changePercent : inst.changePercent;
                   const isUp = pct >= 0;
                   const isLive = gt?.isLive || inst.isFreshLive;
+                  const priceTone =
+                    gt?.direction === 'UP'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : gt?.direction === 'DOWN'
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-slate-900 dark:text-white';
                   return (
                     <div
                       key={inst.symbol}
@@ -2675,11 +2835,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                     >
                       <div className="flex items-center justify-between gap-1">
                         <span className="text-[11px] font-bold text-slate-800 dark:text-slate-200 truncate">{inst.symbol}</span>
-                        <span className={`text-[9px] font-mono ${isLive ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                        <span className={`text-[9px] font-mono flex items-center gap-1 ${isLive ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                          {isLive && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />}
                           {isLive ? 'LIVE' : 'CLS'}
                         </span>
                       </div>
-                      <div className="mt-0.5 text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                      <div className={`mt-0.5 text-xs font-bold font-mono tabular-nums transition-colors ${priceTone}`}>
                         {formatAssetPrice(price, inst.symbol, 'GLOBAL')}
                       </div>
                       <div className={`text-[10px] font-mono tabular-nums flex items-center gap-0.5 ${isUp ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>

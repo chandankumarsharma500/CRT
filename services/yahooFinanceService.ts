@@ -90,6 +90,7 @@ const notifyListeners = () => {
 };
 
 let lastPollTime = 0;
+let pollInFlight = false;
 
 // Start automatic real Yahoo Finance polling
 if (typeof window !== 'undefined') {
@@ -108,16 +109,21 @@ if (typeof window !== 'undefined') {
     }
   });
 
-  // Poll every 4s during NSE/Global weekday hours, every 15s on weekends
+  // Poll every 2.5s during active NSE/Global weekday hours, 4s weekday post-close (Gold/Crude still move), 12s weekends
   setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    if (pollInFlight) return;
     const isOpen = marketHoursService.getStatus().isOpen;
     const day = new Date().getDay();
     const isWeekday = day >= 1 && day <= 5;
-    const minIntervalMs = isOpen ? 4000 : isWeekday ? 6000 : 15000;
+    const minIntervalMs = isOpen ? 2500 : isWeekday ? 4000 : 12000;
     if (Date.now() - lastPollTime >= minIntervalMs) {
-      yahooFinanceService.fetchRealQuotesInBackground().catch(() => {});
+      pollInFlight = true;
+      yahooFinanceService.fetchRealQuotesInBackground().catch(() => {}).finally(() => {
+        pollInFlight = false;
+      });
     }
-  }, 4000);
+  }, 2500);
 }
 
 export const yahooFinanceService = {

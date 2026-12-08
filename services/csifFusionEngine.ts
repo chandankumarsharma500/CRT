@@ -438,6 +438,7 @@ export interface FusionPaperTrade {
   rMultiple: number;
   openedAt: string;
   closedAt?: string;
+  closedAtMs?: number;
   autoExecuted?: boolean;
   signalKey?: string;
 }
@@ -527,6 +528,7 @@ export function evaluateFusionTradeTick(
   });
 
   const closeTime = nowLabel || new Date().toLocaleTimeString('en-IN', { hour12: false });
+  const closeMs = Date.now();
   const hitSl = pt.side === 'BUY' ? live <= trail.nextSl : live >= trail.nextSl;
   if (hitSl) {
     const exitPx = trail.nextSl;
@@ -549,6 +551,7 @@ export function evaluateFusionTradeTick(
         realizedPnl: realized,
         rMultiple: rMult,
         closedAt: closeTime,
+        closedAtMs: closeMs,
       },
     };
   }
@@ -572,6 +575,7 @@ export function evaluateFusionTradeTick(
         realizedPnl: realized,
         rMultiple: rMult,
         closedAt: closeTime,
+        closedAtMs: closeMs,
       },
     };
   }
@@ -606,6 +610,41 @@ export function getCorrelationGroup(symbol: string): string {
   if (clean === 'XAUUSDT.P' || clean === 'XAUTUSD.P' || clean === 'GC=F') return 'GOLD_SPOT';
   if (clean === 'XAGUSD' || clean === 'SI=F') return 'SILVER_SPOT';
   return clean;
+}
+
+export function isCryptoBetaSymbol(symbol: string): boolean {
+  const clean = symbol.trim().toUpperCase();
+  return clean === 'BTCUSD' || clean === 'ETHUSDT.P' || clean === 'SOLUSD';
+}
+
+export function isAutoTradeQualitySetup(setup: FusionScannerResult): boolean {
+  if (setup.status !== 'BUY' && setup.status !== 'SELL') return false;
+  if (setup.setupScore < 85) return false;
+  if (!setup.chochConfirmed && !setup.bosConfirmed) return false;
+  if (!setup.displacementConfirmed) return false;
+  if (!setup.premiumDiscountAligned) return false;
+  if (!setup.moneyFlowAligned) return false;
+  return true;
+}
+
+export function hasRecentSlCooldown(
+  trades: FusionPaperTrade[],
+  symbol: string,
+  nowMs = Date.now(),
+  cooldownMs = 45 * 60_000
+): boolean {
+  const cleanSym = symbol.trim().toUpperCase();
+  for (const t of trades) {
+    if (t.symbol.trim().toUpperCase() !== cleanSym) continue;
+    if (t.status !== 'SL_HIT') continue;
+    if (t.closedAtMs && nowMs - t.closedAtMs < cooldownMs) return true;
+    const idMatch = typeof t.id === 'string' ? t.id.match(/-(1\d{12})-/) : null;
+    if (!t.closedAtMs && idMatch) {
+      const openedMs = Number(idMatch[1]);
+      if (Number.isFinite(openedMs) && nowMs - openedMs < cooldownMs) return true;
+    }
+  }
+  return false;
 }
 
 export function getAnchorRisk(
@@ -2337,16 +2376,20 @@ export function analyzeSingleSymbolPair(
   const activeLow = entryEval.activeZoneLow;
   const activeHigh = entryEval.activeZoneHigh;
   const midpoint = roundToTick((activeLow + activeHigh) / 2, tickSize);
-  const stopLoss =
-    dir === 'BULLISH'
-      ? roundToTick(layer1.chosenM2.low - atrBuffer, tickSize)
-      : roundToTick(layer1.chosenM2.high + atrBuffer, tickSize);
-
   const confirmedPrice =
     entryEval.retestConfirmed && entryEval.confirmPrice !== null
       ? roundToTick(entryEval.confirmPrice, tickSize)
       : null;
   const activeEntry = confirmedPrice ?? midpoint;
+  const minStructuralRisk = Math.max(
+    tickSize * 4,
+    roundToTick(Math.max(atrRaw * 0.75, ltp * 0.0012), tickSize)
+  );
+  const rawStructuralSl =
+    dir === 'BULLISH'
+      ? Math.min(layer1.chosenM2.low - atrBuffer, activeEntry - minStructuralRisk)
+      : Math.max(layer1.chosenM2.high + atrBuffer, activeEntry + minStructuralRisk);
+  const stopLoss = roundToTick(rawStructuralSl, tickSize);
 
   const validGeometry = dir === 'BULLISH' ? activeEntry > stopLoss : activeEntry < stopLoss;
   if (!validGeometry) {

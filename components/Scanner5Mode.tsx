@@ -57,6 +57,9 @@ import {
   evaluateFusionTradeTick,
   getAnchorRisk,
   getCorrelationGroup,
+  hasRecentSlCooldown,
+  isAutoTradeQualitySetup,
+  isCryptoBetaSymbol,
   isSetupFreshForExecution,
   runFusionBacktest,
   roundToTick,
@@ -1179,27 +1182,39 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         return changed ? nextTrades : prev;
       });
 
-      // Automatic Paper Trading on Confirmed Setups (Global 24/7, MCX 09:00-23:30 IST, NSE Indices 09:15-14:45 IST — NO Stocks)
+      // Automatic Paper Trading on High-Accuracy Confirmed Setups (Global 24/7, NSE Indices 09:15-14:45 IST — NO Stocks)
       if (autoPaperEnabledRef.current) {
         const nseEntriesOpen = isBeforeNseEntryCutoffIst();
-        const eligible = allSetups.filter((s) => {
-          if (isDisallowedStockSymbol(s.symbol, s.exchange)) return false;
-          const isMatch =
-            autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
-              ? s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
-              : s.status === 'BUY' || s.status === 'SELL';
-          if (!isMatch) return false;
-          const isGl = isGlobalSymbol(s.symbol, s.exchange);
-          const isMcx = s.exchange === 'COMMODITY';
-          if (!isGl && !(isMcx ? isMcxMarketOpenIst() : nseEntriesOpen)) return false;
-          const entry = s.confirmedEntry ?? s.plannedEntry;
-          return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
-        });
+        const pairWeight = (pid: string) => (pid === 'DAILY_30M' ? 1 : pid === '4H_5M' ? 2 : pid === 'WEEKLY_4H' ? 0 : 3);
+        const eligible = allSetups
+          .filter((s) => {
+            if (isDisallowedStockSymbol(s.symbol, s.exchange)) return false;
+            const isConfirmedReady = s.status === 'BUY' || s.status === 'SELL';
+            const isMatch =
+              autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
+                ? isConfirmedReady || s.status === 'FVG FORMED – RETEST PENDING'
+                : isConfirmedReady;
+            if (!isMatch) return false;
+            // Enforce institutional confluence: Score>=85, CHoCH/BOS, Displacement, PD, Money Flow
+            if (isConfirmedReady) {
+              if (!isAutoTradeQualitySetup(s)) return false;
+            } else {
+              if (s.setupScore < 85 || !s.moneyFlowAligned || !s.premiumDiscountAligned) return false;
+            }
+            const isGl = isGlobalSymbol(s.symbol, s.exchange);
+            const isMcx = s.exchange === 'COMMODITY';
+            if (!isGl && !(isMcx ? isMcxMarketOpenIst() : nseEntriesOpen)) return false;
+            const entry = s.confirmedEntry ?? s.plannedEntry;
+            return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
+          })
+          .sort((a, b) => pairWeight(a.pairId) - pairWeight(b.pairId) || b.setupScore - a.setupScore);
         if (eligible.length > 0) {
           const newlyOpened: FusionPaperTrade[] = [];
           setPaperTrades((prev) => {
             let next = [...prev];
+            const nowMs = Date.now();
             for (const setup of eligible) {
+              if (hasRecentSlCooldown(next, setup.symbol, nowMs)) continue;
               const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
               const sl = setup.stopLoss as number;
               const isGl = isGlobalSymbol(setup.symbol, setup.exchange);
@@ -1224,6 +1239,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               const corrGroup = getCorrelationGroup(setup.symbol);
               // Never stack multiple open trades on the same or correlated symbol across different pairs
               if (next.some((t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup))) continue;
+              if (
+                isCryptoBetaSymbol(setup.symbol) &&
+                next.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
+              ) {
+                continue;
+              }
               if (!isGl && next.filter((t) => t.status === 'OPEN' && !GLOBAL_11_SYMBOL_SET.has(t.symbol)).length >= 4) continue;
               if (next.filter((t) => t.status === 'OPEN').length >= 8) break;
 
@@ -1462,23 +1483,34 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         return changed ? nextTrades : prev;
       });
 
-      // Automatic 24/7 Paper Trading on Confirmed Global CSIF Setups (NO Stocks like NVDA)
+      // Automatic 24/7 Paper Trading on High-Accuracy Global CSIF Setups (NO Stocks like NVDA)
       if (autoPaperEnabledRef.current) {
-        const eligible = allSetups.filter((s) => {
-          if (isDisallowedStockSymbol(s.symbol, s.exchange)) return false;
-          const isMatch =
-            autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
-              ? s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
-              : s.status === 'BUY' || s.status === 'SELL';
-          if (!isMatch) return false;
-          const entry = s.confirmedEntry ?? s.plannedEntry;
-          return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
-        });
+        const pairWeight = (pid: string) => (pid === 'DAILY_30M' ? 1 : pid === '4H_5M' ? 2 : 3);
+        const eligible = allSetups
+          .filter((s) => {
+            if (isDisallowedStockSymbol(s.symbol, s.exchange)) return false;
+            const isConfirmedReady = s.status === 'BUY' || s.status === 'SELL';
+            const isMatch =
+              autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
+                ? isConfirmedReady || s.status === 'FVG FORMED – RETEST PENDING'
+                : isConfirmedReady;
+            if (!isMatch) return false;
+            if (isConfirmedReady) {
+              if (!isAutoTradeQualitySetup(s)) return false;
+            } else {
+              if (s.setupScore < 85 || !s.moneyFlowAligned || !s.premiumDiscountAligned) return false;
+            }
+            const entry = s.confirmedEntry ?? s.plannedEntry;
+            return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
+          })
+          .sort((a, b) => pairWeight(a.pairId) - pairWeight(b.pairId) || b.setupScore - a.setupScore);
         if (eligible.length > 0) {
           const newlyOpened: FusionPaperTrade[] = [];
           setPaperTrades((prev) => {
             let next = [...prev];
+            const nowMs = Date.now();
             for (const setup of eligible) {
+              if (hasRecentSlCooldown(next, setup.symbol, nowMs)) continue;
               const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
               const sl = setup.stopLoss as number;
               const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
@@ -1501,6 +1533,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               if (autoPaperKeysRef.current.has(sigKey)) continue;
               const corrGroup = getCorrelationGroup(setup.symbol);
               if (next.some((t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup))) continue;
+              if (
+                isCryptoBetaSymbol(setup.symbol) &&
+                next.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
+              ) {
+                continue;
+              }
               if (next.filter((t) => t.status === 'OPEN').length >= 10) break;
               const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
               const t1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);

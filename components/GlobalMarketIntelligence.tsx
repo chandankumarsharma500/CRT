@@ -33,7 +33,7 @@ import {
   updatePaperTradesFromPrices,
 } from '../services/globalMarketEngine';
 import { globalLiveTickerService, GlobalLiveTick } from '../services/globalLiveTickerService';
-import { computeSmartTrailingSl, getCorrelationGroup } from '../services/csifFusionEngine';
+import { computeSmartTrailingSl, getCorrelationGroup, isCryptoBetaSymbol } from '../services/csifFusionEngine';
 
 interface GlobalMarketIntelligenceProps {
   darkMode?: boolean;
@@ -326,6 +326,7 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
         if (autoPaperRef.current) {
           const todayKey = new Date().toLocaleDateString('en-CA');
           const seenSyms = new Set<string>();
+          const nowMs = Date.now();
           const readyCandidates = [...analyzed.top5Opportunities, ...analyzed.allDirectionSetups]
             .filter(
               (opp) =>
@@ -333,7 +334,10 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                 opp.isConfirmed &&
                 opp.isFreshLive &&
                 opp.price > 0 &&
-                opp.symbol !== 'NVDA'
+                opp.symbol !== 'NVDA' &&
+                opp.confluenceScore >= 80 &&
+                opp.mtfBias.alignedCount >= 2 &&
+                (opp.direction === 'LONG' ? opp.premiumDiscountPct <= 55 : opp.premiumDiscountPct >= 45)
             )
             .sort((a, b) => b.confluenceScore - a.confluenceScore);
 
@@ -342,6 +346,17 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
             if (seenSyms.has(opp.symbol)) continue;
             if (opp.direction === 'LONG' && (opp.price <= opp.stopLoss || opp.price >= opp.target1)) continue;
             if (opp.direction === 'SHORT' && (opp.price >= opp.stopLoss || opp.price <= opp.target1)) continue;
+            if (
+              working.some(
+                (t) =>
+                  t.symbol === opp.symbol &&
+                  t.status === 'SL_HIT' &&
+                  t.closedAtMs &&
+                  nowMs - t.closedAtMs < 45 * 60_000
+              )
+            ) {
+              continue;
+            }
             seenSyms.add(opp.symbol);
             const sigKey = `${opp.symbol}|${opp.direction}|${opp.entryPrice.toFixed(opp.decimals)}|${todayKey}`;
             if (autoPaperKeysRef.current.has(sigKey)) continue;
@@ -350,6 +365,12 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
               working.some(
                 (t) => t.status === 'OPEN' && (t.symbol === opp.symbol || getCorrelationGroup(t.symbol) === corrGroup)
               )
+            ) {
+              continue;
+            }
+            if (
+              isCryptoBetaSymbol(opp.symbol) &&
+              working.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
             ) {
               continue;
             }

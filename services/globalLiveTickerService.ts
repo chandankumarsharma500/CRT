@@ -39,6 +39,11 @@ class GlobalLiveTickerService {
   private binanceWs: WebSocket | null = null;
   private bybitWs: WebSocket | null = null;
   private bybitPingTimer: number | null = null;
+  private binanceReconnectTimer: number | null = null;
+  private bybitReconnectTimer: number | null = null;
+  private binanceRetryCount = 0;
+  private bybitRetryCount = 0;
+  private serverFetchInFlight = false;
   private started = false;
   private wsConnectedCount = 0;
 
@@ -50,9 +55,16 @@ class GlobalLiveTickerService {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         this.fetchServerTicks();
       }
-    }, 2000);
+    }, 1500);
     this.connectBinanceWs();
     this.connectBybitWs();
+  }
+
+  refreshNow() {
+    if (typeof window === 'undefined') return;
+    this.fetchServerTicks();
+    if (!this.binanceWs && this.listeners.size > 0) this.connectBinanceWs();
+    if (!this.bybitWs && this.listeners.size > 0) this.connectBybitWs();
   }
 
   stopIfIdle() {
@@ -64,6 +76,14 @@ class GlobalLiveTickerService {
     if (this.bybitPingTimer !== null) {
       window.clearInterval(this.bybitPingTimer);
       this.bybitPingTimer = null;
+    }
+    if (this.binanceReconnectTimer !== null) {
+      window.clearTimeout(this.binanceReconnectTimer);
+      this.binanceReconnectTimer = null;
+    }
+    if (this.bybitReconnectTimer !== null) {
+      window.clearTimeout(this.bybitReconnectTimer);
+      this.bybitReconnectTimer = null;
     }
     try {
       this.binanceWs?.close();
@@ -144,8 +164,10 @@ class GlobalLiveTickerService {
   }
 
   private async fetchServerTicks() {
+    if (this.serverFetchInFlight) return;
+    this.serverFetchInFlight = true;
     try {
-      const resp = await fetch('/api/global/live-ticks');
+      const resp = await fetch(`/api/global/live-ticks?_t=${Date.now()}`, { cache: 'no-store' });
       if (!resp.ok) return;
       const json = (await resp.json()) as {
         ok?: boolean;
@@ -167,18 +189,45 @@ class GlobalLiveTickerService {
       }
       if (changed) this.emit();
     } catch {
-      // Non-fatal; next 2s interval will retry
+      // Non-fatal; next 1.5s interval will retry
+    } finally {
+      this.serverFetchInFlight = false;
     }
   }
 
+  private scheduleBinanceReconnect() {
+    if (!this.started || this.listeners.size === 0 || this.binanceReconnectTimer !== null) return;
+    const delay = Math.min(15000, 3000 + this.binanceRetryCount * 2000);
+    this.binanceRetryCount += 1;
+    this.binanceReconnectTimer = window.setTimeout(() => {
+      this.binanceReconnectTimer = null;
+      if (this.started && this.listeners.size > 0 && !this.binanceWs) {
+        this.connectBinanceWs();
+      }
+    }, delay);
+  }
+
+  private scheduleBybitReconnect() {
+    if (!this.started || this.listeners.size === 0 || this.bybitReconnectTimer !== null) return;
+    const delay = Math.min(15000, 3000 + this.bybitRetryCount * 2000);
+    this.bybitRetryCount += 1;
+    this.bybitReconnectTimer = window.setTimeout(() => {
+      this.bybitReconnectTimer = null;
+      if (this.started && this.listeners.size > 0 && !this.bybitWs) {
+        this.connectBybitWs();
+      }
+    }, delay);
+  }
+
   private connectBinanceWs() {
-    if (typeof WebSocket === 'undefined') return;
+    if (typeof WebSocket === 'undefined' || this.binanceWs) return;
     try {
       const ws = new WebSocket(
         'wss://fstream.binance.com/stream?streams=btcusdt@miniTicker/solusdt@miniTicker/ethusdt@miniTicker/xauusdt@miniTicker'
       );
       this.binanceWs = ws;
       ws.onopen = () => {
+        this.binanceRetryCount = 0;
         this.wsConnectedCount = Math.min(2, this.wsConnectedCount + 1);
       };
       ws.onmessage = (evt) => {
@@ -202,20 +251,27 @@ class GlobalLiveTickerService {
         } catch {}
       };
       ws.onclose = () => {
-        this.wsConnectedCount = Math.max(0, this.wsConnectedCount - 1);
-        this.binanceWs = null;
+        if (this.binanceWs === ws) {
+          this.wsConnectedCount = Math.max(0, this.wsConnectedCount - 1);
+          this.binanceWs = null;
+          this.scheduleBinanceReconnect();
+        }
       };
-    } catch {}
+    } catch {
+      this.scheduleBinanceReconnect();
+    }
   }
 
   private connectBybitWs() {
-    if (typeof WebSocket === 'undefined') return;
+    if (typeof WebSocket === 'undefined' || this.bybitWs) return;
     try {
       const ws = new WebSocket('wss://stream.bybit.com/v5/public/linear');
       this.bybitWs = ws;
       ws.onopen = () => {
+        this.bybitRetryCount = 0;
         this.wsConnectedCount = Math.min(2, this.wsConnectedCount + 1);
         ws.send(JSON.stringify({ op: 'subscribe', args: ['tickers.XAUTUSDT'] }));
+        if (this.bybitPingTimer !== null) window.clearInterval(this.bybitPingTimer);
         this.bybitPingTimer = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ op: 'ping' }));
@@ -247,14 +303,19 @@ class GlobalLiveTickerService {
         } catch {}
       };
       ws.onclose = () => {
-        this.wsConnectedCount = Math.max(0, this.wsConnectedCount - 1);
-        if (this.bybitPingTimer !== null) {
-          window.clearInterval(this.bybitPingTimer);
-          this.bybitPingTimer = null;
+        if (this.bybitWs === ws) {
+          this.wsConnectedCount = Math.max(0, this.wsConnectedCount - 1);
+          if (this.bybitPingTimer !== null) {
+            window.clearInterval(this.bybitPingTimer);
+            this.bybitPingTimer = null;
+          }
+          this.bybitWs = null;
+          this.scheduleBybitReconnect();
         }
-        this.bybitWs = null;
       };
-    } catch {}
+    } catch {
+      this.scheduleBybitReconnect();
+    }
   }
 }
 
