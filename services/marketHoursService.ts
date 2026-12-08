@@ -194,3 +194,13 @@ class MarketHoursService {
 }
 
 export const marketHoursService = new MarketHoursService();
+
+export function isBeforeNseEntryCutoffIst(): boolean {
+  const st = marketHoursService.calculateStatus();
+  if (!st.canExecuteLiveOrders) return false;
+  const now = new Date();
+  const utcTime = now.getTime() + now.getTimezoneOffset() * 60000;
+  const istDate = new Date(utcTime + 330 * 60000);
+  const totalMinutes = istDate.getHours() * 60 + istDate.getMinutes();
+  return totalMinutes >= 555 && totalMinutes < 885;
+}

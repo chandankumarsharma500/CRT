@@ -161,7 +161,6 @@ export const INDIA_CRT_CORE_UNIVERSE: UniverseItem[] = [
   { symbol: '^CNXPHARMA', shortCode: 'NIFTY PHARMA', name: 'Nifty Pharma Index', sector: 'Sectoral', exchange: 'INDEX' },
   { symbol: '^CNXMETAL', shortCode: 'NIFTY METAL', name: 'Nifty Metal Index', sector: 'Sectoral', exchange: 'INDEX' },
   { symbol: '^CNXFMCG', shortCode: 'NIFTY FMCG', name: 'Nifty FMCG Index', sector: 'Sectoral', exchange: 'INDEX' },
-  ...NSE_UNIVERSE.slice(0, 12),
 ];
 
 export const INDIA_ALL_INDICES_UNIVERSE: UniverseItem[] = [

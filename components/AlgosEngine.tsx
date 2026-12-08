@@ -11,7 +11,7 @@ import { brokerRegistry, OFFICIAL_REDIRECT_URI } from '../services/brokerRegistr
 import { BrokerId, WebSocketState } from '../types';
 import { YahooQuote, yahooFinanceService } from '../services/yahooFinanceService';
 import { ClaudeService, ClaudeAction } from '../services/claudeService';
-import { marketHoursService, MarketHoursStatus } from '../services/marketHoursService';
+import { marketHoursService, MarketHoursStatus, isBeforeNseEntryCutoffIst } from '../services/marketHoursService';
 import { fetchScannerCandles, analyzeMonthlyDailyCRT } from '../services/scanner5Service';
 import {
   analyzeSingleSymbolPair,
@@ -416,6 +416,10 @@ export const AlgosEngine: React.FC = () => {
       addLog('RISK', `⛔ Market Band Hai (${mh.statusText}): NSE Trading Hours (09:15 AM – 03:15 PM IST) ke bahar koi bhi Paper ya Live order execute nahi hoga.`);
       return false;
     }
+    if (!isBeforeNseEntryCutoffIst()) {
+      addLog('RISK', '⏰ Pre-Close Entry Cutoff (02:45 PM IST): Square-off se 30 min pehle naya intraday option entry block hai.');
+      return false;
+    }
 
     const todayKey = getTodayIstKey();
     if (dailyGuardLockedDateRef.current === todayKey) {
@@ -667,7 +671,13 @@ export const AlgosEngine: React.FC = () => {
           }
         }
 
-        if (crtSide && crtEntry && crtSl && crtTarget && !isBlockedByVegaOrderFlow(crtSide)) {
+        const crtRisk = crtEntry && crtSl ? Math.abs(crtEntry - crtSl) : 0;
+        const crtFresh =
+          Boolean(crtSide && crtEntry && crtSl && crtTarget && crtRisk > 0) &&
+          Math.abs(crtLtp - (crtEntry as number)) <= crtRisk * 1.15 &&
+          (crtSide === 'BUY' ? crtLtp > (crtSl as number) : crtLtp < (crtSl as number));
+
+        if (crtFresh && crtSide && crtEntry && crtSl && crtTarget && !isBlockedByVegaOrderFlow(crtSide)) {
           const strike = Math.round(crtLtp / 50) * 50;
           const optType = crtSide === 'BUY' ? 'CE' : 'PE';
           const optLtp = resolveNiftyOptionLtp(strike, optType, crtLtp);
@@ -734,18 +744,44 @@ export const AlgosEngine: React.FC = () => {
           if (bActive) {
             const strike = Math.round(bClose / 100) * 100;
             const isBull = bActive.trend === 'Bullish';
-            const estPremium = Math.max(120, Math.round(bClose * 0.0055));
-            if (dispatchAlgoOrder({
-              strategy: smcStrat,
-              symbol: `BANKNIFTY ${strike} ${isBull ? 'CE' : 'PE'}`,
-              side: 'BUY',
-              entryPrice: estPremium,
-              stopLoss: Math.max(15, estPremium - 40),
-              targetPrice: estPremium + 100,
-              lotSize: 30,
-              reason: `5m ${bActive.pattern} ${bActive.trend} zone on BANKNIFTY (${bActive.bottom.toFixed(0)}–${bActive.top.toFixed(0)})`
-            })) {
-              triggeredCount += 1;
+            const optType: 'CE' | 'PE' = isBull ? 'CE' : 'PE';
+            try {
+              const bOcResp = await fetch('/api/option-chain', {
+                method: 'POST',
+                headers: ocHeaders,
+                body: JSON.stringify({ symbol: 'BANKNIFTY', force: false }),
+              });
+              if (bOcResp.ok) {
+                const bBook = (await bOcResp.json()) as OptionBookPayload;
+                if (bBook && bBook.source !== 'UNAVAILABLE' && Array.isArray(bBook.rows) && bBook.rows.length > 0) {
+                  const { analysis: bAnalysis } = analyzeExchangeOrderFlow(bBook, null, {}, 'NEUTRAL');
+                  const bVerdict = bAnalysis.vegaFlowCombo?.verdict;
+                  const bBlocked =
+                    bVerdict === 'AVOID · IV CRUSH' ||
+                    (isBull && bVerdict === 'BUY PUT (PE)') ||
+                    (!isBull && bVerdict === 'BUY CALL (CE)');
+                  const bRow = bBook.rows.find(r => r.strike === strike);
+                  const realOptLtp = optType === 'CE' ? bRow?.call?.ltp : bRow?.put?.ltp;
+                  if (!bBlocked && realOptLtp && realOptLtp > 10) {
+                    const entryPx = Number(realOptLtp.toFixed(1));
+                    const bRisk = Math.min(60, Math.max(25, Math.round(entryPx * 0.2)));
+                    if (dispatchAlgoOrder({
+                      strategy: smcStrat,
+                      symbol: `BANKNIFTY ${strike} ${optType}`,
+                      side: 'BUY',
+                      entryPrice: entryPx,
+                      stopLoss: Math.max(Number((entryPx * 0.7).toFixed(1)), Number((entryPx - bRisk).toFixed(1))),
+                      targetPrice: Number((entryPx + Math.round(bRisk * 2.5)).toFixed(1)),
+                      lotSize: 30,
+                      reason: `5m ${bActive.pattern} ${bActive.trend} BANKNIFTY (${bActive.bottom.toFixed(0)}–${bActive.top.toFixed(0)}) · Live OC ₹${entryPx}`
+                    })) {
+                      triggeredCount += 1;
+                    }
+                  }
+                }
+              }
+            } catch {
+              // Skip BankNifty synthetic entry when real Option Chain LTP is unavailable
             }
           }
         }
@@ -939,11 +975,11 @@ export const AlgosEngine: React.FC = () => {
         addLog('INFO', `New IST trading day (${nowIstKey}): Permanent Auto automatically re-armed Quant Engine.`);
       }
 
-      // Real Strategy Evaluation strictly during NSE Trading Hours (09:15 AM – 03:15 PM IST), throttled by real timestamp (60s)
+      // Real Strategy Evaluation strictly during NSE Entry Window (09:15 AM – 02:45 PM IST), throttled by real timestamp (60s)
       const nowMs = Date.now();
       if (
         masterAlgoRunning &&
-        currentMH.canExecuteLiveOrders &&
+        isBeforeNseEntryCutoffIst() &&
         dailyGuardLockedDateRef.current !== nowIstKey &&
         nowMs - engineBootTimeRef.current >= 10_000 &&
         nowMs - lastEvalTimestampRef.current >= 60_000
@@ -1073,8 +1109,8 @@ export const AlgosEngine: React.FC = () => {
       addLog('CLAUDE', 'AI Copilot Executed: Yahoo Finance live prices refreshed across all instruments.');
     } else if (action.type === 'EXECUTE_TRADE') {
       const mh = marketHoursService.getStatus();
-      if (!mh.canExecuteLiveOrders) {
-        addLog('RISK', `⛔ Market Band Hai (${mh.statusText}): Trading hours (09:15 AM – 03:15 PM IST) ke bahar Paper ya Live order execute nahi hoga.`);
+      if (!mh.canExecuteLiveOrders || !isBeforeNseEntryCutoffIst()) {
+        addLog('RISK', `⛔ Entry Window Closed (${mh.statusText}): Sirf 09:15 AM – 02:45 PM IST ke beech naye NSE orders execute honge.`);
         return;
       }
       const niftyQuote = yahooFinanceService.getQuote('nifty');

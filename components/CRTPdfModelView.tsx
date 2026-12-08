@@ -41,11 +41,11 @@ const LIVE_SCAN_UNIVERSE: Array<{ symbol: string; name: string }> = [
   { symbol: '^NSEI', name: 'NIFTY 50 Index' },
   { symbol: '^NSEBANK', name: 'BANK NIFTY Index' },
   { symbol: '^BSESN', name: 'BSE SENSEX' },
-  { symbol: 'RELIANCE.NS', name: 'Reliance Industries' },
-  { symbol: 'SBIN.NS', name: 'State Bank of India' },
-  { symbol: 'HDFCBANK.NS', name: 'HDFC Bank' },
-  { symbol: 'ICICIBANK.NS', name: 'ICICI Bank' },
+  { symbol: 'NIFTY_FIN_SERVICE.NS', name: 'FINNIFTY Index' },
+  { symbol: '^NSEMDCP50', name: 'NIFTY MIDCAP 50' },
+  { symbol: '^CNXIT', name: 'NIFTY IT Index' },
   { symbol: 'GC=F', name: 'Gold COMEX Futures' },
+  { symbol: 'SI=F', name: 'Silver Futures' },
 ];
 
 interface ModelBlueprint {

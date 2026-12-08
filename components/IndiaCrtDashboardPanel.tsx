@@ -30,8 +30,6 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import {
-  NSE_UNIVERSE,
-  BSE_UNIVERSE,
   INDIA_CRT_CORE_UNIVERSE,
   INDIA_ALL_INDICES_UNIVERSE,
   GOLD_GLOBAL_FUTURES_UNIVERSE,
@@ -56,7 +54,7 @@ import {
 } from '../services/scanner5Service';
 
 type RepoTab = 'crt-dashboard' | 'mtf-cisd' | 'multi-screener' | 'backtest-research';
-type UniverseMode = 'CORE_CRT' | 'ALL_INDICES' | 'NSE_BLUECHIPS' | 'BSE_SCRIPS' | 'GOLD_GLOBAL_FUTURES' | 'CUSTOM';
+type UniverseMode = 'CORE_CRT' | 'ALL_INDICES' | 'GOLD_GLOBAL_FUTURES' | 'CUSTOM';
 type CrtStageFilter = 'ALL' | 'ACTIONABLE' | 'BUY' | 'SELL' | 'WAIT_STAGES' | 'BULLISH' | 'BEARISH';
 
 interface MultiScreenerRow {
@@ -88,7 +86,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
   // --- Tab 1: Monthly-Daily CRT Dashboard ---
   const [universeMode, setUniverseMode] = useState<UniverseMode>('CORE_CRT');
   const [historyRange, setHistoryRange] = useState<'6mo' | '1y' | '2y'>('6mo');
-  const [customSymbolsInput, setCustomSymbolsInput] = useState('RELIANCE.NS, TCS.NS, HDFCBANK.NS, ^NSEI, GC=F');
+  const [customSymbolsInput, setCustomSymbolsInput] = useState('^NSEI, ^NSEBANK, ^BSESN, NIFTY_FIN_SERVICE.NS, GC=F');
   const [crtResults, setCrtResults] = useState<MonthlyDailyCRTResult[]>([]);
   const [crtLoading, setCrtLoading] = useState(false);
   const [crtError, setCrtError] = useState<string | null>(null);
@@ -137,10 +135,6 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
     switch (universeMode) {
       case 'ALL_INDICES':
         return INDIA_ALL_INDICES_UNIVERSE;
-      case 'NSE_BLUECHIPS':
-        return NSE_UNIVERSE;
-      case 'BSE_SCRIPS':
-        return BSE_UNIVERSE;
       case 'GOLD_GLOBAL_FUTURES':
         return GOLD_GLOBAL_FUTURES_UNIVERSE;
       case 'CUSTOM': {
@@ -242,10 +236,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
     setScreenerLoading(true);
     setScreenerError(null);
     try {
-      const targets = [
-        ...INDIA_CRT_CORE_UNIVERSE.slice(0, 7),
-        ...NSE_UNIVERSE.slice(0, 8),
-      ];
+      const targets = [...INDIA_CRT_CORE_UNIVERSE];
       const syms = targets.map((t) => t.symbol);
       const [dRes, hRes, m15Res] = await Promise.all([
         fetchScannerCandles(syms, '1d', '3mo'),
@@ -473,12 +464,10 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                   onChange={(e) => setUniverseMode(e.target.value as UniverseMode)}
                   className="bg-white dark:bg-[#070c1d] border border-black/10 dark:border-white/15 rounded-lg px-3 py-2 text-xs font-bold text-slate-900 dark:text-white outline-none focus:border-cyan-400"
                 >
-                  <option value="CORE_CRT">Core India + Gold CRT (24)</option>
+                  <option value="CORE_CRT">Core India Indices + Gold CRT (12)</option>
                   <option value="ALL_INDICES">All Indian Indices + VIX (25)</option>
-                  <option value="NSE_BLUECHIPS">NSE Equity Bluechips (30)</option>
-                  <option value="BSE_SCRIPS">BSE Sensex Scrips (20)</option>
                   <option value="GOLD_GLOBAL_FUTURES">Gold / Metals / FX Futures CISD (7)</option>
-                  <option value="CUSTOM">Custom Symbols</option>
+                  <option value="CUSTOM">Custom Indices</option>
                 </select>
               </div>
 
@@ -519,7 +508,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="NIFTY, GOLD, RELIANCE..."
+                  placeholder="NIFTY, BANKNIFTY, GOLD..."
                   className="w-full bg-white dark:bg-[#070c1d] border border-black/10 dark:border-white/15 rounded-lg pl-8 pr-3 py-2 text-xs text-slate-900 dark:text-white outline-none focus:border-cyan-400"
                 />
               </div>
@@ -552,7 +541,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                 type="text"
                 value={customSymbolsInput}
                 onChange={(e) => setCustomSymbolsInput(e.target.value)}
-                placeholder="Comma-separated symbols (e.g. RELIANCE.NS, SBIN.NS, ^NSEI, GC=F)"
+                placeholder="Comma-separated indices/commodities (e.g. ^NSEI, ^NSEBANK, ^BSESN, GC=F)"
                 className="flex-1 bg-white dark:bg-[#070c1d] border border-cyan-500/30 rounded-lg px-3 py-2 text-xs text-slate-900 dark:text-white outline-none"
               />
             </div>
@@ -852,7 +841,7 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                 type="text"
                 value={mtfCustomSymbol}
                 onChange={(e) => setMtfCustomSymbol(e.target.value)}
-                placeholder="RELIANCE.NS / TSLA..."
+                placeholder="^NSEI / GC=F / SI=F..."
                 className="bg-white dark:bg-[#070c1d] border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white w-40 outline-none"
               />
               <button
@@ -1092,11 +1081,11 @@ export const IndiaCrtDashboardPanel: React.FC<{ darkMode: boolean }> = ({ darkMo
                   <option value="^NSEI">NIFTY 50 (^NSEI)</option>
                   <option value="^NSEBANK">BANK NIFTY (^NSEBANK)</option>
                   <option value="^BSESN">SENSEX (^BSESN)</option>
+                  <option value="NIFTY_FIN_SERVICE.NS">FINNIFTY (NIFTY_FIN_SERVICE.NS)</option>
+                  <option value="^NSEMDCP50">MIDCAP 50 (^NSEMDCP50)</option>
+                  <option value="^CNXIT">NIFTY IT (^CNXIT)</option>
                   <option value="GC=F">GOLD (GC=F)</option>
-                  <option value="RELIANCE.NS">RELIANCE.NS</option>
-                  <option value="HDFCBANK.NS">HDFCBANK.NS</option>
-                  <option value="TCS.NS">TCS.NS</option>
-                  <option value="ICICIBANK.NS">ICICIBANK.NS</option>
+                  <option value="SI=F">SILVER (SI=F)</option>
                 </select>
               </div>
 

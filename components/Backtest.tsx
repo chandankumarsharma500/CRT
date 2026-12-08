@@ -65,7 +65,8 @@ const SUPPORTED_ASSETS = [
   { id: 'bank_nifty', name: 'BANK NIFTY', symbol: '^NSEBANK', lotSize: 30 },
   { id: 'fin_nifty', name: 'FIN NIFTY', symbol: 'NIFTY_FIN_SERVICE.NS', lotSize: 65 },
   { id: 'sensex', name: 'BSE SENSEX', symbol: '^BSESN', lotSize: 20 },
-  { id: 'reliance', name: 'Reliance Industries', symbol: 'RELIANCE.NS', lotSize: 250 }
+  { id: 'midcap', name: 'MIDCAP 50', symbol: '^NSEMDCP50', lotSize: 75 },
+  { id: 'gold', name: 'GOLD COMEX', symbol: 'GC=F', lotSize: 10 },
 ];
 
 export const Backtest: React.FC = () => {

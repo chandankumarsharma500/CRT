@@ -7,10 +7,17 @@ import {
   APPROVED_MTF_PAIRS,
   GLOBAL_11_UNIVERSE,
   analyzeSingleSymbolPair,
+  computeSmartTrailingSl,
+  evaluateFusionTradeTick,
+  getAnchorRisk,
+  getCorrelationGroup,
+  getInstrumentTickSize,
+  isSetupFreshForExecution,
   roundToTick,
   type CoreEntryZoneModel,
   type FusionPaperTrade,
-} from './services/csifFusionEngine';
+  type TrailingStage,
+} from './services/csifFusionEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -559,11 +566,6 @@ async function startServer() {
     { id: 'nifty_fmcg', symbol: '^CNXFMCG', name: 'NIFTY FMCG' },
     { id: 'nifty_pharma', symbol: '^CNXPHARMA', name: 'NIFTY PHARMA' },
     { id: 'nifty_metal', symbol: '^CNXMETAL', name: 'NIFTY METAL' },
-    { id: 'reliance', symbol: 'RELIANCE.NS', name: 'Reliance Industries' },
-    { id: 'hdfc_bank', symbol: 'HDFCBANK.NS', name: 'HDFC Bank' },
-    { id: 'icici_bank', symbol: 'ICICIBANK.NS', name: 'ICICI Bank' },
-    { id: 'tcs', symbol: 'TCS.NS', name: 'Tata Consultancy' },
-    { id: 'infy', symbol: 'INFY.NS', name: 'Infosys' },
     { id: 'crude', symbol: 'CL=F', name: 'CRUDE OIL' },
     { id: 'gold', symbol: 'GC=F', name: 'GOLD' },
   ];
@@ -1963,11 +1965,6 @@ async function startServer() {
         'NSE:CNXFINANCE',
         'BSE:SENSEX',
         'NSE:CNXMIDCAP',
-        'NSE:RELIANCE',
-        'NSE:HDFCBANK',
-        'NSE:ICICIBANK',
-        'NSE:TCS',
-        'NSE:INFY',
       ];
       const tvPromise = fetch('https://scanner.tradingview.com/india/scan', {
         method: 'POST',
@@ -2058,7 +2055,6 @@ async function startServer() {
     DXY: { yahoo: ['DX-Y.NYB', 'DX=F'], decimals: 3 },
     NZDUSD: { yahoo: ['NZDUSD=X'], decimals: 5 },
     USDJPY: { yahoo: ['USDJPY=X'], decimals: 3 },
-    NVDA: { yahoo: ['NVDA'], decimals: 2 },
   };
 
   async function fetchSingleYahooCandles(
@@ -2827,9 +2823,13 @@ async function startServer() {
     side: 'BUY';
     entry: number;
     stop: number;
+    initialStop?: number;
+    peakPrice?: number;
+    trailingStage?: TrailingStage;
+    trailingSlActive?: boolean;
     target: number;
     quantity: number;
-    status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+    status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_SL_HIT' | 'SQUARED_OFF';
     exitPrice?: number;
     realizedPnl?: number;
     recordedAt: string;
@@ -2874,6 +2874,7 @@ async function startServer() {
 
   const getNseTradingStatusIst = (): {
     canTrade: boolean;
+    canOpenNewTrades: boolean;
     isSquareOffWindow: boolean;
     statusCode: string;
     statusText: string;
@@ -2901,6 +2902,7 @@ async function startServer() {
     if (weekday === 'Sat' || weekday === 'Sun') {
       return {
         canTrade: false,
+        canOpenNewTrades: false,
         isSquareOffWindow: false,
         statusCode: 'WEEKEND',
         statusText: 'Market Closed (Weekend)',
@@ -2910,6 +2912,7 @@ async function startServer() {
     if (NSE_HOLIDAYS_SET.has(dateKey)) {
       return {
         canTrade: false,
+        canOpenNewTrades: false,
         isSquareOffWindow: false,
         statusCode: 'HOLIDAY',
         statusText: 'Market Closed (NSE Holiday)',
@@ -2919,6 +2922,7 @@ async function startServer() {
     if (totalMinutes >= 540 && totalMinutes < 555) {
       return {
         canTrade: false,
+        canOpenNewTrades: false,
         isSquareOffWindow: false,
         statusCode: 'PRE_OPEN',
         statusText: 'Pre-Market Session (Opens 09:15 AM IST)',
@@ -2926,17 +2930,23 @@ async function startServer() {
       };
     }
     if (totalMinutes >= 555 && totalMinutes < 915) {
+      // Stop opening fresh intraday NSE trades after 14:45 IST (30m before 15:15 square-off)
+      const canOpenNewTrades = totalMinutes < 885;
       return {
         canTrade: true,
+        canOpenNewTrades,
         isSquareOffWindow: false,
         statusCode: 'OPEN',
-        statusText: 'NSE / BSE Market Open (Trading Hours)',
+        statusText: canOpenNewTrades
+          ? 'NSE / BSE Market Open (Trading Hours)'
+          : 'NSE Pre-Close Window (Monitoring Open Positions Only)',
         dateKey,
       };
     }
     if (totalMinutes >= 915 && totalMinutes < 930) {
       return {
         canTrade: false,
+        canOpenNewTrades: false,
         isSquareOffWindow: true,
         statusCode: 'AUTO_SQUARE_OFF',
         statusText: 'Auto Square-Off Window (03:15–03:30 PM IST)',
@@ -2946,6 +2956,7 @@ async function startServer() {
     if (totalMinutes >= 930 && totalMinutes < 960) {
       return {
         canTrade: false,
+        canOpenNewTrades: false,
         isSquareOffWindow: false,
         statusCode: 'POST_CLOSE',
         statusText: 'Post-Market Session (Closed)',
@@ -2954,6 +2965,7 @@ async function startServer() {
     }
     return {
       canTrade: false,
+      canOpenNewTrades: false,
       isSquareOffWindow: false,
       statusCode: 'CLOSED',
       statusText: 'Market Closed (Off-Hours)',
@@ -2961,31 +2973,23 @@ async function startServer() {
     };
   };
 
-  const DAEMON_SYMBOLS = [
-    'RELIANCE.NS',
-    'TCS.NS',
-    'HDFCBANK.NS',
-    'ICICIBANK.NS',
-    'INFY.NS',
-    'SBIN.NS',
-    'BHARTIARTL.NS',
-    'ITC.NS',
-    'LT.NS',
-    'AXISBANK.NS',
-    'KOTAKBANK.NS',
-    'HINDUNILVR.NS',
-    'BAJFINANCE.NS',
-    'MARUTI.NS',
-    'SUNPHARMA.NS',
-    'TITAN.NS',
-    'NTPC.NS',
-    'POWERGRID.NS',
-    'ONGC.NS',
-    'TRENT.NS',
-    'TATASTEEL.NS',
-    '^NSEI',
-    '^NSEBANK',
-  ];
+  const DAEMON_INDEX_LABELS: Record<string, string> = {
+    '^NSEI': 'NIFTY 50',
+    '^NSEBANK': 'BANK NIFTY',
+    'NIFTY_FIN_SERVICE.NS': 'FINNIFTY',
+    '^BSESN': 'SENSEX',
+    '^NSEMDCP50': 'MIDCAP 50',
+    '^NSMIDCP': 'NIFTY NEXT 50',
+    '^CNXIT': 'NIFTY IT',
+    '^CNXAUTO': 'NIFTY AUTO',
+    '^CNXPHARMA': 'NIFTY PHARMA',
+    '^CNXMETAL': 'NIFTY METAL',
+    '^CNXFMCG': 'NIFTY FMCG',
+    '^CNXPSUBANK': 'PSU BANK',
+  };
+
+  const DAEMON_SYMBOLS = Object.keys(DAEMON_INDEX_LABELS);
+  const DAEMON_INDEX_SET = new Set<string>(DAEMON_SYMBOLS);
 
   const loadDaemonState = (): Algos5DaemonState => {
     const todayIst = getIstDateKey();
@@ -3004,12 +3008,72 @@ async function startServer() {
         const mkt = getNseTradingStatusIst();
         const rawGlobal = Array.isArray(parsed.globalTrades) ? parsed.globalTrades.slice(0, 120) : [];
         const seenOpenSyms = new Set<string>();
-        const cleanedGlobal = rawGlobal.filter((t) => {
-          if (t.status !== 'OPEN') return true;
-          if (seenOpenSyms.has(t.symbol)) return false;
-          seenOpenSyms.add(t.symbol);
-          return true;
-        });
+        const seenOpenCorrGroups = new Set<string>();
+        let sanitizedPhantomCount = 0;
+        const cleanedGlobal = rawGlobal
+          .filter((t) => {
+            if (t.symbol === 'NVDA') return false;
+            if (t.status !== 'OPEN') return true;
+            // Purge phantom backdated entries where confirm candle predated trade open by > 6h (e.g. yesterday's 30m price)
+            const idMatch = typeof t.id === 'string' ? t.id.match(/^PT-24X7-(\d+)-/) : null;
+            const openedMs = idMatch ? Number(idMatch[1]) : 0;
+            const sigParts = typeof t.signalKey === 'string' ? t.signalKey.split('|') : [];
+            const confirmMs = sigParts[2] ? Date.parse(sigParts[2]) : NaN;
+            if (
+              openedMs > 0 &&
+              Number.isFinite(confirmMs) &&
+              (t.pairId === 'DAILY_30M' || t.pairId === '4H_5M' || t.pairId === '1H_5M') &&
+              openedMs - confirmMs > 6 * 3600_000
+            ) {
+              sanitizedPhantomCount += 1;
+              return false;
+            }
+            const corrGroup = getCorrelationGroup(t.symbol);
+            if (seenOpenSyms.has(t.symbol) || seenOpenCorrGroups.has(corrGroup)) {
+              sanitizedPhantomCount += 1;
+              return false;
+            }
+            seenOpenSyms.add(t.symbol);
+            seenOpenCorrGroups.add(corrGroup);
+            return true;
+          })
+          .map((t) => {
+            const tick = getInstrumentTickSize(t.ltp || t.entry, 'GLOBAL');
+            const initSl = t.initialStopLoss && t.initialStopLoss > 0 ? t.initialStopLoss : t.stopLoss;
+            const anchorRisk = getAnchorRisk(t.entry, t.stopLoss, initSl, tick);
+            const dir = t.side === 'BUY' ? 1 : -1;
+            const curPx = t.ltp && t.ltp > 0 ? t.ltp : t.entry;
+            const fixedR =
+              t.status === 'OPEN'
+                ? Number((((curPx - t.entry) * dir) / anchorRisk).toFixed(2))
+                : Number((((t.realizedPnl || 0) / Math.max(0.01, t.quantity * anchorRisk))).toFixed(2));
+            return {
+              ...t,
+              initialStopLoss: initSl,
+              peakPrice: t.peakPrice && t.peakPrice > 0 ? t.peakPrice : curPx,
+              rMultiple: Number.isFinite(fixedR) ? fixedR : t.rMultiple,
+            };
+          });
+        const rawPositions = Array.isArray(parsed.positions) ? parsed.positions.slice(0, 50) : [];
+        const cleanedPositions = rawPositions.filter((p) => DAEMON_INDEX_SET.has(p.symbol));
+        const purgedStockCount = rawPositions.length - cleanedPositions.length;
+        const baseLogs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, 60) : [];
+        if (purgedStockCount > 0) {
+          baseLogs.unshift({
+            id: `purge-stocks-${Date.now()}`,
+            time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
+            level: 'INFO',
+            message: `Stock filter active: removed ${purgedStockCount} stock position(s). Only India Indices & Global non-stock instruments allowed.`,
+          });
+        }
+        if (sanitizedPhantomCount > 0) {
+          baseLogs.unshift({
+            id: `sanitize-global-${Date.now()}`,
+            time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
+            level: 'RISK',
+            message: `Algo Audit Cleanup: Removed ${sanitizedPhantomCount} stale/duplicate-Gold open trade(s) and anchored R-multiples to initial SL.`,
+          });
+        }
         return {
           enabled,
           autoExecute,
@@ -3022,12 +3086,12 @@ async function startServer() {
           lastRunAt: parsed.lastRunAt ?? null,
           lastSignalsCount: typeof parsed.lastSignalsCount === 'number' ? parsed.lastSignalsCount : 0,
           capital: typeof parsed.capital === 'number' ? parsed.capital : 100000,
-          positions: Array.isArray(parsed.positions) ? parsed.positions.slice(0, 50) : [],
+          positions: cleanedPositions,
           globalTrades: cleanedGlobal,
           seenGlobalKeys: Array.isArray(parsed.seenGlobalKeys) ? parsed.seenGlobalKeys.slice(-300) : [],
           globalLastRunAt: parsed.globalLastRunAt ?? null,
           globalActiveSetups: typeof parsed.globalActiveSetups === 'number' ? parsed.globalActiveSetups : 0,
-          logs: Array.isArray(parsed.logs) ? parsed.logs.slice(0, 60) : [],
+          logs: baseLogs.slice(0, 60),
         };
       }
     } catch {
@@ -3056,7 +3120,7 @@ async function startServer() {
           id: `boot-${Date.now()}`,
           time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
           level: 'INFO',
-          message: `Algos 5.0 24/7 Daemon armed (${todayIst}) · Global 11 CSIF 24/7 + India NSE (09:15–15:15 IST).`,
+          message: `Algos 5.0 24/7 Daemon armed (${todayIst}) · Global 10 CSIF 24/7 + India NSE Indices (09:15–15:15 IST).`,
         },
       ],
     };
@@ -3076,6 +3140,7 @@ async function startServer() {
       // Ignore disk persistence error
     }
   };
+  saveDaemonState();
 
   const addDaemonLog = (level: DaemonLogEntry['level'], message: string) => {
     daemonState.logs = [
@@ -3249,55 +3314,64 @@ async function startServer() {
           Array.isArray(daemonState.seenGlobalKeys) ? daemonState.seenGlobalKeys : []
         );
 
-        // Evaluate open 24/7 Global trades for live MTM / SL / T2
+        // Evaluate open 24/7 Global trades with 3-stage Smart Trailing SL & Target
         workingGlobal = workingGlobal.map((pt) => {
           if (pt.status !== 'OPEN') return pt;
           const live = ltpMap.get(pt.symbol);
           if (!live || live <= 0) return pt;
-          const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
-          const dir = pt.side === 'BUY' ? 1 : -1;
-          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
-          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
-          if (pt.side === 'BUY') {
-            if (live <= pt.stopLoss) {
-              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) SL_HIT @ ${live} ($${-Number((risk * pt.quantity).toFixed(2))})`);
-              return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: nowIstStr };
-            }
-            if (live >= pt.target2_3R) {
-              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) T2_3R_HIT @ ${live} (+$${Number((risk * 3 * pt.quantity).toFixed(2))})`);
-              return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: nowIstStr };
-            }
-          } else {
-            if (live >= pt.stopLoss) {
-              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) SL_HIT @ ${live} ($${-Number((risk * pt.quantity).toFixed(2))})`);
-              return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: nowIstStr };
-            }
-            if (live <= pt.target2_3R) {
-              addDaemonLog('EXIT', `[24/7] ${pt.shortCode} (${pt.pairLabel}) T2_3R_HIT @ ${live} (+$${Number((risk * 3 * pt.quantity).toFixed(2))})`);
-              return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: nowIstStr };
-            }
+          const prevStage = pt.trailingStage || 'NONE';
+          const prevSl = pt.stopLoss;
+          const ev = evaluateFusionTradeTick(pt, live, nowIstStr);
+          const next = ev.trade;
+          if (next.status !== 'OPEN') {
+            addDaemonLog(
+              next.realizedPnl >= 0 ? 'EXECUTION' : 'EXIT',
+              `[24/7] ${next.shortCode} (${next.pairLabel}) ${next.status} @ ${live} (${next.realizedPnl >= 0 ? '+' : ''}$${next.realizedPnl}, ${next.rMultiple}R)`
+            );
+          } else if (next.trailingStage && next.trailingStage !== prevStage && next.stopLoss !== prevSl) {
+            addDaemonLog(
+              'INFO',
+              `[24/7 TRAIL SL] ${next.shortCode} locked ${next.trailingStage} SL -> ${next.stopLoss} (Entry ${next.entry})`
+            );
           }
-          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+          return next;
         });
 
-        // Auto-open confirmed Global 11 BUY/SELL setups 24/7
-        const confirmedGlobal = globalSetups.filter((s) => s.status === 'BUY' || s.status === 'SELL');
+        // Auto-open confirmed Global CSIF setups 24/7 (excluding individual stocks like NVDA)
+        const confirmedGlobal = globalSetups.filter(
+          (s) => (s.status === 'BUY' || s.status === 'SELL') && s.symbol !== 'NVDA' && s.sector !== 'US Equities'
+        );
         daemonState.globalActiveSetups = confirmedGlobal.length;
         daemonState.globalLastRunAt = nowIstStr;
 
         if (daemonState.autoExecute) {
           for (const setup of confirmedGlobal) {
-            const entryRaw = setup.confirmedEntry ?? setup.plannedEntry;
-            if (!entryRaw || !setup.stopLoss || !setup.target1_2R || !setup.target2_3R) continue;
-            const entry = roundToTick(entryRaw, setup.tickSize);
-            const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${entry}`;
-            if (seenKeys.has(sigKey)) continue;
-            if (workingGlobal.some((t) => t.status === 'OPEN' && t.symbol === setup.symbol)) continue;
-            if (workingGlobal.filter((t) => t.status === 'OPEN').length >= 11) break;
+            if (setup.symbol === 'NVDA' || setup.sector === 'US Equities') continue;
+            const liveSpot = ltpMap.get(setup.symbol) ?? setup.ltp;
+            const execCheck = isSetupFreshForExecution(setup, liveSpot);
+            if (!execCheck.valid || !setup.stopLoss) continue;
 
-            const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - setup.stopLoss));
-            const qty = Number(Math.max(0.001, 250 / riskPerUnit).toFixed(setup.ltp < 10 ? 0 : 4));
+            const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
+            const sl = setup.stopLoss;
+            const entry = execCheck.liveEntry;
+            const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
+            if (seenKeys.has(sigKey)) continue;
+            const corrGroup = getCorrelationGroup(setup.symbol);
+            if (
+              workingGlobal.some(
+                (t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup)
+              )
+            ) {
+              continue;
+            }
+            if (workingGlobal.filter((t) => t.status === 'OPEN').length >= 10) break;
+
             const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+            const dir = side === 'BUY' ? 1 : -1;
+            const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
+            const target1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);
+            const target2 = roundToTick(entry + dir * riskPerUnit * 3, setup.tickSize);
+            const qty = Number(Math.max(0.001, 250 / riskPerUnit).toFixed(entry < 10 ? 0 : 4));
             const matchedModel: CoreEntryZoneModel = setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
 
             const newTrade: FusionPaperTrade = {
@@ -3309,11 +3383,15 @@ async function startServer() {
               side,
               entryModel: matchedModel,
               entry,
-              stopLoss: setup.stopLoss,
-              target1_2R: setup.target1_2R,
-              target2_3R: setup.target2_3R,
+              stopLoss: sl,
+              initialStopLoss: sl,
+              peakPrice: entry,
+              trailingStage: 'NONE',
+              trailingSlActive: false,
+              target1_2R: target1,
+              target2_3R: target2,
               quantity: qty,
-              ltp: setup.ltp || entry,
+              ltp: entry,
               status: 'OPEN',
               realizedPnl: 0,
               rMultiple: 0,
@@ -3323,7 +3401,7 @@ async function startServer() {
             };
             workingGlobal = [newTrade, ...workingGlobal].slice(0, 120);
             seenKeys.add(sigKey);
-            addDaemonLog('EXECUTION', `[24/7 AUTO] ${side} ${setup.shortCode} (${setup.pairLabel}) @ ${entry} · ${matchedModel}`);
+            addDaemonLog('EXECUTION', `[24/7 AUTO] ${side} ${setup.shortCode} (${setup.pairLabel}) @ ${entry} (SL ${sl}, T1 ${target1}) · ${matchedModel}`);
           }
         }
 
@@ -3351,7 +3429,7 @@ async function startServer() {
               : `${mkt.statusText}: Auto-closed open intraday paper position(s) at last LTP.`
           );
         } else {
-          const closedBanner = `${mkt.statusText}: NSE off-hours (Global 11 24/7 CSIF active).`;
+          const closedBanner = `${mkt.statusText}: NSE off-hours (Global 10 24/7 CSIF active).`;
           const alreadyLoggedClosed = daemonState.logs
             .slice(0, 6)
             .some((entry) => entry.message === closedBanner);
@@ -3372,6 +3450,12 @@ async function startServer() {
       }
 
       const priceMap = new Map<string, number>();
+      let tvLiveMap: Record<string, { price: number; open?: number; high?: number; low?: number }> = {};
+      try {
+        tvLiveMap = await fetchTradingViewIndiaBatch(DAEMON_SYMBOLS, Date.now());
+      } catch {
+        tvLiveMap = {};
+      }
       const signals: Array<{ symbol: string; shortCode: string; setup: string; close: number; stop: number; target: number }> = [];
 
       const CHUNK_SIZE = 6;
@@ -3384,9 +3468,17 @@ async function startServer() {
           if (item.status !== 'fulfilled') continue;
           const { sym, bars } = item.value;
           if (bars.length < 25) continue;
-          const closes = bars.map((b) => b.close);
-          const last = bars[bars.length - 1];
-          const prev = bars[bars.length - 2];
+          const liveTick = tvLiveMap[sym];
+          const patchedBars = bars.map((b) => ({ ...b }));
+          if (liveTick && liveTick.price > 0) {
+            const lb = patchedBars[patchedBars.length - 1];
+            lb.close = liveTick.price;
+            if (liveTick.price > lb.high) lb.high = liveTick.price;
+            if (liveTick.price < lb.low) lb.low = liveTick.price;
+          }
+          const closes = patchedBars.map((b) => b.close);
+          const last = patchedBars[patchedBars.length - 1];
+          const prev = patchedBars[patchedBars.length - 2];
           priceMap.set(sym, last.close);
 
           const ma20 = closes.slice(-20).reduce((s, v) => s + v, 0) / 20;
@@ -3411,12 +3503,16 @@ async function startServer() {
           else if (prev.close < prevMa20 && last.close > ma20) setup = 'ALGO-MA20';
           else if (isOversoldBounce && (rsi === null || rsi < 55)) setup = 'ALGO-BOUNCE';
 
-          if (setup && extPct <= 5.0) {
-            const stop = Number((last.close * 0.97).toFixed(2));
-            const target = Number((last.close * 1.06).toFixed(2));
+          // Require intraday positive bias (not falling >0.15% below day open) so a lagging 1d bar doesn't buy into red selloff
+          const intradayHealthy =
+            !liveTick?.open || liveTick.open <= 0 || last.close >= liveTick.open * 0.9985;
+
+          if (setup && intradayHealthy && extPct <= 5.0 && DAEMON_INDEX_SET.has(sym)) {
+            const stop = Number((last.close * 0.99).toFixed(2));
+            const target = Number((last.close * 1.02).toFixed(2));
             signals.push({
               symbol: sym,
-              shortCode: sym.replace(/\.(NS|BO)$/, '').replace('^NSEI', 'NIFTY 50').replace('^NSEBANK', 'BANK NIFTY'),
+              shortCode: DAEMON_INDEX_LABELS[sym] || sym.replace(/\.(NS|BO)$/, '').replace(/^\^/, ''),
               setup,
               close: last.close,
               stop,
@@ -3426,28 +3522,53 @@ async function startServer() {
         }
       }
 
-      // Evaluate open daemon positions against latest prices
+      // Evaluate open daemon NSE positions with Smart Trailing SL & Target
       for (const pos of daemonState.positions) {
         if (pos.status !== 'OPEN') continue;
         const ltp = priceMap.get(pos.symbol);
         if (!ltp) continue;
-        if (ltp >= pos.target || ltp <= pos.stop) {
-          pos.status = ltp >= pos.target ? 'TARGET_HIT' : 'SL_HIT';
-          pos.exitPrice = ltp;
-          pos.realizedPnl = Number(((ltp - pos.entry) * pos.quantity).toFixed(2));
-          addDaemonLog('EXIT', `${pos.shortCode} ${pos.status} @ ₹${ltp} (PnL ₹${pos.realizedPnl})`);
+        const prevStage = pos.trailingStage || 'NONE';
+        const trail = computeSmartTrailingSl({
+          side: pos.side,
+          entry: pos.entry,
+          currentSl: pos.stop,
+          initialSl: pos.initialStop,
+          peakPrice: pos.peakPrice,
+          live: ltp,
+          tickSize: 0.05,
+        });
+        pos.initialStop = trail.initialSl;
+        pos.peakPrice = trail.peakPrice;
+        pos.stop = trail.nextSl;
+        pos.trailingStage = trail.trailingStage;
+        pos.trailingSlActive = trail.trailingSlActive;
+        if (trail.trailingStage !== prevStage && trail.trailingSlActive) {
+          addDaemonLog('INFO', `[NSE TRAIL SL] ${pos.shortCode} locked ${trail.trailingStage} SL -> ₹${trail.nextSl}`);
+        }
+        if (ltp >= pos.target) {
+          pos.status = 'TARGET_HIT';
+          pos.exitPrice = pos.target;
+          pos.realizedPnl = Number(((pos.target - pos.entry) * pos.quantity).toFixed(2));
+          addDaemonLog('EXIT', `${pos.shortCode} TARGET_HIT @ ₹${pos.target} (PnL +₹${pos.realizedPnl})`);
+        } else if (ltp <= pos.stop) {
+          const pnl = Number(((pos.stop - pos.entry) * pos.quantity).toFixed(2));
+          pos.status = pnl > 0 && pos.trailingSlActive ? 'TRAIL_SL_HIT' : 'SL_HIT';
+          pos.exitPrice = pos.stop;
+          pos.realizedPnl = pnl;
+          addDaemonLog('EXIT', `${pos.shortCode} ${pos.status} @ ₹${pos.stop} (PnL ₹${pos.realizedPnl})`);
         }
       }
 
-      if (daemonState.autoExecute && signals.length > 0) {
+      if (mkt.canOpenNewTrades && daemonState.autoExecute && signals.length > 0) {
         let openCount = daemonState.positions.filter((p) => p.status === 'OPEN').length;
         for (const sig of signals) {
+          if (!DAEMON_INDEX_SET.has(sig.symbol)) continue;
           if (openCount >= 5) break;
           if (daemonState.positions.some((p) => p.symbol === sig.symbol && p.status === 'OPEN')) continue;
           const riskPerShare = Math.max(0.5, sig.close - sig.stop);
-          const qty = Math.min(
-            Math.floor((daemonState.capital * 0.005) / riskPerShare),
-            Math.floor((daemonState.capital * 0.2) / sig.close)
+          const qty = Math.max(
+            1,
+            Math.min(25, Math.floor((daemonState.capital * 0.015) / riskPerShare))
           );
           if (qty < 1) continue;
           daemonState.positions.unshift({
@@ -3458,6 +3579,10 @@ async function startServer() {
             side: 'BUY',
             entry: sig.close,
             stop: sig.stop,
+            initialStop: sig.stop,
+            peakPrice: sig.close,
+            trailingStage: 'NONE',
+            trailingSlActive: false,
             target: sig.target,
             quantity: qty,
             status: 'OPEN',
@@ -3512,7 +3637,8 @@ async function startServer() {
           if (pt.status !== 'OPEN') return pt;
           const live = ticks[pt.symbol]?.price;
           if (!live || live <= 0) return pt;
-          const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
+          const tick = getInstrumentTickSize(live, 'GLOBAL');
+          const risk = getAnchorRisk(pt.entry, pt.stopLoss, pt.initialStopLoss, tick);
           const dir = pt.side === 'BUY' ? 1 : -1;
           const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
           const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
@@ -3855,11 +3981,11 @@ async function startServer() {
     }
   });
 
-  // --- Global Market Intelligence Multi-Asset Live Feed (11 Institutional Instruments) ---
+  // --- Global Market Intelligence Multi-Asset Live Feed (10 Non-Stock Institutional Instruments) ---
   interface GlobalInstrumentDef {
     symbol: string;
     name: string;
-    category: 'Cryptocurrency' | 'Forex' | 'Gold and Silver' | 'Global Indices' | 'US Equities';
+    category: 'Cryptocurrency' | 'Forex' | 'Gold and Silver' | 'Global Indices';
     is24x7: boolean;
     decimals: number;
     binanceFutures?: string;
@@ -3880,7 +4006,6 @@ async function startServer() {
     { symbol: 'USDJPY', name: 'USD / JPY', category: 'Forex', is24x7: false, decimals: 3, yahooSymbol: 'USDJPY=X', tvScan: { market: 'forex', ticker: 'FX:USDJPY' } },
     { symbol: 'US30', name: 'Dow Jones 30 Futures', category: 'Global Indices', is24x7: false, decimals: 2, yahooSymbol: 'YM=F', yahooFallback: '^DJI' },
     { symbol: 'DXY', name: 'US Dollar Index', category: 'Global Indices', is24x7: false, decimals: 3, yahooSymbol: 'DX-Y.NYB', tvScan: { market: 'cfd', ticker: 'TVC:DXY' } },
-    { symbol: 'NVDA', name: 'NVIDIA Corporation', category: 'US Equities', is24x7: false, decimals: 2, yahooSymbol: 'NVDA', tvScan: { market: 'america', ticker: 'NASDAQ:NVDA' } },
   ];
 
   interface GlobalCandleSnapshot {
@@ -4009,13 +4134,6 @@ async function startServer() {
       (utcDay === 0 && utcMin < 22 * 60);
     if (isWeekendClosed) {
       return { isOpen: false, sessionLabel: 'WEEKEND CLOSED' };
-    }
-    if (category === 'US Equities') {
-      const eqOpen = utcMin >= 14 * 60 + 30 && utcMin <= 21 * 60;
-      return {
-        isOpen: eqOpen,
-        sessionLabel: eqOpen ? 'NEW YORK EQUITY SESSION' : utcMin < 14 * 60 + 30 ? 'US PRE-MARKET' : 'US AFTER-HOURS',
-      };
     }
     if (utcMin >= 0 && utcMin < 7 * 60) return { isOpen: true, sessionLabel: 'ASIA / TOKYO SESSION' };
     if (utcMin >= 7 * 60 && utcMin < 12 * 60) return { isOpen: true, sessionLabel: 'LONDON SESSION' };
@@ -4451,6 +4569,10 @@ async function startServer() {
       const message = err instanceof Error ? err.message : String(err);
       res.status(500).json({ ok: false, error: message });
     }
+  });
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.status(200).json({ ok: true, status: 'UP', uptimeSec: Math.round(process.uptime()) });
   });
 
   // --- Vite Middleware (Dev) or Static Dist (Prod) ---

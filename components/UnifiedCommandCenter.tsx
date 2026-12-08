@@ -3,6 +3,9 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Bell,
+  Calendar,
+  ChevronLeft,
+  ChevronRight,
   Columns3,
   ExternalLink,
   Globe,
@@ -32,6 +35,7 @@ import {
   FusionScannerResult,
   GLOBAL_11_SYMBOL_SET,
   roundToTick,
+  TrailingStage,
 } from '../services/csifFusionEngine';
 import {
   analyzeMonthlyDailyCRT,
@@ -165,8 +169,8 @@ const MARKET_BUCKET_META: Record<
   { label: string; sub: string; currency: 'INR' | 'USD' }
 > = {
   INDIA_NSE: {
-    label: 'India NSE & BSE',
-    sub: 'Nifty, BankNifty, Indices & Stocks',
+    label: 'India NSE & BSE Indices',
+    sub: 'Nifty, BankNifty, Sensex & FinNifty',
     currency: 'INR',
   },
   CRYPTO: {
@@ -185,8 +189,8 @@ const MARKET_BUCKET_META: Record<
     currency: 'USD',
   },
   US_GLOBAL: {
-    label: 'US Equities & Global Indices',
-    sub: 'US30, DXY, NVDA',
+    label: 'Global Indices (US)',
+    sub: 'US30, DXY',
     currency: 'USD',
   },
 };
@@ -242,6 +246,8 @@ interface UnifiedTradeRow {
   openedAtMs: number;
   istDateKey: string;
   modelTag?: string;
+  trailingStage?: TrailingStage;
+  trailingSlActive?: boolean;
   onManage: () => void;
   onSquareOff?: () => void;
 }
@@ -294,6 +300,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   const [tradeStatusFilter, setTradeStatusFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [tradeRegionFilter, setTradeRegionFilter] = useState<'ALL' | 'INDIA' | 'GLOBAL' | MarketBucketKey>('ALL');
   const [pnlPeriodFilter, setPnlPeriodFilter] = useState<PnlPeriodFilter>('DAILY');
+  const [calendarMonth, setCalendarMonth] = useState<string>(() => getTodayIstDateKey().slice(0, 7));
+  const [calendarMarketFilter, setCalendarMarketFilter] = useState<'ALL' | MarketBucketKey>('ALL');
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState<string>(() => getTodayIstDateKey());
 
   // Live Global Feed & Ticks
   const [globalFeed, setGlobalFeed] = useState<GlobalFeedResponse | null>(null);
@@ -337,9 +346,13 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       side: 'BUY';
       entry: number;
       stop: number;
+      initialStop?: number;
+      peakPrice?: number;
+      trailingStage?: TrailingStage;
+      trailingSlActive?: boolean;
       target: number;
       quantity: number;
-      status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+      status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_SL_HIT' | 'SQUARED_OFF';
       exitPrice?: number;
       realizedPnl?: number;
       recordedAt: string;
@@ -407,7 +420,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   const fetchIndiaCoreCrt = useCallback(async () => {
     setIndiaCrtLoading(true);
     try {
-      const coreSymbols = INDIA_CRT_CORE_UNIVERSE.filter((u) => u.exchange !== 'COMMODITY').slice(0, 10);
+      const coreSymbols = INDIA_CRT_CORE_UNIVERSE.filter((u) => u.exchange === 'INDEX').slice(0, 10);
       const syms = coreSymbols.map((u) => u.symbol);
       const dRes = await fetchScannerCandles(syms, '1d', '6mo');
       const analyzed: MonthlyDailyCRTResult[] = [];
@@ -517,9 +530,13 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   useEffect(() => {
     if (!globalScan) return;
     let working = readJsonStorage<GlobalPaperTrade[]>('apex_global_paper_trades_v1', []);
+    const purgedNvda = working.some((t) => t.symbol === 'NVDA' || String(t.category) === 'US Equities');
+    if (purgedNvda) {
+      working = working.filter((t) => t.symbol !== 'NVDA' && String(t.category) !== 'US Equities');
+    }
     const { nextTrades, updated } = updatePaperTradesFromPrices(working, globalScan.watchlist);
     working = updated ? nextTrades : working;
-    let changed = updated;
+    let changed = updated || purgedNvda;
 
     const autoEnabled = (() => {
       try {
@@ -535,7 +552,14 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       const todayKey = new Date().toLocaleDateString('en-CA');
       const seenSyms = new Set<string>();
       const candidates = [...globalScan.top5Opportunities, ...globalScan.allDirectionSetups]
-        .filter((opp) => opp.classification === 'ENTRY_READY' && opp.isConfirmed && opp.isFreshLive && opp.price > 0)
+        .filter(
+          (opp) =>
+            opp.classification === 'ENTRY_READY' &&
+            opp.isConfirmed &&
+            opp.isFreshLive &&
+            opp.price > 0 &&
+            opp.symbol !== 'NVDA'
+        )
         .sort((a, b) => b.confluenceScore - a.confluenceScore);
 
       let keysAdded = false;
@@ -904,6 +928,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         openedAtMs: tsMs,
         istDateKey: getIstDateKeyFromMs(tsMs),
         modelTag: g.algorithmName,
+        trailingStage: g.trailingStage,
+        trailingSlActive: g.trailingSlActive,
         onManage: onOpenGlobalIntel,
         onSquareOff: isOpen ? () => squareOffUnifiedTrade('GLB', g.id, live, pnl) : undefined,
       });
@@ -948,6 +974,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         openedAtMs: tsMs,
         istDateKey: getIstDateKeyFromMs(tsMs),
         modelTag: `${c.pairLabel} · ${c.entryModel}${c.autoExecuted ? ' · AUTO' : ''}`,
+        trailingStage: c.trailingStage,
+        trailingSlActive: c.trailingSlActive,
         onManage: () => onOpenAlgos5('paper'),
         onSquareOff: isOpen ? () => squareOffUnifiedTrade('CSIF', c.id, live, pnl) : undefined,
       });
@@ -985,6 +1013,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         openedAtMs: tsMs,
         istDateKey: getIstDateKeyFromMs(tsMs),
         modelTag: `${dt.pairLabel} · ${dt.entryModel} · 24/7`,
+        trailingStage: dt.trailingStage,
+        trailingSlActive: dt.trailingSlActive,
         onManage: () => onOpenAlgos5('paper'),
         onSquareOff: isOpen ? () => squareOffUnifiedTrade('DMN_GLB', dt.id, live, pnl) : undefined,
       });
@@ -1022,6 +1052,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         openedAtMs: tsMs,
         istDateKey: getIstDateKeyFromMs(tsMs),
         modelTag: `${dp.strategyCode} · 24/7`,
+        trailingStage: dp.trailingStage,
+        trailingSlActive: dp.trailingSlActive,
         onManage: () => onOpenAlgos5('paper'),
         onSquareOff: isOpen ? () => squareOffUnifiedTrade('DMN_IND', dp.id, live, pnl) : undefined,
       });
@@ -1204,6 +1236,149 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     };
   }, [unifiedAllTrades]);
 
+  const pnlCalendarData = useMemo(() => {
+    const todayIst = pnlSummary.todayIst;
+    const [yrStr, moStr] = calendarMonth.split('-');
+    const year = Number(yrStr) || Number(todayIst.slice(0, 4));
+    const monthIdx = (Number(moStr) || 1) - 1;
+    const daysInMonth = new Date(Date.UTC(year, monthIdx + 1, 0)).getUTCDate();
+    const firstDow = new Date(Date.UTC(year, monthIdx, 1)).getUTCDay(); // 0=Sun..6=Sat
+    const leadingEmpty = firstDow === 0 ? 6 : firstDow - 1; // Mon-first grid
+
+    const dayBuckets = new Map<
+      string,
+      {
+        dateKey: string;
+        dayNum: number;
+        inrNet: number;
+        usdNet: number;
+        tradesCount: number;
+        wins: number;
+        losses: number;
+        openCount: number;
+        trades: UnifiedTradeRow[];
+      }
+    >();
+
+    for (const t of unifiedAllTrades) {
+      if (calendarMarketFilter !== 'ALL' && t.marketBucket !== calendarMarketFilter) continue;
+      const dateKey = t.isOpen ? todayIst : t.istDateKey;
+      if (!dateKey.startsWith(calendarMonth)) continue;
+      const dayNum = Number(dateKey.slice(8, 10));
+      let cell = dayBuckets.get(dateKey);
+      if (!cell) {
+        cell = {
+          dateKey,
+          dayNum,
+          inrNet: 0,
+          usdNet: 0,
+          tradesCount: 0,
+          wins: 0,
+          losses: 0,
+          openCount: 0,
+          trades: [],
+        };
+        dayBuckets.set(dateKey, cell);
+      }
+      cell.tradesCount += 1;
+      if (t.isOpen) cell.openCount += 1;
+      if (t.pnl > 0) cell.wins += 1;
+      else if (t.pnl < 0) cell.losses += 1;
+      if (t.currency === 'INR') cell.inrNet = Number((cell.inrNet + t.pnl).toFixed(2));
+      else cell.usdNet = Number((cell.usdNet + t.pnl).toFixed(2));
+      cell.trades.push(t);
+    }
+
+    const cells: Array<{
+      dateKey: string;
+      dayNum: number;
+      inrNet: number;
+      usdNet: number;
+      tradesCount: number;
+      wins: number;
+      losses: number;
+      openCount: number;
+      trades: UnifiedTradeRow[];
+    }> = [];
+
+    let monthInrNet = 0;
+    let monthUsdNet = 0;
+    let totalTrades = 0;
+    let greenDays = 0;
+    let redDays = 0;
+    let bestDayUsd = 0;
+    let bestDayDate = '';
+    let worstDayUsd = 0;
+    let worstDayDate = '';
+
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dateKey = `${calendarMonth}-${String(d).padStart(2, '0')}`;
+      const existing = dayBuckets.get(dateKey);
+      const cell = existing ?? {
+        dateKey,
+        dayNum: d,
+        inrNet: 0,
+        usdNet: 0,
+        tradesCount: 0,
+        wins: 0,
+        losses: 0,
+        openCount: 0,
+        trades: [],
+      };
+      cells.push(cell);
+      if (cell.tradesCount > 0) {
+        monthInrNet = Number((monthInrNet + cell.inrNet).toFixed(2));
+        monthUsdNet = Number((monthUsdNet + cell.usdNet).toFixed(2));
+        totalTrades += cell.tradesCount;
+        const compositeScore = cell.usdNet + cell.inrNet / 85;
+        if (compositeScore > 0) greenDays += 1;
+        else if (compositeScore < 0) redDays += 1;
+        if (!bestDayDate || compositeScore > bestDayUsd) {
+          bestDayUsd = compositeScore;
+          bestDayDate = dateKey;
+        }
+        if (!worstDayDate || compositeScore < worstDayUsd) {
+          worstDayUsd = compositeScore;
+          worstDayDate = dateKey;
+        }
+      }
+    }
+
+    const monthTitle = new Intl.DateTimeFormat('en-US', {
+      month: 'long',
+      year: 'numeric',
+      timeZone: 'UTC',
+    }).format(new Date(Date.UTC(year, monthIdx, 1)));
+
+    const selectedCell =
+      cells.find((c) => c.dateKey === selectedCalendarDate) ||
+      cells.find((c) => c.dateKey === todayIst) ||
+      cells[cells.length - 1];
+
+    return {
+      monthTitle,
+      leadingEmpty,
+      cells,
+      monthInrNet,
+      monthUsdNet,
+      totalTrades,
+      greenDays,
+      redDays,
+      bestDay: bestDayDate ? cells.find((c) => c.dateKey === bestDayDate) || null : null,
+      worstDay: worstDayDate ? cells.find((c) => c.dateKey === worstDayDate) || null : null,
+      selectedCell,
+    };
+  }, [unifiedAllTrades, calendarMonth, calendarMarketFilter, selectedCalendarDate, pnlSummary.todayIst]);
+
+  const shiftCalendarMonth = useCallback((delta: number) => {
+    const [y, m] = calendarMonth.split('-').map(Number);
+    const dt = new Date(Date.UTC(y || 2026, (m || 1) - 1 + delta, 1));
+    const nextYm = dt.toISOString().slice(0, 7);
+    setCalendarMonth(nextYm);
+    const todayYm = getTodayIstDateKey().slice(0, 7);
+    setSelectedCalendarDate(nextYm === todayYm ? getTodayIstDateKey() : `${nextYm}-01`);
+  }, [calendarMonth]);
+
   // Unified Alerts Feed across all 3 engines
   const unifiedAlerts = useMemo<UnifiedAlertRow[]>(() => {
     const alerts: UnifiedAlertRow[] = [];
@@ -1283,7 +1458,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
             <span>Terminal India ({marketHours.status})</span>
             <span aria-hidden="true">·</span>
-            <span>Global 11 ({globalFeed?.activeGlobalSession || 'Syncing'})</span>
+            <span>Global 10 ({globalFeed?.activeGlobalSession || 'Syncing'})</span>
             <span aria-hidden="true">·</span>
             <span>Algos 5.0 CSIF</span>
             <span aria-hidden="true">·</span>
@@ -1334,7 +1509,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
           >
             <Zap size={13} />
-            <span>Scan 5.0 Global 11</span>
+            <span>Scan 5.0 Global 10</span>
           </button>
         </div>
       </div>
@@ -1357,7 +1532,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             {indiaIndexTape.length + liveGlobalCount} Active
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            India {indiaIndexTape.length} indices · Global {liveGlobalCount}/11 live
+            India {indiaIndexTape.length} indices · Global {liveGlobalCount}/{globalInstrumentsList.length || 10} live
           </div>
         </div>
 
@@ -1409,7 +1584,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   document.getElementById('unified-positions-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                 }, 40);
               }}
-              title="Tap karke Global 11 trades dekhein"
+              title="Tap karke Global 10 trades dekhein"
               className={`text-sm sm:text-lg font-bold underline decoration-dotted underline-offset-4 hover:opacity-80 ${pnlSummary.globalNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
             >
               {pnlSummary.globalNet >= 0 ? '+' : ''}${pnlSummary.globalNet.toFixed(2)}
@@ -1440,6 +1615,14 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => document.getElementById('pnl-calendar-grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                className="px-2.5 py-1 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Calendar size={12} className="text-emerald-500" />
+                <span>P&amp;L Calendar</span>
+              </button>
               <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                 {(
                   [
@@ -1667,6 +1850,286 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
               </tfoot>
             </table>
           </div>
+
+          {/* Interactive Monthly IST P&L Calendar */}
+          <div id="pnl-calendar-grid" className="border-t border-slate-200 dark:border-slate-800 p-4 space-y-4">
+            <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-2">
+                  <Calendar size={15} className="text-emerald-500 shrink-0" />
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    IST P&amp;L Calendar — {pnlCalendarData.monthTitle}
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => shiftCalendarMonth(-1)}
+                    className="p-1.5 rounded-md border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 text-slate-600 dark:text-slate-300"
+                    title="Previous month"
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const today = getTodayIstDateKey();
+                      setCalendarMonth(today.slice(0, 7));
+                      setSelectedCalendarDate(today);
+                    }}
+                    className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    Today
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => shiftCalendarMonth(1)}
+                    className="p-1.5 rounded-md border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 text-slate-600 dark:text-slate-300"
+                    title="Next month"
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar max-w-full">
+                {(
+                  [
+                    ['ALL', 'All Markets'],
+                    ['INDIA_NSE', 'India NSE'],
+                    ['CRYPTO', 'Crypto'],
+                    ['METALS', 'Gold/Silver'],
+                    ['FOREX', 'Forex'],
+                    ['US_GLOBAL', 'US/Idx'],
+                  ] as Array<['ALL' | MarketBucketKey, string]>
+                ).map(([mKey, mLabel]) => (
+                  <button
+                    key={mKey}
+                    type="button"
+                    onClick={() => setCalendarMarketFilter(mKey)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      calendarMarketFilter === mKey
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {mLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Monthly Calendar Stats Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Month Net P&amp;L</div>
+                <div className="mt-0.5 font-mono tabular-nums font-bold flex flex-wrap gap-x-1.5">
+                  {(calendarMarketFilter === 'ALL' || calendarMarketFilter === 'INDIA_NSE') && (
+                    <span className={pnlCalendarData.monthInrNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                      {pnlCalendarData.monthInrNet >= 0 ? '+' : '-'}₹{Math.abs(pnlCalendarData.monthInrNet).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                    </span>
+                  )}
+                  {calendarMarketFilter === 'ALL' && <span className="text-slate-400">/</span>}
+                  {calendarMarketFilter !== 'INDIA_NSE' && (
+                    <span className={pnlCalendarData.monthUsdNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                      {pnlCalendarData.monthUsdNet >= 0 ? '+' : '-'}${Math.abs(pnlCalendarData.monthUsdNet).toFixed(2)}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Green vs Red Days</div>
+                <div className="mt-0.5 font-mono tabular-nums font-bold">
+                  <span className="text-emerald-600 dark:text-emerald-400">{pnlCalendarData.greenDays}G</span>
+                  <span className="text-slate-400 mx-1">/</span>
+                  <span className="text-rose-600 dark:text-rose-400">{pnlCalendarData.redDays}R</span>
+                  <span className="text-[11px] font-normal text-slate-500 ml-1.5">({pnlCalendarData.totalTrades}T)</span>
+                </div>
+              </div>
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Best Day</div>
+                <div className="mt-0.5 font-mono tabular-nums font-bold text-emerald-600 dark:text-emerald-400 truncate">
+                  {pnlCalendarData.bestDay
+                    ? `${pnlCalendarData.bestDay.dateKey.slice(5)} · ${
+                        pnlCalendarData.bestDay.usdNet !== 0
+                          ? `${pnlCalendarData.bestDay.usdNet >= 0 ? '+' : '-'}$${Math.abs(pnlCalendarData.bestDay.usdNet).toFixed(2)}`
+                          : ''
+                      }${
+                        pnlCalendarData.bestDay.inrNet !== 0
+                          ? ` ${pnlCalendarData.bestDay.inrNet >= 0 ? '+' : '-'}₹${Math.abs(pnlCalendarData.bestDay.inrNet).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                          : ''
+                      }`
+                    : '--'}
+                </div>
+              </div>
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Worst Day</div>
+                <div className="mt-0.5 font-mono tabular-nums font-bold text-rose-600 dark:text-rose-400 truncate">
+                  {pnlCalendarData.worstDay
+                    ? `${pnlCalendarData.worstDay.dateKey.slice(5)} · ${
+                        pnlCalendarData.worstDay.usdNet !== 0
+                          ? `${pnlCalendarData.worstDay.usdNet >= 0 ? '+' : '-'}$${Math.abs(pnlCalendarData.worstDay.usdNet).toFixed(2)}`
+                          : ''
+                      }${
+                        pnlCalendarData.worstDay.inrNet !== 0
+                          ? ` ${pnlCalendarData.worstDay.inrNet >= 0 ? '+' : '-'}₹${Math.abs(pnlCalendarData.worstDay.inrNet).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                          : ''
+                      }`
+                    : '--'}
+                </div>
+              </div>
+            </div>
+
+            {/* 7-Column Calendar Grid */}
+            <div className="overflow-x-auto">
+              <div className="min-w-[540px]">
+                <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                  {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((wd) => (
+                    <div key={wd} className="py-1">{wd}</div>
+                  ))}
+                </div>
+                <div className="grid grid-cols-7 gap-1.5">
+                  {Array.from({ length: pnlCalendarData.leadingEmpty }).map((_, i) => (
+                    <div key={`empty-${i}`} className="min-h-[68px] rounded-lg bg-slate-50/40 dark:bg-slate-900/20" />
+                  ))}
+                  {pnlCalendarData.cells.map((cell) => {
+                    const isToday = cell.dateKey === pnlSummary.todayIst;
+                    const isSelected = cell.dateKey === selectedCalendarDate;
+                    const composite = cell.usdNet + cell.inrNet / 85;
+                    const hasActivity = cell.tradesCount > 0;
+                    const isGreen = hasActivity && composite >= 0;
+                    const isRed = hasActivity && composite < 0;
+
+                    return (
+                      <button
+                        key={cell.dateKey}
+                        type="button"
+                        onClick={() => setSelectedCalendarDate(cell.dateKey)}
+                        className={`min-h-[68px] p-1.5 rounded-lg border text-left transition-all flex flex-col justify-between ${
+                          isSelected
+                            ? 'ring-2 ring-cyan-500 border-cyan-500'
+                            : isToday
+                            ? 'border-amber-500/60'
+                            : 'border-slate-200 dark:border-slate-800'
+                        } ${
+                          isGreen
+                            ? 'bg-emerald-500/10 hover:bg-emerald-500/15 dark:bg-emerald-500/15'
+                            : isRed
+                            ? 'bg-rose-500/10 hover:bg-rose-500/15 dark:bg-rose-500/15'
+                            : 'bg-slate-50/70 dark:bg-slate-900/40 hover:bg-slate-100 dark:hover:bg-slate-900/80'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <span className={`text-[11px] font-bold font-mono ${isToday ? 'text-amber-600 dark:text-amber-400' : 'text-slate-700 dark:text-slate-300'}`}>
+                            {cell.dayNum}
+                          </span>
+                          {hasActivity && (
+                            <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                              {cell.tradesCount}T
+                            </span>
+                          )}
+                        </div>
+                        {hasActivity ? (
+                          <div className="space-y-0.5 font-mono tabular-nums leading-tight">
+                            {cell.inrNet !== 0 && (
+                              <div className={`text-[10px] font-bold truncate ${cell.inrNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                                {cell.inrNet >= 0 ? '+' : '-'}₹{Math.abs(cell.inrNet).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                              </div>
+                            )}
+                            {cell.usdNet !== 0 && (
+                              <div className={`text-[10px] font-bold truncate ${cell.usdNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                                {cell.usdNet >= 0 ? '+' : '-'}${Math.abs(cell.usdNet).toFixed(1)}
+                              </div>
+                            )}
+                            {cell.inrNet === 0 && cell.usdNet === 0 && (
+                              <div className="text-[10px] text-slate-400">₹0 / $0</div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="text-[10px] text-slate-400/60 font-mono">—</div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Selected Calendar Date Drill-down */}
+            {pnlCalendarData.selectedCell && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="font-bold text-slate-900 dark:text-white">
+                    {pnlCalendarData.selectedCell.dateKey} ({pnlCalendarData.selectedCell.tradesCount} Trades · {pnlCalendarData.selectedCell.wins}W / {pnlCalendarData.selectedCell.losses}L)
+                  </div>
+                  <div className="font-mono tabular-nums font-bold flex items-center gap-2">
+                    {pnlCalendarData.selectedCell.inrNet !== 0 && (
+                      <span className={pnlCalendarData.selectedCell.inrNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                        India: {pnlCalendarData.selectedCell.inrNet >= 0 ? '+' : '-'}₹{Math.abs(pnlCalendarData.selectedCell.inrNet).toLocaleString('en-IN', { maximumFractionDigits: 2 })}
+                      </span>
+                    )}
+                    {pnlCalendarData.selectedCell.usdNet !== 0 && (
+                      <span className={pnlCalendarData.selectedCell.usdNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                        Global: {pnlCalendarData.selectedCell.usdNet >= 0 ? '+' : '-'}${Math.abs(pnlCalendarData.selectedCell.usdNet).toFixed(2)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {pnlCalendarData.selectedCell.trades.length === 0 ? (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Is date ko is filter me koi trade nahi liya gaya hai.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[210px] overflow-y-auto">
+                    <table className="w-full text-left border-collapse text-[11px]">
+                      <thead>
+                        <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                          <th className="py-1.5 pr-3">Symbol / Market</th>
+                          <th className="py-1.5 px-2">Side</th>
+                          <th className="py-1.5 px-2 text-right">Entry → Exit/LTP</th>
+                          <th className="py-1.5 px-2 text-right">SL / Trail</th>
+                          <th className="py-1.5 px-2 text-right">P&amp;L</th>
+                          <th className="py-1.5 pl-2 text-right">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70 font-mono tabular-nums">
+                        {pnlCalendarData.selectedCell.trades.map((tr) => (
+                          <tr key={`cal-${tr.id}`}>
+                            <td className="py-1.5 pr-3 font-sans">
+                              <span className="font-bold text-slate-900 dark:text-white">{tr.symbol}</span>
+                              <span className="ml-1.5 text-slate-500">{MARKET_BUCKET_META[tr.marketBucket].label}</span>
+                            </td>
+                            <td className={`py-1.5 px-2 font-semibold ${tr.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                              {tr.side}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-slate-700 dark:text-slate-300">
+                              {tr.formattedEntry} → {tr.formattedLive}
+                            </td>
+                            <td className="py-1.5 px-2 text-right">
+                              {tr.sl > 0 ? (
+                                <span className={tr.trailingSlActive ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-500'}>
+                                  {tr.currency === 'INR' ? formatInr(tr.sl) : formatAssetPrice(tr.sl, tr.symbol, 'GLOBAL')}
+                                  {tr.trailingSlActive ? ` (${tr.trailingStage})` : ''}
+                                </span>
+                              ) : '--'}
+                            </td>
+                            <td className={`py-1.5 px-2 text-right font-bold ${tr.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                              {tr.formattedPnl}
+                            </td>
+                            <td className="py-1.5 pl-2 text-right font-sans">
+                              <span className={tr.isOpen ? 'text-cyan-600 dark:text-cyan-400 font-semibold' : tr.status === 'TRAIL_SL_HIT' || tr.status.includes('TARGET') || tr.status === 'T2_3R_HIT' ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-500'}>
+                                {tr.status.replace(/_/g, ' ')}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </section>
       )}
 
@@ -1776,10 +2239,10 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
                     <Globe size={14} className="text-indigo-500 shrink-0" />
-                    <span className="truncate">2. Global 11 Intelligence</span>
+                    <span className="truncate">2. Global 10 Intelligence</span>
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {liveGlobalCount}/11 Live · {globalFeed?.activeGlobalSession || 'Connecting'}
+                    {liveGlobalCount}/{globalInstrumentsList.length || 10} Live · {globalFeed?.activeGlobalSession || 'Connecting'}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -1888,7 +2351,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                       onClick={() => onOpenAlgos5('global', 'global')}
                       className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-500"
                     >
-                      Run 5.0 Global 11 Scan
+                      Run 5.0 Global 10 Scan
                     </button>
                   </div>
                 ) : (
@@ -1926,7 +2389,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   5.0 India Scanner
                 </button>
                 <button onClick={() => onOpenAlgos5('global', 'global')} className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium">
-                  5.0 Global 11
+                  5.0 Global 10
                 </button>
                 <button onClick={() => onOpenAlgos5('paper')} className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium">
                   5.0 Paper Book
@@ -1952,7 +2415,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Global 11 (24/7) aur India (NSE/MCX) ke sabhi chalte (OPEN) aur cut chuke (SL/Target/Closed) trades
+                    Global 10 (24/7) aur India (NSE Indices/MCX) ke sabhi chalte (OPEN) aur cut chuke (SL/Target/Closed) trades
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
@@ -2014,7 +2477,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
               {filteredBookTrades.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                  Is filter me abhi koi position nahi hai. Global 11 (24/7) ya India setup confirm hote hi trade automatically yahan aa jayega.
+                  Is filter me abhi koi position nahi hai. Global 10 (24/7) ya India Index setup confirm hote hi trade automatically yahan aa jayega.
                 </div>
               ) : (
                 <div className="overflow-x-auto max-h-[360px] overflow-y-auto">
@@ -2041,15 +2504,30 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                           <td className="py-2 px-3 whitespace-nowrap">
                             <div className="font-bold text-slate-900 dark:text-white">{t.symbol}</div>
                             <div className="text-[10px] font-mono text-slate-400">
-                              Qty {t.qty}{t.sl > 0 ? ` · SL ${t.currency === 'INR' ? formatInr(t.sl) : formatAssetPrice(t.sl, t.symbol, 'GLOBAL')}` : ''}
+                              Qty {t.qty}
+                              {t.sl > 0 ? (
+                                <>
+                                  {' · '}
+                                  <span className={t.trailingSlActive ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
+                                    {t.trailingSlActive ? `TSL(${t.trailingStage}) ` : 'SL '}
+                                    {t.currency === 'INR' ? formatInr(t.sl) : formatAssetPrice(t.sl, t.symbol, 'GLOBAL')}
+                                  </span>
+                                </>
+                              ) : ''}
                             </div>
                           </td>
                           <td className={`py-2 px-3 font-semibold whitespace-nowrap ${t.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                             {t.side}
                           </td>
                           <td className="py-2 px-3 whitespace-nowrap">
-                            <span className={`font-semibold text-[11px] ${t.isOpen ? 'text-cyan-600 dark:text-cyan-400' : 'text-slate-500 dark:text-slate-400'}`}>
-                              {t.isOpen ? 'OPEN' : `CUT (${t.status})`}
+                            <span className={`font-semibold text-[11px] ${
+                              t.isOpen
+                                ? 'text-cyan-600 dark:text-cyan-400'
+                                : t.status === 'TRAIL_SL_HIT' || t.status === 'T2_3R_HIT' || t.status.startsWith('TARGET')
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}>
+                              {t.isOpen ? 'OPEN' : `CUT (${t.status.replace(/_/g, ' ')})`}
                             </span>
                           </td>
                           <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">{t.formattedEntry}</td>
@@ -2162,9 +2640,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             <div className="xl:col-span-7 min-w-0 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-3 sm:p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div className="min-w-0">
-                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Global 11 Live Matrix</h2>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Global 10 Live Matrix</h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {liveGlobalCount}/11 Live WebSocket &amp; 2s Ticks · {globalFeed?.activeGlobalSession || 'Connecting'}
+                    {liveGlobalCount}/{globalInstrumentsList.length || 10} Live WebSocket &amp; 2s Ticks · {globalFeed?.activeGlobalSession || 'Connecting'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 shrink-0">

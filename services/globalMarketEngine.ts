@@ -2,8 +2,7 @@ export type GlobalAssetCategory =
   | 'Cryptocurrency'
   | 'Forex'
   | 'Gold and Silver'
-  | 'Global Indices'
-  | 'US Equities';
+  | 'Global Indices';
 
 export type TradeDirection = 'LONG' | 'SHORT';
 
@@ -198,7 +197,11 @@ export interface GlobalPaperTrade {
   riskUsd: number;
   unrealizedPnlUsd: number;
   realizedPnlUsd: number;
-  status: 'OPEN' | 'TARGET_1_HIT' | 'TARGET_2_HIT' | 'TARGET_3_HIT' | 'SL_HIT' | 'CLOSED_MANUAL';
+  initialStopLoss?: number;
+  peakPrice?: number;
+  trailingStage?: 'NONE' | 'BREAKEVEN' | 'TRAILING' | 'RUNNER';
+  trailingSlActive?: boolean;
+  status: 'OPEN' | 'TARGET_1_HIT' | 'TARGET_2_HIT' | 'TARGET_3_HIT' | 'SL_HIT' | 'TRAIL_SL_HIT' | 'CLOSED_MANUAL';
   openedAtMs: number;
   openedAtLabel: string;
   closedAtMs?: number;
@@ -750,15 +753,16 @@ function evaluateInstrumentDirection(
       : `Price breached stop invalidation level (${stopLoss})`;
   } else if (hasCoreTrigger && hasZone && alignedCount >= 2 && discountPremiumOk && insideOrTouchingEntryZone) {
     classification = 'ENTRY_READY';
-  } else if (hasCoreTrigger && hasZone && (discountPremiumOk || (crtConfirmed && mssConfirmed))) {
+  } else if (hasCoreTrigger && hasZone && alignedCount >= 1 && (discountPremiumOk || (crtConfirmed && mssConfirmed))) {
     classification = 'WAITING_FOR_RETEST';
   } else {
     classification = 'DEVELOPING_SETUP';
   }
 
-  // Confirmed Setup Gate: NEVER rank unconfirmed above confirmed purely by score
+  // Confirmed Setup Gate: NEVER rank unconfirmed or 0-MTF-alignment counter-trend setup above confirmed
   const isConfirmed =
     (classification === 'ENTRY_READY' || classification === 'WAITING_FOR_RETEST') &&
+    alignedCount >= 1 &&
     (crtConfirmed || liquiditySweepConfirmed) &&
     (mssConfirmed || bosConfirmed) &&
     hasZone;
@@ -944,7 +948,6 @@ export function scanAndRankGlobalMarkets(feed: GlobalFeedResponse): {
     { cat: 'Forex', label: 'Forex Market Strength' },
     { cat: 'Gold and Silver', label: 'Gold / Silver Strength' },
     { cat: 'Global Indices', label: 'Global Index Strength' },
-    { cat: 'US Equities', label: 'US Stock Strength' },
   ];
 
   const marketStrength: CategoryStrengthItem[] = CATEGORIES.map(({ cat, label }) => {
@@ -1094,37 +1097,107 @@ export function updatePaperTradesFromPrices(
     if (!w || !w.isFreshLive || w.price <= 0) return t;
 
     const livePrice = w.price;
-    const pnlPerUnit = t.direction === 'LONG' ? livePrice - t.entryPrice : t.entryPrice - livePrice;
+    const isLong = t.direction === 'LONG';
+    const dir = isLong ? 1 : -1;
+    const initialSl = t.initialStopLoss && t.initialStopLoss > 0 ? t.initialStopLoss : t.stopLoss;
+    const step = Math.pow(10, -(t.decimals || 2));
+    const baseRisk = Math.max(step, Math.abs(t.entryPrice - initialSl));
+    const prevPeak = t.peakPrice && t.peakPrice > 0 ? t.peakPrice : t.entryPrice;
+    const nextPeak = isLong ? Math.max(prevPeak, livePrice) : Math.min(prevPeak, livePrice);
+    const peakProfit = (nextPeak - t.entryPrice) * dir;
+    const peakR = peakProfit / baseRisk;
+
+    let rawCandidate = t.stopLoss;
+    if (peakR >= 2.2) {
+      rawCandidate = t.entryPrice + dir * peakProfit * 0.72;
+    } else if (peakR >= 1.35) {
+      rawCandidate = t.entryPrice + dir * peakProfit * 0.5;
+    } else if (peakR >= 0.75) {
+      rawCandidate = t.entryPrice + dir * baseRisk * 0.12;
+    }
+    const roundedCand = Number(rawCandidate.toFixed(t.decimals || 2));
+    const nextSl = isLong ? Math.max(t.stopLoss, roundedCand) : Math.min(t.stopLoss, roundedCand);
+    const lockedR = ((nextSl - t.entryPrice) * dir) / baseRisk;
+    const trailingStage: 'NONE' | 'BREAKEVEN' | 'TRAILING' | 'RUNNER' =
+      lockedR >= 1.2 ? 'RUNNER' : lockedR >= 0.35 ? 'TRAILING' : lockedR >= 0.05 ? 'BREAKEVEN' : 'NONE';
+    const trailingSlActive = trailingStage !== 'NONE';
+
+    const pnlPerUnit = (livePrice - t.entryPrice) * dir;
     const mtmUsd = Number((pnlPerUnit * t.units).toFixed(2));
 
-    const hitSl = t.direction === 'LONG' ? livePrice <= t.stopLoss : livePrice >= t.stopLoss;
-    const hitT3 = t.direction === 'LONG' ? livePrice >= t.target3 : livePrice <= t.target3;
-    const hitT2 = t.direction === 'LONG' ? livePrice >= t.target2 : livePrice <= t.target2;
-    const hitT1 = t.direction === 'LONG' ? livePrice >= t.target1 : livePrice <= t.target1;
+    const hitSl = isLong ? livePrice <= nextSl : livePrice >= nextSl;
+    const hitT3 = isLong ? livePrice >= t.target3 : livePrice <= t.target3;
+    const hitT2 = isLong ? livePrice >= t.target2 : livePrice <= t.target2;
 
     if (hitSl) {
       updated = true;
-      const realized = Number((((t.direction === 'LONG' ? t.stopLoss - t.entryPrice : t.entryPrice - t.stopLoss)) * t.units).toFixed(2));
-      return { ...t, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: realized, status: 'SL_HIT' as const, closedAtMs: now };
+      const realized = Number((((nextSl - t.entryPrice) * dir) * t.units).toFixed(2));
+      const exitStatus = realized > 0 && trailingSlActive ? ('TRAIL_SL_HIT' as const) : ('SL_HIT' as const);
+      return {
+        ...t,
+        currentPrice: livePrice,
+        initialStopLoss: initialSl,
+        peakPrice: nextPeak,
+        stopLoss: nextSl,
+        trailingStage,
+        trailingSlActive,
+        unrealizedPnlUsd: 0,
+        realizedPnlUsd: realized,
+        status: exitStatus,
+        closedAtMs: now,
+      };
     }
     if (hitT3) {
       updated = true;
-      const realized = Number((((t.direction === 'LONG' ? t.target3 - t.entryPrice : t.entryPrice - t.target3)) * t.units).toFixed(2));
-      return { ...t, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: realized, status: 'TARGET_3_HIT' as const, closedAtMs: now };
+      const realized = Number((((t.target3 - t.entryPrice) * dir) * t.units).toFixed(2));
+      return {
+        ...t,
+        currentPrice: livePrice,
+        initialStopLoss: initialSl,
+        peakPrice: nextPeak,
+        stopLoss: nextSl,
+        trailingStage,
+        trailingSlActive,
+        unrealizedPnlUsd: 0,
+        realizedPnlUsd: realized,
+        status: 'TARGET_3_HIT' as const,
+        closedAtMs: now,
+      };
     }
     if (hitT2) {
       updated = true;
-      const realized = Number((((t.direction === 'LONG' ? t.target2 - t.entryPrice : t.entryPrice - t.target2)) * t.units).toFixed(2));
-      return { ...t, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: realized, status: 'TARGET_2_HIT' as const, closedAtMs: now };
+      const realized = Number((((t.target2 - t.entryPrice) * dir) * t.units).toFixed(2));
+      return {
+        ...t,
+        currentPrice: livePrice,
+        initialStopLoss: initialSl,
+        peakPrice: nextPeak,
+        stopLoss: nextSl,
+        trailingStage,
+        trailingSlActive,
+        unrealizedPnlUsd: 0,
+        realizedPnlUsd: realized,
+        status: 'TARGET_2_HIT' as const,
+        closedAtMs: now,
+      };
     }
-    if (hitT1) {
+    if (
+      livePrice !== t.currentPrice ||
+      mtmUsd !== t.unrealizedPnlUsd ||
+      nextSl !== t.stopLoss ||
+      nextPeak !== t.peakPrice
+    ) {
       updated = true;
-      const realized = Number((((t.direction === 'LONG' ? t.target1 - t.entryPrice : t.entryPrice - t.target1)) * t.units).toFixed(2));
-      return { ...t, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: realized, status: 'TARGET_1_HIT' as const, closedAtMs: now };
-    }
-    if (livePrice !== t.currentPrice || mtmUsd !== t.unrealizedPnlUsd) {
-      updated = true;
-      return { ...t, currentPrice: livePrice, unrealizedPnlUsd: mtmUsd };
+      return {
+        ...t,
+        currentPrice: livePrice,
+        initialStopLoss: initialSl,
+        peakPrice: nextPeak,
+        stopLoss: nextSl,
+        trailingStage,
+        trailingSlActive,
+        unrealizedPnlUsd: mtmUsd,
+      };
     }
     return t;
   });

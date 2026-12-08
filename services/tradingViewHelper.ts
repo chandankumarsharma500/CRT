@@ -52,7 +52,6 @@ const YAHOO_TO_TV_SYMBOL_MAP: Record<string, string> = {
   DXY: 'TVC:DXY',
   NZDUSD: 'FX:NZDUSD',
   USDJPY: 'FX:USDJPY',
-  NVDA: 'NASDAQ:NVDA',
 };
 
 export function toTradingViewSymbol(yahooSymbol: string, exchangeHint?: string): string {

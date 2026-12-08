@@ -1,4 +1,4 @@
-import { ScannerBar, UniverseItem, NSE_UNIVERSE, BSE_UNIVERSE } from './scanner5Service';
+import { type ScannerBar, type UniverseItem, NSE_UNIVERSE, BSE_UNIVERSE } from './scanner5Service.ts';
 
 export type MtfPairId =
   | 'MONTHLY_DAILY'
@@ -158,7 +158,6 @@ export const GLOBAL_11_UNIVERSE: UniverseItem[] = [
   { symbol: 'DXY', shortCode: 'DXY', name: 'US Dollar Index', sector: 'Global Indices', exchange: 'GLOBAL' },
   { symbol: 'NZDUSD', shortCode: 'NZDUSD', name: 'New Zealand Dollar / USD', sector: 'Forex', exchange: 'GLOBAL' },
   { symbol: 'USDJPY', shortCode: 'USDJPY', name: 'USD / Japanese Yen', sector: 'Forex', exchange: 'GLOBAL' },
-  { symbol: 'NVDA', shortCode: 'NVDA', name: 'NVIDIA Corporation', sector: 'US Equities', exchange: 'GLOBAL' },
 ];
 
 export const GLOBAL_11_SYMBOL_SET = new Set<string>(GLOBAL_11_UNIVERSE.map((u) => u.symbol));
@@ -284,6 +283,7 @@ export interface FusionScannerResult {
   direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
   status: FusionSetupStatus;
   rejectionReason?: string;
+  expiredReason?: string;
   entryModelMatched: CoreEntryZoneModel | 'NONE';
   // Layer 1 – CRT M1, M2, M3 Engine
   m1High: number | null;
@@ -413,6 +413,8 @@ export interface FusionBacktestTrade {
   rMultiple: number;
 }
 
+export type TrailingStage = 'NONE' | 'BREAKEVEN' | 'TRAILING' | 'RUNNER';
+
 export interface FusionPaperTrade {
   id: string;
   symbol: string;
@@ -423,17 +425,258 @@ export interface FusionPaperTrade {
   entryModel: CoreEntryZoneModel;
   entry: number;
   stopLoss: number;
+  initialStopLoss?: number;
+  peakPrice?: number;
+  trailingStage?: TrailingStage;
+  trailingSlActive?: boolean;
   target1_2R: number;
   target2_3R: number;
   quantity: number;
   ltp: number;
-  status: 'OPEN' | 'T1_2R_HIT' | 'T2_3R_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+  status: 'OPEN' | 'T1_2R_HIT' | 'T2_3R_HIT' | 'SL_HIT' | 'TRAIL_SL_HIT' | 'SQUARED_OFF';
   realizedPnl: number;
   rMultiple: number;
   openedAt: string;
   closedAt?: string;
   autoExecuted?: boolean;
   signalKey?: string;
+}
+
+export function computeSmartTrailingSl(params: {
+  side: 'BUY' | 'SELL';
+  entry: number;
+  currentSl: number;
+  initialSl?: number;
+  peakPrice?: number;
+  live: number;
+  tickSize: number;
+}): {
+  initialSl: number;
+  peakPrice: number;
+  nextSl: number;
+  trailingStage: TrailingStage;
+  trailingSlActive: boolean;
+  baseRisk: number;
+} {
+  const { side, entry, currentSl, live, tickSize } = params;
+  const initialSl = params.initialSl && params.initialSl > 0 ? params.initialSl : currentSl;
+  const baseRisk = Math.max(tickSize, Math.abs(entry - initialSl));
+  const prevPeak = params.peakPrice && params.peakPrice > 0 ? params.peakPrice : entry;
+  const nextPeak = side === 'BUY' ? Math.max(prevPeak, live) : Math.min(prevPeak, live);
+  const peakProfit = side === 'BUY' ? nextPeak - entry : entry - nextPeak;
+  const peakR = peakProfit / baseRisk;
+
+  let rawCandidate = currentSl;
+  if (peakR >= 2.2) {
+    // Stage 3: Runner Lock — lock 72% of peak move (>= +1.58R guaranteed) while chasing 3R
+    rawCandidate = side === 'BUY' ? entry + peakProfit * 0.72 : entry - peakProfit * 0.72;
+  } else if (peakR >= 1.35) {
+    // Stage 2: Active Trend Trail — lock 50% of peak move (>= +0.67R guaranteed)
+    rawCandidate = side === 'BUY' ? entry + peakProfit * 0.5 : entry - peakProfit * 0.5;
+  } else if (peakR >= 0.75) {
+    // Stage 1: Breakeven + Cushion — shield trade from -1R reversal once +0.75R reached
+    rawCandidate = side === 'BUY' ? entry + baseRisk * 0.12 : entry - baseRisk * 0.12;
+  }
+
+  const roundedCandidate = roundToTick(rawCandidate, tickSize);
+  const nextSl =
+    side === 'BUY'
+      ? Math.max(currentSl, roundedCandidate)
+      : Math.min(currentSl, roundedCandidate);
+
+  const lockedR = ((nextSl - entry) * (side === 'BUY' ? 1 : -1)) / baseRisk;
+  const trailingStage: TrailingStage =
+    lockedR >= 1.2
+      ? 'RUNNER'
+      : lockedR >= 0.35
+      ? 'TRAILING'
+      : lockedR >= 0.05
+      ? 'BREAKEVEN'
+      : 'NONE';
+
+  return {
+    initialSl,
+    peakPrice: nextPeak,
+    nextSl,
+    trailingStage,
+    trailingSlActive: trailingStage !== 'NONE',
+    baseRisk,
+  };
+}
+
+export function evaluateFusionTradeTick(
+  pt: FusionPaperTrade,
+  live: number,
+  nowLabel?: string
+): { trade: FusionPaperTrade; changed: boolean; closedReason?: string } {
+  if (pt.status !== 'OPEN' || !Number.isFinite(live) || live <= 0) {
+    return { trade: pt, changed: false };
+  }
+  const isGlob = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
+  const tickSize = getInstrumentTickSize(live, isGlob ? 'GLOBAL' : 'NSE');
+  const dir = pt.side === 'BUY' ? 1 : -1;
+
+  const trail = computeSmartTrailingSl({
+    side: pt.side,
+    entry: pt.entry,
+    currentSl: pt.stopLoss,
+    initialSl: pt.initialStopLoss,
+    peakPrice: pt.peakPrice,
+    live,
+    tickSize,
+  });
+
+  const closeTime = nowLabel || new Date().toLocaleTimeString('en-IN', { hour12: false });
+  const hitSl = pt.side === 'BUY' ? live <= trail.nextSl : live >= trail.nextSl;
+  if (hitSl) {
+    const exitPx = trail.nextSl;
+    const realized = Number(((exitPx - pt.entry) * dir * pt.quantity).toFixed(2));
+    const rMult = Number((((exitPx - pt.entry) * dir) / trail.baseRisk).toFixed(2));
+    const isProfitTrail = realized > 0 && trail.trailingSlActive;
+    const status = isProfitTrail ? ('TRAIL_SL_HIT' as const) : ('SL_HIT' as const);
+    return {
+      changed: true,
+      closedReason: status,
+      trade: {
+        ...pt,
+        ltp: live,
+        initialStopLoss: trail.initialSl,
+        peakPrice: trail.peakPrice,
+        stopLoss: trail.nextSl,
+        trailingStage: trail.trailingStage,
+        trailingSlActive: trail.trailingSlActive,
+        status,
+        realizedPnl: realized,
+        rMultiple: rMult,
+        closedAt: closeTime,
+      },
+    };
+  }
+
+  const hitT2 = pt.side === 'BUY' ? live >= pt.target2_3R : live <= pt.target2_3R;
+  if (hitT2) {
+    const realized = Number(((pt.target2_3R - pt.entry) * dir * pt.quantity).toFixed(2));
+    const rMult = Number((((pt.target2_3R - pt.entry) * dir) / trail.baseRisk).toFixed(2));
+    return {
+      changed: true,
+      closedReason: 'T2_3R_HIT',
+      trade: {
+        ...pt,
+        ltp: live,
+        initialStopLoss: trail.initialSl,
+        peakPrice: trail.peakPrice,
+        stopLoss: trail.nextSl,
+        trailingStage: trail.trailingStage,
+        trailingSlActive: trail.trailingSlActive,
+        status: 'T2_3R_HIT' as const,
+        realizedPnl: realized,
+        rMultiple: rMult,
+        closedAt: closeTime,
+      },
+    };
+  }
+
+  const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
+  const rMult = Number((((live - pt.entry) * dir) / trail.baseRisk).toFixed(2));
+  const changed =
+    live !== pt.ltp ||
+    pnl !== pt.realizedPnl ||
+    trail.nextSl !== pt.stopLoss ||
+    trail.peakPrice !== pt.peakPrice ||
+    trail.trailingStage !== pt.trailingStage;
+
+  return {
+    changed,
+    trade: {
+      ...pt,
+      ltp: live,
+      initialStopLoss: trail.initialSl,
+      peakPrice: trail.peakPrice,
+      stopLoss: trail.nextSl,
+      trailingStage: trail.trailingStage,
+      trailingSlActive: trail.trailingSlActive,
+      realizedPnl: pnl,
+      rMultiple: rMult,
+    },
+  };
+}
+
+export function getCorrelationGroup(symbol: string): string {
+  const clean = symbol.trim().toUpperCase();
+  if (clean === 'XAUUSDT.P' || clean === 'XAUTUSD.P' || clean === 'GC=F') return 'GOLD_SPOT';
+  if (clean === 'XAGUSD' || clean === 'SI=F') return 'SILVER_SPOT';
+  return clean;
+}
+
+export function getAnchorRisk(
+  entry: number,
+  stopLoss: number,
+  initialStopLoss?: number,
+  tickSize = 0.01
+): number {
+  const anchorSl = initialStopLoss && initialStopLoss > 0 ? initialStopLoss : stopLoss;
+  return Math.max(tickSize, Math.abs(entry - anchorSl));
+}
+
+export function isSetupFreshForExecution(
+  setup: FusionScannerResult,
+  livePrice?: number
+): { valid: boolean; reason?: string; liveEntry: number } {
+  const plannedRaw = setup.confirmedEntry ?? setup.plannedEntry;
+  const sl = setup.stopLoss;
+  const t1 = setup.target1_2R;
+  const t2 = setup.target2_3R;
+  if (
+    (setup.status !== 'BUY' && setup.status !== 'SELL') ||
+    !plannedRaw ||
+    !sl ||
+    !t1 ||
+    !t2
+  ) {
+    return { valid: false, reason: 'Setup not confirmed or missing SL/Targets', liveEntry: 0 };
+  }
+
+  const rawLive = livePrice && livePrice > 0 ? livePrice : setup.ltp;
+  if (!rawLive || !Number.isFinite(rawLive) || rawLive <= 0) {
+    return { valid: false, reason: 'Missing live LTP', liveEntry: 0 };
+  }
+  const liveEntry = roundToTick(rawLive, setup.tickSize);
+  const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+
+  if ((side === 'BUY' && liveEntry <= sl) || (side === 'SELL' && liveEntry >= sl)) {
+    return { valid: false, reason: 'Live price already breached Stop Loss', liveEntry };
+  }
+  if ((side === 'BUY' && liveEntry >= t1) || (side === 'SELL' && liveEntry <= t1)) {
+    return { valid: false, reason: 'Live price already reached 2R Target 1', liveEntry };
+  }
+
+  const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
+  if (Math.abs(liveEntry - plannedRaw) > plannedRisk * 1.15) {
+    return { valid: false, reason: 'Price drifted >1.15R from confirmed entry', liveEntry };
+  }
+
+  if (setup.confirmCandleTime) {
+    const confirmTs = Date.parse(setup.confirmCandleTime);
+    if (Number.isFinite(confirmTs)) {
+      const maxAgeMs =
+        setup.pairId === '4H_5M' || setup.pairId === '1H_5M'
+          ? 90 * 60_000
+          : setup.pairId === 'DAILY_30M'
+          ? 4 * 3600_000
+          : setup.pairId === 'WEEKLY_4H'
+          ? 24 * 3600_000
+          : 72 * 3600_000;
+      if (Date.now() - confirmTs > maxAgeMs) {
+        return { valid: false, reason: `Stale confirm candle (${setup.confirmCandleTime})`, liveEntry };
+      }
+    }
+  }
+
+  if (setup.expiredReason && Math.abs(liveEntry - plannedRaw) > plannedRisk * 0.65) {
+    return { valid: false, reason: setup.expiredReason, liveEntry };
+  }
+
+  return { valid: true, liveEntry };
 }
 
 export function getInstrumentTickSize(price: number, exchange: string): number {
@@ -462,9 +705,7 @@ export function roundToTick(value: number, tickSize: number): number {
 
 export function getUniverseItems(universe: FusionUniverseKey): UniverseItem[] {
   if (universe === 'GLOBAL_11') return GLOBAL_11_UNIVERSE;
-  if (universe === 'ALL_INDEX') return ALL_41_INDIA_INDICES;
-  if (universe === 'STOCKS_BSE') return BSE_UNIVERSE;
-  return EXTENDED_NSE_STOCKS;
+  return ALL_41_INDIA_INDICES;
 }
 
 export function getSetupTier(score: number): SetupTier {
@@ -2054,6 +2295,7 @@ export function analyzeSingleSymbolPair(
   enriched.entryModelMatched = entryEval.matchedModel;
   enriched.retestConfirmed = entryEval.retestConfirmed;
   enriched.confirmCandleTime = entryEval.confirmCandleTime;
+  enriched.expiredReason = entryEval.expiredReason;
 
   const applyScore = (activeZoneFormed: boolean, retestFlag: boolean) => {
     const scored = computeScoreBreakdown({

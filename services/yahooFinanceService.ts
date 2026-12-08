@@ -33,11 +33,6 @@ export const YAHOO_SYMBOLS: Record<string, { symbol: string; name: string; baseP
   'nifty_fmcg': { symbol: '^CNXFMCG', name: 'NIFTY FMCG', basePrice: 48535.70, tickRange: 9.0 },
   'nifty_pharma': { symbol: '^CNXPHARMA', name: 'NIFTY PHARMA', basePrice: 28386.90, tickRange: 8.0 },
   'nifty_metal': { symbol: '^CNXMETAL', name: 'NIFTY METAL', basePrice: 12271.10, tickRange: 5.0 },
-  'reliance': { symbol: 'RELIANCE.NS', name: 'Reliance Industries', basePrice: 1381.30, tickRange: 1.0 },
-  'hdfc_bank': { symbol: 'HDFCBANK.NS', name: 'HDFC Bank', basePrice: 847.90, tickRange: 0.6 },
-  'icici_bank': { symbol: 'ICICIBANK.NS', name: 'ICICI Bank', basePrice: 1644.60, tickRange: 0.8 },
-  'tcs': { symbol: 'TCS.NS', name: 'Tata Consultancy', basePrice: 2515.00, tickRange: 1.5 },
-  'infy': { symbol: 'INFY.NS', name: 'Infosys', basePrice: 1132.70, tickRange: 0.9 },
   'crude': { symbol: 'CL=F', name: 'CRUDE OIL', basePrice: 80.55, tickRange: 0.08 },
   'gold': { symbol: 'GC=F', name: 'GOLD', basePrice: 3521.83, tickRange: 1.5 }
 };
@@ -50,11 +45,6 @@ const TV_INDIA_REVERSE_MAP: Record<string, string> = {
   'BSE:SENSEX': 'sensex',
   'NSE:NIFTYJR': 'next_50',
   'NSE:CNXIT': 'nifty_it',
-  'NSE:RELIANCE': 'reliance',
-  'NSE:HDFCBANK': 'hdfc_bank',
-  'NSE:ICICIBANK': 'icici_bank',
-  'NSE:TCS': 'tcs',
-  'NSE:INFY': 'infy',
 };
 
 const TV_GLOBAL_REVERSE_MAP: Record<string, string> = {

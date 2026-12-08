@@ -43,6 +43,7 @@ import {
   FusionPaperTrade,
   OptionChainSummaryRaw,
   CORE_OPTION_CHAIN_INDICES,
+  ALL_41_INDIA_INDICES,
   GLOBAL_11_UNIVERSE,
   GLOBAL_11_SYMBOL_SET,
   isGlobalSymbol,
@@ -53,10 +54,14 @@ import {
   evaluateOptionChainConfluence,
   resolveOptionChainCanonical,
   analyzeSingleSymbolPair,
+  evaluateFusionTradeTick,
+  getAnchorRisk,
+  getCorrelationGroup,
+  isSetupFreshForExecution,
   runFusionBacktest,
   roundToTick,
 } from '../services/csifFusionEngine';
-import { marketHoursService, MarketHoursStatus } from '../services/marketHoursService';
+import { marketHoursService, MarketHoursStatus, isBeforeNseEntryCutoffIst } from '../services/marketHoursService';
 import { ScannerBar } from '../services/scanner5Service';
 import { globalLiveTickerService, GlobalLiveTick } from '../services/globalLiveTickerService';
 import {
@@ -140,6 +145,20 @@ function isMcxMarketOpenIst(): boolean {
   const mm = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   const mins = hh * 60 + mm;
   return mins >= 9 * 60 && mins < 23 * 60 + 30;
+}
+
+const ALLOWED_INDEX_SYMBOL_SET = new Set<string>(ALL_41_INDIA_INDICES.map((u) => u.symbol));
+
+function isDisallowedStockSymbol(symbol: string, exchange?: string): boolean {
+  const sym = symbol.trim().toUpperCase();
+  if (!sym) return false;
+  if (sym === 'NVDA') return true;
+  if (exchange === 'NSE' || exchange === 'BSE' || exchange === 'US') return true;
+  if (GLOBAL_11_SYMBOL_SET.has(sym)) return false;
+  if (exchange === 'INDEX' || exchange === 'COMMODITY') return false;
+  if (ALLOWED_INDEX_SYMBOL_SET.has(sym) || sym.startsWith('^') || sym.endsWith('=F')) return false;
+  if (sym.startsWith('NIFTY') || sym.startsWith('BSE-') || sym.includes('SENSEX')) return false;
+  return true;
 }
 
 function tierTone(tier: SetupTier): string {
@@ -412,7 +431,13 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [config, setConfig] = useState<FusionScanConfig>(() => {
     try {
       const saved = localStorage.getItem(SCAN_CFG_STORAGE_KEY);
-      if (saved) return { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
+      if (saved) {
+        const merged = { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
+        if (merged.universe === 'STOCKS_NSE' || merged.universe === 'STOCKS_BSE') {
+          merged.universe = 'ALL_INDEX';
+        }
+        return merged;
+      }
     } catch {}
     return DEFAULT_CONFIG;
   });
@@ -473,11 +498,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const prevBookRef = React.useRef<OptionBookPayload | null>(null);
   const refillMapRef = React.useRef<RefillTrackerMap>({});
 
-  // Qualified Watchlist
+  // Qualified Watchlist (Stocks excluded)
   const [watchlist, setWatchlist] = useState<FusionScannerResult[]>(() => {
     try {
       const saved = localStorage.getItem(WATCHLIST_STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((w) => !isDisallowedStockSymbol(w?.symbol || '', w?.exchange));
+        }
+      }
     } catch {}
     return [];
   });
@@ -489,11 +519,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [modelPerformance, setModelPerformance] = useState<EntryModelPerformance[]>([]);
   const [backtestTrades, setBacktestTrades] = useState<FusionBacktestTrade[]>([]);
 
-  // Paper Trading state (Automatic on Confirmed Setup · Research Only — NO broker auto execution)
+  // Paper Trading state (Automatic on Confirmed Setup · Indices & Global Non-Stock Instruments Only)
   const [paperTrades, setPaperTrades] = useState<FusionPaperTrade[]>(() => {
     try {
       const saved = localStorage.getItem(PAPER_TRADES_STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((pt) => !isDisallowedStockSymbol(pt?.symbol || ''));
+        }
+      }
     } catch {}
     return [];
   });
@@ -507,9 +542,13 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       side: 'BUY';
       entry: number;
       stop: number;
+      initialStop?: number;
+      peakPrice?: number;
+      trailingStage?: 'NONE' | 'BREAKEVEN' | 'TRAILING' | 'RUNNER';
+      trailingSlActive?: boolean;
       target: number;
       quantity: number;
-      status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'SQUARED_OFF';
+      status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_SL_HIT' | 'SQUARED_OFF';
       exitPrice?: number;
       realizedPnl?: number;
       recordedAt: string;
@@ -1026,7 +1065,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
       const intervalBars: Record<string, Record<string, ScannerBar[]>> = {};
       const oiSeedSymbols =
-        config.universe === 'STOCKS_NSE' ? symbols : [];
+        config.universe === 'ALL_INDEX' ? [...CORE_OPTION_CHAIN_INDICES] : [];
       const ocPromise = fetchOptionChainSummaries(oiSeedSymbols);
 
       const entries = Array.from(neededIntervals.entries());
@@ -1118,7 +1157,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           if (!ptGlobal && !(isMcx ? isMcxMarketOpenIst() : marketHours.isOpen)) return pt;
           const live = ltpMap.get(pt.symbol) ?? pt.ltp;
           if (!live) return pt;
-          const risk = Math.max(ptGlobal ? 0.00001 : 0.05, Math.abs(pt.entry - pt.stopLoss));
+          const risk = getAnchorRisk(pt.entry, pt.stopLoss, pt.initialStopLoss, ptGlobal ? 0.00001 : 0.05);
           const dir = pt.side === 'BUY' ? 1 : -1;
           const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
           const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
@@ -1133,22 +1172,18 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
             };
           }
-          if (live !== pt.ltp || pnl !== pt.realizedPnl) changed = true;
-          if (pt.side === 'BUY') {
-            if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          } else {
-            if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          }
-          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+          const ev = evaluateFusionTradeTick(pt, live);
+          if (ev.changed) changed = true;
+          return ev.trade;
         });
         return changed ? nextTrades : prev;
       });
 
-      // Automatic Paper Trading on Confirmed Setups (Global 24/7, MCX 09:00-23:30 IST, NSE 09:15-15:15 IST)
+      // Automatic Paper Trading on Confirmed Setups (Global 24/7, MCX 09:00-23:30 IST, NSE Indices 09:15-14:45 IST — NO Stocks)
       if (autoPaperEnabledRef.current) {
+        const nseEntriesOpen = isBeforeNseEntryCutoffIst();
         const eligible = allSetups.filter((s) => {
+          if (isDisallowedStockSymbol(s.symbol, s.exchange)) return false;
           const isMatch =
             autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
               ? s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
@@ -1156,7 +1191,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           if (!isMatch) return false;
           const isGl = isGlobalSymbol(s.symbol, s.exchange);
           const isMcx = s.exchange === 'COMMODITY';
-          if (!isGl && !(isMcx ? isMcxMarketOpenIst() : marketHours.canExecuteLiveOrders)) return false;
+          if (!isGl && !(isMcx ? isMcxMarketOpenIst() : nseEntriesOpen)) return false;
           const entry = s.confirmedEntry ?? s.plannedEntry;
           return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
         });
@@ -1169,22 +1204,32 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               const sl = setup.stopLoss as number;
               const isGl = isGlobalSymbol(setup.symbol, setup.exchange);
               const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
-              const liveFill = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedRaw, setup.tickSize);
-              // Reject stale setups where live LTP has already breached SL or moved too far from setup level
-              if (side === 'BUY' && liveFill <= sl) continue;
-              if (side === 'SELL' && liveFill >= sl) continue;
-              const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
-              if (Math.abs(liveFill - plannedRaw) > plannedRisk * 1.25) continue;
+              const dir = side === 'BUY' ? 1 : -1;
+              let liveFill: number;
+              if (setup.status === 'BUY' || setup.status === 'SELL') {
+                const execCheck = isSetupFreshForExecution(setup, setup.ltp);
+                if (!execCheck.valid) continue;
+                liveFill = execCheck.liveEntry;
+              } else {
+                liveFill = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedRaw, setup.tickSize);
+                if (side === 'BUY' && (liveFill <= sl || liveFill >= (setup.target1_2R as number))) continue;
+                if (side === 'SELL' && (liveFill >= sl || liveFill <= (setup.target1_2R as number))) continue;
+                const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
+                if (Math.abs(liveFill - plannedRaw) > plannedRisk * 1.15) continue;
+              }
 
               const entry = liveFill;
               const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
               if (autoPaperKeysRef.current.has(sigKey)) continue;
-              // Never stack multiple open trades on the same Indian/Global symbol across different pairs
-              if (next.some((t) => t.status === 'OPEN' && t.symbol === setup.symbol)) continue;
+              const corrGroup = getCorrelationGroup(setup.symbol);
+              // Never stack multiple open trades on the same or correlated symbol across different pairs
+              if (next.some((t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup))) continue;
               if (!isGl && next.filter((t) => t.status === 'OPEN' && !GLOBAL_11_SYMBOL_SET.has(t.symbol)).length >= 4) continue;
               if (next.filter((t) => t.status === 'OPEN').length >= 8) break;
 
               const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
+              const t1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);
+              const t2 = roundToTick(entry + dir * riskPerUnit * 3, setup.tickSize);
               const maxRisk = isGl ? 250 : paperCapitalRef.current * 0.01;
               const rawQty = maxRisk / riskPerUnit;
               const qty = isGl
@@ -1202,8 +1247,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 entryModel: matchedModel,
                 entry,
                 stopLoss: sl,
-                target1_2R: setup.target1_2R as number,
-                target2_3R: setup.target2_3R as number,
+                initialStopLoss: sl,
+                peakPrice: entry,
+                trailingStage: 'NONE',
+                trailingSlActive: false,
+                target1_2R: t1,
+                target2_3R: t2,
                 quantity: qty,
                 ltp: entry,
                 status: 'OPEN',
@@ -1406,26 +1455,17 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           if (pt.status !== 'OPEN' || !GLOBAL_11_SYMBOL_SET.has(pt.symbol)) return pt;
           const live = globalLtpMap.get(pt.symbol);
           if (!live) return pt;
-          const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
-          const dir = pt.side === 'BUY' ? 1 : -1;
-          const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
-          const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
-          if (live !== pt.ltp || pnl !== pt.realizedPnl) changed = true;
-          if (pt.side === 'BUY') {
-            if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          } else {
-            if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          }
-          return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+          const ev = evaluateFusionTradeTick(pt, live);
+          if (ev.changed) changed = true;
+          return ev.trade;
         });
         return changed ? nextTrades : prev;
       });
 
-      // Automatic 24/7 Paper Trading on Confirmed Global 11 CSIF Setups
+      // Automatic 24/7 Paper Trading on Confirmed Global CSIF Setups (NO Stocks like NVDA)
       if (autoPaperEnabledRef.current) {
         const eligible = allSetups.filter((s) => {
+          if (isDisallowedStockSymbol(s.symbol, s.exchange)) return false;
           const isMatch =
             autoPaperScopeRef.current === 'CONFIRMED_AND_READY'
               ? s.status === 'BUY' || s.status === 'SELL' || s.status === 'FVG FORMED – RETEST PENDING'
@@ -1442,18 +1482,29 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
               const sl = setup.stopLoss as number;
               const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
-              const liveFill = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedRaw, setup.tickSize);
-              if (side === 'BUY' && liveFill <= sl) continue;
-              if (side === 'SELL' && liveFill >= sl) continue;
-              const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
-              if (Math.abs(liveFill - plannedRaw) > plannedRisk * 1.25) continue;
+              const dir = side === 'BUY' ? 1 : -1;
+              let liveFill: number;
+              if (setup.status === 'BUY' || setup.status === 'SELL') {
+                const execCheck = isSetupFreshForExecution(setup, setup.ltp);
+                if (!execCheck.valid) continue;
+                liveFill = execCheck.liveEntry;
+              } else {
+                liveFill = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedRaw, setup.tickSize);
+                if (side === 'BUY' && (liveFill <= sl || liveFill >= (setup.target1_2R as number))) continue;
+                if (side === 'SELL' && (liveFill >= sl || liveFill <= (setup.target1_2R as number))) continue;
+                const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
+                if (Math.abs(liveFill - plannedRaw) > plannedRisk * 1.15) continue;
+              }
 
               const entry = liveFill;
               const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
               if (autoPaperKeysRef.current.has(sigKey)) continue;
-              if (next.some((t) => t.status === 'OPEN' && t.symbol === setup.symbol)) continue;
-              if (next.filter((t) => t.status === 'OPEN').length >= 11) break;
+              const corrGroup = getCorrelationGroup(setup.symbol);
+              if (next.some((t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup))) continue;
+              if (next.filter((t) => t.status === 'OPEN').length >= 10) break;
               const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
+              const t1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);
+              const t2 = roundToTick(entry + dir * riskPerUnit * 3, setup.tickSize);
               const rawQty = 250 / riskPerUnit;
               const qty = Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4));
               const matchedModel: CoreEntryZoneModel =
@@ -1468,8 +1519,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 entryModel: matchedModel,
                 entry,
                 stopLoss: sl,
-                target1_2R: setup.target1_2R as number,
-                target2_3R: setup.target2_3R as number,
+                initialStopLoss: sl,
+                peakPrice: entry,
+                trailingStage: 'NONE',
+                trailingSlActive: false,
+                target1_2R: t1,
+                target2_3R: t2,
                 quantity: qty,
                 ltp: entry,
                 status: 'OPEN',
@@ -1725,20 +1780,9 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             if (pt.status !== 'OPEN' || !GLOBAL_11_SYMBOL_SET.has(pt.symbol)) return pt;
             const live = ticks[pt.symbol]?.price;
             if (!live || live <= 0) return pt;
-            const risk = Math.max(0.00001, Math.abs(pt.entry - pt.stopLoss));
-            const dir = pt.side === 'BUY' ? 1 : -1;
-            const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
-            const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
-            if (live === pt.ltp && pnl === pt.realizedPnl) return pt;
-            changed = true;
-            if (pt.side === 'BUY') {
-              if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-              if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            } else {
-              if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-              if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-            }
-            return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+            const ev = evaluateFusionTradeTick(pt, live);
+            if (ev.changed) changed = true;
+            return ev.trade;
           });
           return changed ? next : prev;
         });
@@ -1889,7 +1933,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         if (!ptGlobal && !(isMcx ? isMcxMarketOpenIst() : marketHours.isOpen)) return pt;
         const live = mergedQuotes[pt.symbol]?.price ?? pt.ltp;
         if (!live || live <= 0) return pt;
-        const risk = Math.max(ptGlobal ? 0.00001 : 0.05, Math.abs(pt.entry - pt.stopLoss));
+        const risk = getAnchorRisk(pt.entry, pt.stopLoss, pt.initialStopLoss, ptGlobal ? 0.00001 : 0.05);
         const dir = pt.side === 'BUY' ? 1 : -1;
         const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
         const rMult = Number((((live - pt.entry) * dir) / risk).toFixed(2));
@@ -1904,15 +1948,9 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
           };
         }
-        if (live !== pt.ltp || pnl !== pt.realizedPnl) changed = true;
-        if (pt.side === 'BUY') {
-          if (live <= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          if (live >= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-        } else {
-          if (live >= pt.stopLoss) return { ...pt, ltp: live, status: 'SL_HIT' as const, realizedPnl: -Number((risk * pt.quantity).toFixed(2)), rMultiple: -1, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-          if (live <= pt.target2_3R) return { ...pt, ltp: live, status: 'T2_3R_HIT' as const, realizedPnl: Number((risk * 3 * pt.quantity).toFixed(2)), rMultiple: 3, closedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }) };
-        }
-        return { ...pt, ltp: live, realizedPnl: pnl, rMultiple: rMult };
+        const ev = evaluateFusionTradeTick(pt, live);
+        if (ev.changed) changed = true;
+        return ev.trade;
       });
       return changed ? next : prev;
     });
@@ -2219,27 +2257,37 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     );
   };
 
-  // Paper trade helper (Indian assets strictly gated to NSE hours; Global 24/7 assets active anytime; NO auto broker orders)
+  // Paper trade helper (Indices & Global non-stock assets only; stocks completely excluded)
   const openPaperTrade = (setup: FusionScannerResult) => {
+    if (isDisallowedStockSymbol(setup.symbol, setup.exchange)) {
+      setPaperNotice('Stocks Disabled: Kisi bhi individual stock me trade add nahi hoga. Sirf Indices, Crypto, Gold/Silver aur Forex allowed hain.');
+      return;
+    }
     const isGlobal = isGlobalSymbol(setup.symbol, setup.exchange);
     if (!isGlobal && !marketHours.isOpen) {
       setPaperNotice(
-        `Market Band Hai (${marketHours.statusText}): Indian Paper Trading sirf trading hours (09:15 AM – 03:15 PM IST) me open hoti hai. Global 11 Paper Trades 24/7 active hain.`
+        `Market Band Hai (${marketHours.statusText}): Indian Paper Trading sirf trading hours (09:15 AM – 03:15 PM IST) me open hoti hai. Global Paper Trades 24/7 active hain.`
       );
       return;
     }
-    const entry = setup.confirmedEntry ?? setup.plannedEntry;
-    if (!entry || !setup.stopLoss || !setup.target1_2R || !setup.target2_3R) {
+    const plannedEntry = setup.confirmedEntry ?? setup.plannedEntry;
+    if (!plannedEntry || !setup.stopLoss || !setup.target1_2R || !setup.target2_3R) {
       setPaperNotice('FVG/IFVG Entry, SL aur Targets banne ke baad hi Paper Trade open kar sakte hain.');
       return;
     }
-    const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - setup.stopLoss));
+    const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+    const liveEntry = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedEntry, setup.tickSize);
+    if ((side === 'BUY' && liveEntry <= setup.stopLoss) || (side === 'SELL' && liveEntry >= setup.stopLoss)) {
+      setPaperNotice('Live price already Stop Loss level ke paar hai — trade invalid hai.');
+      return;
+    }
+    const dir = side === 'BUY' ? 1 : -1;
+    const riskPerUnit = Math.max(setup.tickSize, Math.abs(liveEntry - setup.stopLoss));
     const maxRisk = isGlobal ? 250 : paperCapital * 0.01;
     const rawQty = maxRisk / riskPerUnit;
     const qty = isGlobal
       ? Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4))
       : Math.max(1, Math.floor(rawQty));
-    const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
 
     const matchedModel: CoreEntryZoneModel =
       setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
@@ -2252,12 +2300,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       pairLabel: setup.pairLabel,
       side,
       entryModel: matchedModel,
-      entry: roundToTick(entry, setup.tickSize),
+      entry: liveEntry,
       stopLoss: setup.stopLoss,
-      target1_2R: setup.target1_2R,
-      target2_3R: setup.target2_3R,
+      initialStopLoss: setup.stopLoss,
+      peakPrice: liveEntry,
+      trailingStage: 'NONE',
+      trailingSlActive: false,
+      target1_2R: roundToTick(liveEntry + dir * riskPerUnit * 2, setup.tickSize),
+      target2_3R: roundToTick(liveEntry + dir * riskPerUnit * 3, setup.tickSize),
       quantity: qty,
-      ltp: setup.ltp || entry,
+      ltp: liveEntry,
       status: 'OPEN',
       realizedPnl: 0,
       rMultiple: 0,
@@ -2334,6 +2386,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       if (merged.some((m) => m.id === dp.id)) continue;
       const liveLtp = dp.exitPrice ?? dp.entry;
       const pnl = dp.status === 'OPEN' ? 0 : (dp.realizedPnl ?? 0);
+      const anchorRisk = getAnchorRisk(dp.entry, dp.stop, dp.initialStop, 0.05);
+      const dir = dp.side === 'BUY' ? 1 : -1;
+      const dpR =
+        dp.status === 'OPEN'
+          ? Number((((liveLtp - dp.entry) * dir) / anchorRisk).toFixed(2))
+          : Number((pnl / Math.max(1, dp.quantity * anchorRisk)).toFixed(2));
       merged.push({
         id: dp.id,
         symbol: dp.symbol,
@@ -2344,13 +2402,17 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         entryModel: 'FVG',
         entry: dp.entry,
         stopLoss: dp.stop,
+        initialStopLoss: dp.initialStop,
+        peakPrice: dp.peakPrice,
+        trailingStage: dp.trailingStage,
+        trailingSlActive: dp.trailingSlActive,
         target1_2R: dp.target,
         target2_3R: dp.target,
         quantity: dp.quantity,
         ltp: liveLtp,
         status: dp.status === 'TARGET_HIT' ? 'T2_3R_HIT' : dp.status,
         realizedPnl: pnl,
-        rMultiple: 0,
+        rMultiple: Number.isFinite(dpR) ? dpR : 0,
         openedAt: dp.recordedAt,
         autoExecuted: true,
         sourceTag: '24/7 SERVER',
@@ -2587,8 +2649,8 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               <span>
                 {activeTab === 'global'
                   ? isScanningGlobal
-                    ? 'Scanning Global 11...'
-                    : 'Scan Global 11 (CSIF)'
+                    ? 'Scanning Global 10...'
+                    : 'Scan Global 10 (CSIF)'
                   : isScanning
                   ? 'Scanning Market...'
                   : 'Scan Fusion Setups'}
@@ -2603,7 +2665,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             {(
               [
                 { id: 'scanner', label: 'Fusion Scanner', icon: Layers },
-                { id: 'global', label: 'Global 11 (Live CSIF)', icon: Globe },
+                { id: 'global', label: 'Global 10 (Live CSIF)', icon: Globe },
                 { id: 'watchlist', label: `Qualified Watchlist (${watchlist.length})`, icon: Bookmark },
                 { id: 'backtest', label: '5-Pair MTF Backtest', icon: BarChart3 },
                 { id: 'paper', label: `Positions (${combinedPositions.filter((p) => p.status === 'OPEN').length} Open)`, icon: Briefcase },
@@ -2640,7 +2702,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             <span>
               · Scan:{' '}
               {activeTab === 'global'
-                ? `${GLOBAL_11_UNIVERSE.length}/11 (${globalScannedAt})`
+                ? `${GLOBAL_11_UNIVERSE.length}/${GLOBAL_11_UNIVERSE.length} (${globalScannedAt})`
                 : `${scannedSymbolCount}/${getUniverseItems(config.universe).length} (${lastScannedAt})`}{' '}
               ·
             </span>
@@ -2684,9 +2746,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 text-xs font-medium"
             >
               <option value="ALL_INDEX">All Index (41 Symbols)</option>
-              <option value="STOCKS_NSE">NSE Stocks (45 Symbols)</option>
-              <option value="STOCKS_BSE">BSE Stocks (20 Symbols)</option>
-              <option value="GLOBAL_11">Global 11 (Crypto · FX · Metals · US)</option>
+              <option value="GLOBAL_11">Global 10 (Crypto · FX · Metals · US Indices)</option>
             </select>
           </label>
 
@@ -3752,12 +3812,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               <div className="flex items-center gap-2">
                 <Globe size={15} className="text-emerald-500" />
                 <span className="font-bold text-slate-900 dark:text-white">
-                  Global 11 Live Stream (CSIF 5.0 · M1→M2→M3 · CISD · FVG/OB · 5 MTF Pairs)
+                  Global 10 Live Stream (CSIF 5.0 · M1→M2→M3 · CISD · FVG/OB · 5 MTF Pairs)
                 </span>
               </div>
               <div className="flex items-center gap-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                 <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                  {Object.values(globalLiveTicks).filter((t) => t.isLive).length}/11 Live Streaming
+                  {Object.values(globalLiveTicks).filter((t) => t.isLive).length}/{GLOBAL_11_UNIVERSE.length} Live Streaming
                 </span>
                 <span>· Last Tick: {liveTickAt}</span>
                 {searchQuery && (
@@ -4451,7 +4511,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 5-Pair Multi-Timeframe Backtest & Performance Analysis
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Sabhi universes (Indices, NSE, BSE aur Global 11) par sabhi 5 Approved CRT → Entry Pairs ki alag-alag historical win rate, 2R/3R expectancy aur profit factor audit karta hai.
+                India Indices aur Global 10 markets par sabhi 5 Approved CRT → Entry Pairs ki alag-alag historical win rate, 2R/3R expectancy aur profit factor audit karta hai.
               </p>
             </div>
             <button
@@ -4753,7 +4813,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                         <td className="py-3 px-3 text-right">{pt.quantity}</td>
                         <td className="py-3 px-3 text-right">{formatAssetPrice(pt.entry, pt.symbol)}</td>
                         <td className="py-3 px-3 text-right">{formatAssetPrice(pt.ltp, pt.symbol)}</td>
-                        <td className="py-3 px-3 text-right text-rose-600 dark:text-rose-400">{formatAssetPrice(pt.stopLoss, pt.symbol)}</td>
+                        <td className="py-3 px-3 text-right">
+                          <div className={pt.trailingSlActive ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-rose-600 dark:text-rose-400'}>
+                            {formatAssetPrice(pt.stopLoss, pt.symbol)}
+                          </div>
+                          {pt.trailingSlActive && (
+                            <div className="text-[10px] font-sans font-semibold text-emerald-600 dark:text-emerald-400">
+                              TRAIL · {pt.trailingStage}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-3 px-3 text-right text-emerald-700 dark:text-emerald-400">
                           {formatAssetPrice(pt.target1_2R, pt.symbol)} / {formatAssetPrice(pt.target2_3R, pt.symbol)}
                         </td>
@@ -4769,7 +4838,9 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                               Square Off
                             </button>
                           ) : (
-                            <span className="text-slate-500">{pt.status}</span>
+                            <span className={pt.status === 'TRAIL_SL_HIT' || pt.status === 'T2_3R_HIT' ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-slate-500'}>
+                              {pt.status.replace(/_/g, ' ')}
+                            </span>
                           )}
                         </td>
                       </tr>
@@ -4807,7 +4878,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   }}
                   className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs font-mono font-semibold"
                 >
-                  {['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'RELIANCE', 'TCS', 'HDFCBANK', 'ICICIBANK', 'INFY', 'SBIN', 'LT', 'BAJFINANCE', 'AXISBANK', 'TATAMOTORS', 'BEL', 'HAL'].map((sym) => (
+                  {['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'].map((sym) => (
                     <option key={sym} value={sym}>{sym}</option>
                   ))}
                 </select>

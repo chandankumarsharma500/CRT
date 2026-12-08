@@ -33,6 +33,7 @@ import {
   updatePaperTradesFromPrices,
 } from '../services/globalMarketEngine';
 import { globalLiveTickerService, GlobalLiveTick } from '../services/globalLiveTickerService';
+import { computeSmartTrailingSl, getCorrelationGroup } from '../services/csifFusionEngine';
 
 interface GlobalMarketIntelligenceProps {
   darkMode?: boolean;
@@ -50,7 +51,6 @@ const CATEGORY_TABS: Array<'ALL' | GlobalAssetCategory> = [
   'Forex',
   'Gold and Silver',
   'Global Indices',
-  'US Equities',
 ];
 
 const CLASSIFICATION_TABS: Array<'ALL' | OpportunityClassification> = [
@@ -150,7 +150,12 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
   const [paperTrades, setPaperTrades] = useState<GlobalPaperTrade[]>(() => {
     try {
       const saved = localStorage.getItem(PAPER_TRADES_STORAGE_KEY);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((t) => t?.symbol !== 'NVDA');
+        }
+      }
     } catch {}
     return [];
   });
@@ -211,11 +216,18 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
 
   const openPaperTradeFromOpportunity = useCallback((opp: GlobalOpportunity) => {
     if (opp.classification === 'INVALIDATED' || opp.price <= 0) return;
+    if (opp.symbol === 'NVDA') return;
+    if (opp.direction === 'LONG' && (opp.price <= opp.stopLoss || opp.price >= opp.target1)) return;
+    if (opp.direction === 'SHORT' && (opp.price >= opp.stopLoss || opp.price <= opp.target1)) return;
     const todayKey = new Date().toLocaleDateString('en-CA');
+    const corrGroup = getCorrelationGroup(opp.symbol);
     setPaperTrades((prev) => {
-      const alreadyOpen = prev.some((t) => t.status === 'OPEN' && t.symbol === opp.symbol);
+      const alreadyOpen = prev.some(
+        (t) => t.status === 'OPEN' && (t.symbol === opp.symbol || getCorrelationGroup(t.symbol) === corrGroup)
+      );
       if (alreadyOpen) return prev;
-      const riskPerUnit = Math.max(Math.abs(opp.entryPrice - opp.stopLoss), opp.price * 0.001);
+      const riskPerUnit = Math.max(Math.abs(opp.price - opp.stopLoss), opp.price * 0.001);
+      const dir = opp.direction === 'LONG' ? 1 : -1;
       const units = Number((paperRiskRef.current / riskPerUnit).toFixed(opp.price < 10 ? 0 : 4));
       const newTrade: GlobalPaperTrade = {
         id: `GP-${Date.now()}-${opp.symbol}`,
@@ -229,9 +241,13 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
         entryPrice: opp.price,
         currentPrice: opp.price,
         stopLoss: opp.stopLoss,
-        target1: opp.target1,
-        target2: opp.target2,
-        target3: opp.target3,
+        initialStopLoss: opp.stopLoss,
+        peakPrice: opp.price,
+        trailingStage: 'NONE',
+        trailingSlActive: false,
+        target1: Number((opp.price + dir * riskPerUnit * 1.5).toFixed(opp.decimals || 2)),
+        target2: Number((opp.price + dir * riskPerUnit * 2.5).toFixed(opp.decimals || 2)),
+        target3: Number((opp.price + dir * riskPerUnit * 4.0).toFixed(opp.decimals || 2)),
         units: Math.max(0.0001, units),
         riskUsd: paperRiskRef.current,
         unrealizedPnlUsd: 0,
@@ -311,20 +327,37 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
           const todayKey = new Date().toLocaleDateString('en-CA');
           const seenSyms = new Set<string>();
           const readyCandidates = [...analyzed.top5Opportunities, ...analyzed.allDirectionSetups]
-            .filter((opp) => opp.classification === 'ENTRY_READY' && opp.isConfirmed && opp.isFreshLive && opp.price > 0)
+            .filter(
+              (opp) =>
+                opp.classification === 'ENTRY_READY' &&
+                opp.isConfirmed &&
+                opp.isFreshLive &&
+                opp.price > 0 &&
+                opp.symbol !== 'NVDA'
+            )
             .sort((a, b) => b.confluenceScore - a.confluenceScore);
 
           let addedAny = false;
           for (const opp of readyCandidates) {
             if (seenSyms.has(opp.symbol)) continue;
+            if (opp.direction === 'LONG' && (opp.price <= opp.stopLoss || opp.price >= opp.target1)) continue;
+            if (opp.direction === 'SHORT' && (opp.price >= opp.stopLoss || opp.price <= opp.target1)) continue;
             seenSyms.add(opp.symbol);
             const sigKey = `${opp.symbol}|${opp.direction}|${opp.entryPrice.toFixed(opp.decimals)}|${todayKey}`;
             if (autoPaperKeysRef.current.has(sigKey)) continue;
-            if (working.some((t) => t.status === 'OPEN' && t.symbol === opp.symbol)) continue;
-            if (working.filter((t) => t.status === 'OPEN').length >= 11) break;
+            const corrGroup = getCorrelationGroup(opp.symbol);
+            if (
+              working.some(
+                (t) => t.status === 'OPEN' && (t.symbol === opp.symbol || getCorrelationGroup(t.symbol) === corrGroup)
+              )
+            ) {
+              continue;
+            }
+            if (working.filter((t) => t.status === 'OPEN').length >= 10) break;
             autoPaperKeysRef.current.add(sigKey);
             addedAny = true;
-            const riskPerUnit = Math.max(Math.abs(opp.entryPrice - opp.stopLoss), opp.price * 0.001);
+            const riskPerUnit = Math.max(Math.abs(opp.price - opp.stopLoss), opp.price * 0.001);
+            const dir = opp.direction === 'LONG' ? 1 : -1;
             const units = Number((paperRiskRef.current / riskPerUnit).toFixed(opp.price < 10 ? 0 : 4));
             working = [
               {
@@ -339,9 +372,13 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                 entryPrice: opp.price,
                 currentPrice: opp.price,
                 stopLoss: opp.stopLoss,
-                target1: opp.target1,
-                target2: opp.target2,
-                target3: opp.target3,
+                initialStopLoss: opp.stopLoss,
+                peakPrice: opp.price,
+                trailingStage: 'NONE' as const,
+                trailingSlActive: false,
+                target1: Number((opp.price + dir * riskPerUnit * 1.5).toFixed(opp.decimals || 2)),
+                target2: Number((opp.price + dir * riskPerUnit * 2.5).toFixed(opp.decimals || 2)),
+                target3: Number((opp.price + dir * riskPerUnit * 4.0).toFixed(opp.decimals || 2)),
                 units: Math.max(0.0001, units),
                 riskUsd: paperRiskRef.current,
                 unrealizedPnlUsd: 0,
@@ -453,33 +490,89 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
             const t = ticks[trade.symbol];
             if (!t || t.price <= 0) return trade;
             const livePrice = t.price;
-            const diff =
-              trade.direction === 'LONG' ? livePrice - trade.entryPrice : trade.entryPrice - livePrice;
-            const unreal = Number((diff * trade.units).toFixed(2));
-            if (livePrice === trade.currentPrice && unreal === trade.unrealizedPnlUsd) return trade;
+            const side: 'BUY' | 'SELL' = trade.direction === 'LONG' ? 'BUY' : 'SELL';
+            const dir = side === 'BUY' ? 1 : -1;
+            const step = Math.pow(10, -(trade.decimals || 2));
+            const trail = computeSmartTrailingSl({
+              side,
+              entry: trade.entryPrice,
+              currentSl: trade.stopLoss,
+              initialSl: trade.initialStopLoss,
+              peakPrice: trade.peakPrice,
+              live: livePrice,
+              tickSize: step,
+            });
+            const unreal = Number((((livePrice - trade.entryPrice) * dir) * trade.units).toFixed(2));
+            const changed =
+              livePrice !== trade.currentPrice ||
+              unreal !== trade.unrealizedPnlUsd ||
+              trail.nextSl !== trade.stopLoss ||
+              trail.peakPrice !== trade.peakPrice;
+            if (!changed) return trade;
             updated = true;
-            if (trade.direction === 'LONG') {
-              if (livePrice <= trade.stopLoss) {
-                return { ...trade, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: -trade.riskUsd, status: 'SL_HIT' as const, closedAtMs: Date.now() };
-              }
-              if (livePrice >= trade.target3) {
-                return { ...trade, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: Number((trade.riskUsd * 3).toFixed(2)), status: 'TARGET_3_HIT' as const, closedAtMs: Date.now() };
-              }
-              if (livePrice >= trade.target2) {
-                return { ...trade, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: Number((trade.riskUsd * 2).toFixed(2)), status: 'TARGET_2_HIT' as const, closedAtMs: Date.now() };
-              }
-            } else {
-              if (livePrice >= trade.stopLoss) {
-                return { ...trade, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: -trade.riskUsd, status: 'SL_HIT' as const, closedAtMs: Date.now() };
-              }
-              if (livePrice <= trade.target3) {
-                return { ...trade, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: Number((trade.riskUsd * 3).toFixed(2)), status: 'TARGET_3_HIT' as const, closedAtMs: Date.now() };
-              }
-              if (livePrice <= trade.target2) {
-                return { ...trade, currentPrice: livePrice, unrealizedPnlUsd: 0, realizedPnlUsd: Number((trade.riskUsd * 2).toFixed(2)), status: 'TARGET_2_HIT' as const, closedAtMs: Date.now() };
-              }
+
+            const hitSl = side === 'BUY' ? livePrice <= trail.nextSl : livePrice >= trail.nextSl;
+            if (hitSl) {
+              const realized = Number((((trail.nextSl - trade.entryPrice) * dir) * trade.units).toFixed(2));
+              const status = realized > 0 && trail.trailingSlActive ? ('TRAIL_SL_HIT' as const) : ('SL_HIT' as const);
+              return {
+                ...trade,
+                currentPrice: livePrice,
+                initialStopLoss: trail.initialSl,
+                peakPrice: trail.peakPrice,
+                stopLoss: trail.nextSl,
+                trailingStage: trail.trailingStage,
+                trailingSlActive: trail.trailingSlActive,
+                unrealizedPnlUsd: 0,
+                realizedPnlUsd: realized,
+                status,
+                closedAtMs: Date.now(),
+              };
             }
-            return { ...trade, currentPrice: livePrice, unrealizedPnlUsd: unreal };
+            const hitT3 = side === 'BUY' ? livePrice >= trade.target3 : livePrice <= trade.target3;
+            if (hitT3) {
+              const realized = Number((((trade.target3 - trade.entryPrice) * dir) * trade.units).toFixed(2));
+              return {
+                ...trade,
+                currentPrice: livePrice,
+                initialStopLoss: trail.initialSl,
+                peakPrice: trail.peakPrice,
+                stopLoss: trail.nextSl,
+                trailingStage: trail.trailingStage,
+                trailingSlActive: trail.trailingSlActive,
+                unrealizedPnlUsd: 0,
+                realizedPnlUsd: realized,
+                status: 'TARGET_3_HIT' as const,
+                closedAtMs: Date.now(),
+              };
+            }
+            const hitT2 = side === 'BUY' ? livePrice >= trade.target2 : livePrice <= trade.target2;
+            if (hitT2) {
+              const realized = Number((((trade.target2 - trade.entryPrice) * dir) * trade.units).toFixed(2));
+              return {
+                ...trade,
+                currentPrice: livePrice,
+                initialStopLoss: trail.initialSl,
+                peakPrice: trail.peakPrice,
+                stopLoss: trail.nextSl,
+                trailingStage: trail.trailingStage,
+                trailingSlActive: trail.trailingSlActive,
+                unrealizedPnlUsd: 0,
+                realizedPnlUsd: realized,
+                status: 'TARGET_2_HIT' as const,
+                closedAtMs: Date.now(),
+              };
+            }
+            return {
+              ...trade,
+              currentPrice: livePrice,
+              initialStopLoss: trail.initialSl,
+              peakPrice: trail.peakPrice,
+              stopLoss: trail.nextSl,
+              trailingStage: trail.trailingStage,
+              trailingSlActive: trail.trailingSlActive,
+              unrealizedPnlUsd: unreal,
+            };
           });
           return updated ? next : prev;
         });
@@ -671,7 +764,7 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
               Live Market Watchlist
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Simultaneous multi-provider monitoring across Crypto, Forex, Gold & Silver, Indices, and US Equities.
+              Simultaneous multi-provider monitoring across Crypto, Forex, Gold &amp; Silver, and Global Indices.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-900/90 border border-slate-200 dark:border-white/[0.08]">
@@ -685,7 +778,7 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                {cat === 'ALL' ? 'All Markets (11)' : cat}
+                {cat === 'ALL' ? 'All Markets (10)' : cat}
               </button>
             ))}
           </div>
@@ -1269,11 +1362,20 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                           <div className="text-[11px] text-slate-500">{formatPrice(t.currentPrice, t.decimals)}</div>
                         </td>
                         <td className="py-2.5 px-4 text-right text-[11px]">
-                          <span className="text-rose-500">{formatPrice(t.stopLoss, t.decimals)}</span>
-                          {' / '}
-                          <span className="text-emerald-500">{formatPrice(t.target1, t.decimals)}</span>
-                          {' / '}
-                          <span className="text-emerald-500">{formatPrice(t.target2, t.decimals)}</span>
+                          <div>
+                            <span className={t.trailingSlActive ? 'text-emerald-500 font-semibold' : 'text-rose-500'}>
+                              {formatPrice(t.stopLoss, t.decimals)}
+                            </span>
+                            {' / '}
+                            <span className="text-emerald-500">{formatPrice(t.target1, t.decimals)}</span>
+                            {' / '}
+                            <span className="text-emerald-500">{formatPrice(t.target2, t.decimals)}</span>
+                          </div>
+                          {t.trailingSlActive && (
+                            <div className="text-[10px] font-sans font-semibold text-emerald-500">
+                              TRAIL · {t.trailingStage}
+                            </div>
+                          )}
                         </td>
                         <td className={`py-2.5 px-4 text-right font-bold ${pnl >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
                           {pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}
@@ -1287,7 +1389,9 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
                               Close Paper
                             </button>
                           ) : (
-                            <span className="text-[11px] text-slate-500">{t.status.replace(/_/g, ' ')}</span>
+                            <span className={`text-[11px] font-semibold ${t.status === 'TRAIL_SL_HIT' || t.status.startsWith('TARGET') ? 'text-emerald-500' : 'text-slate-500'}`}>
+                              {t.status.replace(/_/g, ' ')}
+                            </span>
                           )}
                         </td>
                       </tr>
