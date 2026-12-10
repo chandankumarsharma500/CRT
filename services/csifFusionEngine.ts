@@ -158,6 +158,9 @@ export const GLOBAL_11_UNIVERSE: UniverseItem[] = [
   { symbol: 'DXY', shortCode: 'DXY', name: 'US Dollar Index', sector: 'Global Indices', exchange: 'GLOBAL' },
   { symbol: 'NZDUSD', shortCode: 'NZDUSD', name: 'New Zealand Dollar / USD', sector: 'Forex', exchange: 'GLOBAL' },
   { symbol: 'USDJPY', shortCode: 'USDJPY', name: 'USD / Japanese Yen', sector: 'Forex', exchange: 'GLOBAL' },
+  { symbol: 'EURAUD', shortCode: 'EURAUD', name: 'EUR / AUD (Kathy Lien)', sector: 'Forex', exchange: 'GLOBAL' },
+  { symbol: 'EURNZD', shortCode: 'EURNZD', name: 'EUR / NZD (Kathy Lien)', sector: 'Forex', exchange: 'GLOBAL' },
+  { symbol: 'EURUSD', shortCode: 'EURUSD', name: 'EUR / USD (Kathy Lien)', sector: 'Forex', exchange: 'GLOBAL' },
 ];
 
 export const GLOBAL_11_SYMBOL_SET = new Set<string>(GLOBAL_11_UNIVERSE.map((u) => u.symbol));
@@ -168,7 +171,17 @@ export function isGlobalSymbol(symbol: string, exchange?: string): boolean {
 
 export function getAssetCurrencyPrefix(symbol: string, exchange?: string): string {
   const clean = symbol.trim().toUpperCase();
-  if (clean === 'NZDUSD' || clean === 'USDJPY' || clean === 'DXY' || clean === 'US30') return '';
+  if (
+    clean === 'NZDUSD' ||
+    clean === 'USDJPY' ||
+    clean === 'EURAUD' ||
+    clean === 'EURNZD' ||
+    clean === 'EURUSD' ||
+    clean === 'DXY' ||
+    clean === 'US30'
+  ) {
+    return '';
+  }
   if (isGlobalSymbol(clean, exchange)) return '$';
   return '₹';
 }
@@ -197,7 +210,7 @@ export function formatAssetPrice(
 export type FusionUniverseKey = 'STOCKS_NSE' | 'STOCKS_BSE' | 'ALL_INDEX' | 'GLOBAL_11';
 export type FusionDirectionFilter = 'BOTH' | 'BULLISH' | 'BEARISH';
 export type FusionEntryModel = 'AUTO' | 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'BOTH_FVG_IFVG';
-export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB';
+export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'SMA20' | 'EMA950';
 export type SetupTier = 'A+ Setup' | 'A Setup' | 'Watchlist' | 'Reject / Wait';
 
 export type FusionSetupStatus =
@@ -624,6 +637,10 @@ export function isAutoTradeQualitySetup(setup: FusionScannerResult): boolean {
   if (!setup.displacementConfirmed) return false;
   if (!setup.premiumDiscountAligned) return false;
   if (!setup.moneyFlowAligned) return false;
+  // Walk-forward filter: 1H->5M has low WR on Crypto (25%) & Forex chop; restrict Crypto/Forex to Daily->30M & 4H->5M
+  if ((isCryptoBetaSymbol(setup.symbol) || setup.sector === 'Forex') && setup.pairId === '1H_5M') {
+    return false;
+  }
   return true;
 }
 
@@ -2488,7 +2505,7 @@ export function analyzeSingleSymbolPair(
   return enriched;
 }
 
-const ENTRY_MODELS_FOR_COMPARISON: { id: CoreEntryZoneModel; label: string }[] = [
+const ENTRY_MODELS_FOR_COMPARISON: { id: Exclude<CoreEntryZoneModel, 'SMA20' | 'EMA950'>; label: string }[] = [
   { id: 'FVG', label: 'FVG (Primary)' },
   { id: 'IFVG', label: 'IFVG (Inversion FVG)' },
   { id: 'OB', label: 'Order Block (OB)' },

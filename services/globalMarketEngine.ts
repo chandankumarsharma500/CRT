@@ -518,12 +518,15 @@ function evaluateInstrumentDirection(
       if (direction === 'LONG' && sweptLow) {
         const reclaimed = m2.close >= m1.low && m2.close <= m1.high;
         const stillHolding = !latestBar || latestBar.close >= m2.low - atr * 0.1;
-        if (reclaimed && stillHolding) {
+        if (!isLive && reclaimed && stillHolding) {
           crtConfirmed = true;
           crtStatus = `${label} SSL Purge & Reclaim`;
           return;
         }
-        if (!isLive && latestBar && latestBar.close < m2.low) {
+        if (isLive && reclaimed && stillHolding) {
+          crtDeveloping = true;
+          crtStatus = `${label} Developing SSL Reclaim`;
+        } else if (!isLive && latestBar && latestBar.close < m2.low) {
           crtFailed = true;
           crtStatus = `${label} Low Broken`;
         } else if (isLive) {
@@ -533,12 +536,15 @@ function evaluateInstrumentDirection(
       } else if (direction === 'SHORT' && sweptHigh) {
         const reclaimed = m2.close >= m1.low && m2.close <= m1.high;
         const stillHolding = !latestBar || latestBar.close <= m2.high + atr * 0.1;
-        if (reclaimed && stillHolding) {
+        if (!isLive && reclaimed && stillHolding) {
           crtConfirmed = true;
           crtStatus = `${label} BSL Purge & Reclaim`;
           return;
         }
-        if (!isLive && latestBar && latestBar.close > m2.high) {
+        if (isLive && reclaimed && stillHolding) {
+          crtDeveloping = true;
+          crtStatus = `${label} Developing BSL Reclaim`;
+        } else if (!isLive && latestBar && latestBar.close > m2.high) {
           crtFailed = true;
           crtStatus = `${label} High Broken`;
         } else if (isLive) {
@@ -751,7 +757,14 @@ function evaluateInstrumentDirection(
     invalidationReason = oppositeInvalidated
       ? 'Opposite structure break invalidated original CRT sweep thesis'
       : `Price breached stop invalidation level (${stopLoss})`;
-  } else if (hasCoreTrigger && hasZone && alignedCount >= 2 && discountPremiumOk && insideOrTouchingEntryZone) {
+  } else if (
+    hasCoreTrigger &&
+    hasZone &&
+    alignedCount >= 2 &&
+    h1Struct.bias === expectedBias &&
+    discountPremiumOk &&
+    insideOrTouchingEntryZone
+  ) {
     classification = 'ENTRY_READY';
   } else if (hasCoreTrigger && hasZone && alignedCount >= 1 && (discountPremiumOk || (crtConfirmed && mssConfirmed))) {
     classification = 'WAITING_FOR_RETEST';

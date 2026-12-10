@@ -88,6 +88,7 @@ import {
   buildPineSetupOverlay,
 } from '../services/tradingViewHelper';
 import { dhanService } from '../services/dhanService';
+import { fireMobileTradeNotification } from '../services/mobileAlertService';
 
 type FusionTab = 'scanner' | 'global' | 'watchlist' | 'backtest' | 'paper' | 'orderflow' | 'alerts';
 
@@ -459,6 +460,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
   const [ltpTicks, setLtpTicks] = useState<
     Record<string, { dir: 'UP' | 'DOWN' | 'FLAT'; changePct?: number }>
   >({});
+  const [livePricesMap, setLivePricesMap] = useState<Record<string, number>>({});
   const [scannedSymbolCount, setScannedSymbolCount] = useState<number>(0);
   const [nextAutoScanIn, setNextAutoScanIn] = useState<number>(60);
   const [optionChainMap, setOptionChainMap] = useState<Record<string, OptionChainSummaryRaw>>({});
@@ -542,7 +544,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       symbol: string;
       shortCode: string;
       strategyCode: string;
-      side: 'BUY';
+      side: 'BUY' | 'SELL';
       entry: number;
       stop: number;
       initialStop?: number;
@@ -551,6 +553,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       trailingSlActive?: boolean;
       target: number;
       quantity: number;
+      ltp?: number;
       status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_SL_HIT' | 'SQUARED_OFF';
       exitPrice?: number;
       realizedPnl?: number;
@@ -559,6 +562,8 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     globalLastRunAt?: string | null;
     cycleCount?: number;
   }>({ globalTrades: [], positions: [] });
+  const daemonStateSyncRef = React.useRef(daemonStateSync);
+  daemonStateSyncRef.current = daemonStateSync;
   const [paperRegionFilter, setPaperRegionFilter] = useState<'ALL' | 'INDIA' | 'GLOBAL'>('ALL');
   const [paperStatusFilter, setPaperStatusFilter] = useState<'ALL' | 'OPEN' | 'CLOSED'>('ALL');
   const [paperCapital, setPaperCapital] = useState<number>(200000);
@@ -748,6 +753,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         JSON.stringify({ botToken: tgBotToken, chatId: tgChatId, autoNotify: tgAutoNotify })
       );
     } catch {}
+    if (tgBotToken.trim() && tgChatId.trim()) {
+      fetch('/api/algos5/alerts/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegramBotToken: tgBotToken.trim(),
+          telegramChatId: tgChatId.trim(),
+        }),
+      }).catch(() => {});
+    }
   }, [tgBotToken, tgChatId, tgAutoNotify]);
 
   useEffect(() => {
@@ -768,6 +783,23 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         })
       );
     } catch {}
+    if (waPhone.trim() && (waApiKey.trim() || waAccessToken.trim() || waTwilioSid.trim())) {
+      fetch('/api/algos5/alerts/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          whatsappEnabled: waAutoNotify,
+          whatsappPhone: waPhone.trim(),
+          whatsappProvider: waProvider,
+          whatsappApiKey: waApiKey.trim(),
+          whatsappPhoneNumberId: waPhoneNumberId.trim(),
+          whatsappAccessToken: waAccessToken.trim(),
+          whatsappTwilioSid: waTwilioSid.trim(),
+          whatsappTwilioToken: waTwilioToken.trim(),
+          whatsappTwilioFrom: waTwilioFrom.trim(),
+        }),
+      }).catch(() => {});
+    }
   }, [waPhone, waProvider, waApiKey, waPhoneNumberId, waAccessToken, waTwilioSid, waTwilioToken, waTwilioFrom, waAutoNotify, waAlertScope]);
 
   // Subscribe to NSE Market Hours, External Paper Sync & Server 24/7 Daemon Book
@@ -787,7 +819,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
   useEffect(() => {
     fetchDaemonBook();
-    const t = window.setInterval(fetchDaemonBook, 12000);
+    const t = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchDaemonBook();
+      }
+    }, 4000);
     return () => window.clearInterval(t);
   }, [fetchDaemonBook]);
 
@@ -1301,6 +1337,28 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             setPaperNotice(
               `Auto Paper Executed (${newlyOpened.length}): ${newlyOpened.map((t) => `${t.side} ${t.shortCode} @ ${t.entry}`).join(', ')}`
             );
+            for (const nt of newlyOpened) {
+              const title = `NEW TRADE: ${nt.side} ${nt.shortCode}`;
+              const body = `${nt.pairLabel} (${nt.entryModel})\nEntry: ${nt.entry} | SL: ${nt.stopLoss} | T1(2R): ${nt.target1_2R}`;
+              void fireMobileTradeNotification({ title, body, tag: `CSIF:${nt.id}`, kind: nt.side });
+              fetch('/api/algos5/alerts/client-trade', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  dedupeKey: `CSIF:${nt.signalKey || nt.id}`,
+                  kind: 'OPEN',
+                  symbol: nt.symbol,
+                  shortCode: nt.shortCode,
+                  side: nt.side,
+                  strategyLabel: `${nt.pairLabel} · ${nt.entryModel}`,
+                  price: nt.entry,
+                  stopLoss: nt.stopLoss,
+                  target: nt.target1_2R,
+                  title,
+                  body,
+                }),
+              }).catch(() => {});
+            }
           }
         }
       }
@@ -1590,6 +1648,28 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             setPaperNotice(
               `Global Auto Paper Executed (${newlyOpened.length}): ${newlyOpened.map((t) => `${t.side} ${t.shortCode} @ ${t.entry}`).join(', ')}`
             );
+            for (const nt of newlyOpened) {
+              const title = `NEW GLOBAL TRADE: ${nt.side} ${nt.shortCode}`;
+              const body = `${nt.pairLabel} (${nt.entryModel})\nEntry: ${nt.entry} | SL: ${nt.stopLoss} | T1(2R): ${nt.target1_2R}`;
+              void fireMobileTradeNotification({ title, body, tag: `CSIFG:${nt.id}`, kind: nt.side });
+              fetch('/api/algos5/alerts/client-trade', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  dedupeKey: `CSIFG:${nt.signalKey || nt.id}`,
+                  kind: 'OPEN',
+                  symbol: nt.symbol,
+                  shortCode: nt.shortCode,
+                  side: nt.side,
+                  strategyLabel: `${nt.pairLabel} · ${nt.entryModel}`,
+                  price: nt.entry,
+                  stopLoss: nt.stopLoss,
+                  target: nt.target1_2R,
+                  title,
+                  body,
+                }),
+              }).catch(() => {});
+            }
           }
         }
       }
@@ -1852,6 +1932,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     paperTradesRef.current.forEach((pt) => {
       if (pt.status === 'OPEN') symSet.add(pt.symbol);
     });
+    daemonStateSyncRef.current.positions.forEach((dp) => {
+      if (dp.status === 'OPEN') symSet.add(dp.symbol);
+    });
+    daemonStateSyncRef.current.globalTrades.forEach((dt) => {
+      if (dt.status === 'OPEN') symSet.add(dt.symbol);
+    });
     const symbols = Array.from(symSet);
     if (symbols.length === 0) return;
 
@@ -1893,6 +1979,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     if (Object.keys(mergedQuotes).length === 0) return;
 
     const nextTicks: Record<string, { dir: 'UP' | 'DOWN' | 'FLAT'; changePct?: number }> = {};
+    const nextLivePrices: Record<string, number> = {};
     for (const [sym, q] of Object.entries(mergedQuotes)) {
       if (!q || typeof q.price !== 'number' || q.price <= 0) continue;
       const prev = lastPricesRef.current[sym];
@@ -1905,6 +1992,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             : 'FLAT'
           : 'FLAT';
       lastPricesRef.current[sym] = q.price;
+      nextLivePrices[sym] = q.price;
       nextTicks[sym] = { dir, changePct: q.changePercent };
     }
 
@@ -1924,6 +2012,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       }
     }
 
+    setLivePricesMap((prev) => ({ ...prev, ...nextLivePrices }));
     setLtpTicks((prev) => ({ ...prev, ...nextTicks }));
     setLiveFeedSource(detectedSource);
     setLiveTickAt(new Date().toLocaleTimeString('en-IN', { hour12: false }));
@@ -2394,7 +2483,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     );
   };
 
-  // Merge local browser CSIF paper trades + 24/7 Server Daemon Global & NSE trades (deduped)
+  // Merge local browser CSIF paper trades + 24/7 Server Daemon Global & NSE trades (deduped + live MTM)
   const combinedPositions = useMemo(() => {
     const seen = new Set<string>();
     const merged: Array<FusionPaperTrade & { sourceTag: '24/7 SERVER' | 'AUTO/LOCAL'; isIndiaAsset: boolean }> = [];
@@ -2402,10 +2491,27 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     for (const pt of paperTrades) {
       const key = pt.signalKey || pt.id;
       seen.add(key);
+      const isGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
+      let patched = pt;
+      if (pt.status === 'OPEN') {
+        const live = isGlobal
+          ? (globalLiveTicks[pt.symbol]?.price || livePricesMap[pt.symbol] || pt.ltp)
+          : (livePricesMap[pt.symbol] || pt.ltp);
+        if (live && live > 0 && live !== pt.ltp) {
+          const risk = getAnchorRisk(pt.entry, pt.stopLoss, pt.initialStopLoss, isGlobal ? 0.00001 : 0.05);
+          const dir = pt.side === 'BUY' ? 1 : -1;
+          patched = {
+            ...pt,
+            ltp: live,
+            realizedPnl: Number(((live - pt.entry) * pt.quantity * dir).toFixed(2)),
+            rMultiple: Number((((live - pt.entry) * dir) / risk).toFixed(2)),
+          };
+        }
+      }
       merged.push({
-        ...pt,
+        ...patched,
         sourceTag: 'AUTO/LOCAL',
-        isIndiaAsset: !GLOBAL_11_SYMBOL_SET.has(pt.symbol),
+        isIndiaAsset: !isGlobal,
       });
     }
 
@@ -2413,8 +2519,22 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       const key = dt.signalKey || dt.id;
       if (seen.has(key) || merged.some((m) => m.id === dt.id)) continue;
       seen.add(key);
+      let patchedDt = dt;
+      if (dt.status === 'OPEN') {
+        const live = globalLiveTicks[dt.symbol]?.price || livePricesMap[dt.symbol] || dt.ltp;
+        if (live && live > 0) {
+          const risk = getAnchorRisk(dt.entry, dt.stopLoss, dt.initialStopLoss, 0.00001);
+          const dir = dt.side === 'BUY' ? 1 : -1;
+          patchedDt = {
+            ...dt,
+            ltp: live,
+            realizedPnl: Number(((live - dt.entry) * dt.quantity * dir).toFixed(2)),
+            rMultiple: Number((((live - dt.entry) * dir) / risk).toFixed(2)),
+          };
+        }
+      }
       merged.push({
-        ...dt,
+        ...patchedDt,
         sourceTag: '24/7 SERVER',
         isIndiaAsset: false,
       });
@@ -2422,10 +2542,22 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
     for (const dp of daemonStateSync.positions) {
       if (merged.some((m) => m.id === dp.id)) continue;
-      const liveLtp = dp.exitPrice ?? dp.entry;
-      const pnl = dp.status === 'OPEN' ? 0 : (dp.realizedPnl ?? 0);
-      const anchorRisk = getAnchorRisk(dp.entry, dp.stop, dp.initialStop, 0.05);
       const dir = dp.side === 'BUY' ? 1 : -1;
+      const liveLtp =
+        dp.status === 'OPEN'
+          ? (livePricesMap[dp.symbol] && livePricesMap[dp.symbol] > 0
+              ? livePricesMap[dp.symbol]
+              : dp.ltp && dp.ltp > 0
+              ? dp.ltp
+              : dp.peakPrice && dp.peakPrice > 0
+              ? dp.peakPrice
+              : dp.entry)
+          : (dp.exitPrice ?? dp.ltp ?? dp.entry);
+      const pnl =
+        dp.status === 'OPEN'
+          ? Number(((liveLtp - dp.entry) * dp.quantity * dir).toFixed(2))
+          : Number((dp.realizedPnl ?? ((liveLtp - dp.entry) * dp.quantity * dir)).toFixed(2));
+      const anchorRisk = getAnchorRisk(dp.entry, dp.stop, dp.initialStop, 0.05);
       const dpR =
         dp.status === 'OPEN'
           ? Number((((liveLtp - dp.entry) * dir) / anchorRisk).toFixed(2))
@@ -2463,7 +2595,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       const bo = b.status === 'OPEN' ? 0 : 1;
       return ao - bo;
     });
-  }, [paperTrades, daemonStateSync]);
+  }, [paperTrades, daemonStateSync, livePricesMap, globalLiveTicks]);
 
   const filteredPositions = useMemo(() => {
     return combinedPositions.filter((pt) => {
@@ -4850,7 +4982,15 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                         </td>
                         <td className="py-3 px-3 text-right">{pt.quantity}</td>
                         <td className="py-3 px-3 text-right">{formatAssetPrice(pt.entry, pt.symbol)}</td>
-                        <td className="py-3 px-3 text-right">{formatAssetPrice(pt.ltp, pt.symbol)}</td>
+                        <td className={`py-3 px-3 text-right font-semibold ${
+                          pt.status === 'OPEN'
+                            ? ((pt.side === 'BUY' ? pt.ltp >= pt.entry : pt.ltp <= pt.entry)
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400')
+                            : ''
+                        }`}>
+                          {formatAssetPrice(pt.ltp, pt.symbol)}
+                        </td>
                         <td className="py-3 px-3 text-right">
                           <div className={pt.trailingSlActive ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-rose-600 dark:text-rose-400'}>
                             {formatAssetPrice(pt.stopLoss, pt.symbol)}

@@ -449,6 +449,7 @@ export const AlgosEngine: React.FC = () => {
     const qty = strategy.lots * lotSize;
     if (!Number.isFinite(entryPrice) || entryPrice <= 5 || !Number.isFinite(stopLoss) || stopLoss <= 0) return false;
     if (side === 'BUY' && stopLoss >= entryPrice) return false;
+    if (side === 'SELL' && stopLoss <= entryPrice) return false;
 
     const plannedRiskInr = Math.abs(entryPrice - stopLoss) * qty;
     if (plannedRiskInr > maxDailyLossRef.current * 0.6) {
@@ -660,7 +661,14 @@ export const AlgosEngine: React.FC = () => {
                 showOnlyActiveOrConfirmed: false,
               }
             );
-            if ((csifNifty.status === 'BUY' || csifNifty.status === 'SELL') && csifNifty.confirmedEntry && csifNifty.stopLoss && csifNifty.target1_2R) {
+            if (
+              (csifNifty.status === 'BUY' || csifNifty.status === 'SELL') &&
+              csifNifty.setupScore >= 80 &&
+              (csifNifty.chochConfirmed || csifNifty.bosConfirmed) &&
+              csifNifty.confirmedEntry &&
+              csifNifty.stopLoss &&
+              csifNifty.target1_2R
+            ) {
               crtSide = csifNifty.status;
               crtLtp = csifNifty.ltp;
               crtEntry = csifNifty.confirmedEntry;
@@ -815,13 +823,25 @@ export const AlgosEngine: React.FC = () => {
           cumV += v;
         }
         const vwap = cumV > 0 ? cumPV / cumV : closes[closes.length - 1];
-        const i = recent.length - 1;
-        const bullishCross = ema9[i - 1] <= ema21[i - 1] && ema9[i] > ema21[i] && closes[i] > vwap;
-        const bearishCross = ema9[i - 1] >= ema21[i - 1] && ema9[i] < ema21[i] && closes[i] < vwap;
+        // Evaluate crossover strictly on the last CLOSED 5m candle (length - 2) while confirming live price holds VWAP alignment
+        const closedIdx = recent.length - 2;
+        const liveIdx = recent.length - 1;
+        const bullishCross =
+          closedIdx >= 2 &&
+          ema9[closedIdx - 1] <= ema21[closedIdx - 1] &&
+          ema9[closedIdx] > ema21[closedIdx] &&
+          closes[closedIdx] > vwap &&
+          closes[liveIdx] > vwap;
+        const bearishCross =
+          closedIdx >= 2 &&
+          ema9[closedIdx - 1] >= ema21[closedIdx - 1] &&
+          ema9[closedIdx] < ema21[closedIdx] &&
+          closes[closedIdx] < vwap &&
+          closes[liveIdx] < vwap;
         if ((bullishCross || bearishCross) && !isBlockedByVegaOrderFlow(bullishCross ? 'BUY' : 'SELL')) {
-          const strike = Math.round(closes[i] / 50) * 50;
+          const strike = Math.round(closes[liveIdx] / 50) * 50;
           const optType: 'CE' | 'PE' = bullishCross ? 'CE' : 'PE';
-          const optLtp = resolveNiftyOptionLtp(strike, optType, closes[i]);
+          const optLtp = resolveNiftyOptionLtp(strike, optType, closes[liveIdx]);
           const vwapRisk = Math.min(18, Math.max(10, Math.round(optLtp * 0.18)));
           if (dispatchAlgoOrder({
             strategy: vwapStrat,

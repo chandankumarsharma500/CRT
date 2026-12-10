@@ -3,19 +3,27 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Bell,
+  BookOpen,
   Calendar,
+  Check,
   ChevronLeft,
   ChevronRight,
   Columns3,
+  Copy,
   ExternalLink,
   Globe,
   Layers,
   Maximize2,
   Minimize2,
   RefreshCw,
+  Send,
+  Smartphone,
   Terminal,
   TrendingDown,
   TrendingUp,
+  Volume2,
+  VolumeX,
+  X,
   Zap,
 } from 'lucide-react';
 import { YahooQuote } from '../services/yahooFinanceService';
@@ -45,6 +53,20 @@ import {
   INDIA_CRT_CORE_UNIVERSE,
   MonthlyDailyCRTResult,
 } from '../services/scanner5Service';
+import type { KathyLienSignal } from '../services/kathyLienSmaEngine';
+import type { Ema950Signal } from '../services/ema950Engine';
+import {
+  ensureAlertServiceWorker,
+  fireMobileTradeNotification,
+  getBrowserNotificationPermission,
+  getMobileAlertPrefs,
+  readSeenAlertTradeKeys,
+  requestMobileNotificationPermission,
+  saveMobileAlertPrefs,
+  saveSeenAlertTradeKeys,
+  unlockMobileAudio,
+  type MobileAlertPrefs,
+} from '../services/mobileAlertService';
 
 interface UnifiedCommandCenterProps {
   darkMode: boolean;
@@ -60,7 +82,7 @@ interface UnifiedCommandCenterProps {
 }
 
 type DeskLayoutMode = 'RADAR' | 'SPLIT_3';
-type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5';
+type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50';
 type DirectionFilter = 'ALL' | 'BULLISH' | 'BEARISH';
 
 interface LocalIndiaAlgoOrder {
@@ -142,7 +164,7 @@ interface SnapshotPayload {
 
 interface UnifiedSignalRow {
   id: string;
-  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5';
+  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50';
   sourceLabel: string;
   symbol: string;
   displayName: string;
@@ -186,8 +208,8 @@ const MARKET_BUCKET_META: Record<
     currency: 'USD',
   },
   FOREX: {
-    label: 'Forex Majors',
-    sub: 'NZDUSD, USDJPY',
+    label: 'Forex Majors & EUR',
+    sub: 'EURAUD, EURNZD, EURUSD, NZDUSD, USDJPY',
     currency: 'USD',
   },
   US_GLOBAL: {
@@ -219,7 +241,14 @@ function resolveMarketBucket(
   if (cat.includes('gold') || cat.includes('silver') || sym.includes('XAU') || sym.includes('XAG')) {
     return 'METALS';
   }
-  if (cat.includes('forex') || sym === 'NZDUSD' || sym === 'USDJPY') {
+  if (
+    cat.includes('forex') ||
+    sym === 'NZDUSD' ||
+    sym === 'USDJPY' ||
+    sym === 'EURAUD' ||
+    sym === 'EURNZD' ||
+    sym === 'EURUSD'
+  ) {
     return 'FOREX';
   }
   return 'US_GLOBAL';
@@ -347,12 +376,46 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     globalActiveSetups?: number;
     cycleCount?: number;
     globalTrades: FusionPaperTrade[];
+    kathyLienSignals?: KathyLienSignal[];
+    ema950Signals?: Ema950Signal[];
+    recentAlertEvents?: Array<{
+      id: string;
+      kind: 'OPEN' | 'EXIT';
+      symbol: string;
+      shortCode: string;
+      side: 'BUY' | 'SELL';
+      strategyLabel: string;
+      price: number;
+      stopLoss?: number;
+      target?: number;
+      pnlText?: string;
+      title: string;
+      body: string;
+      timestampMs: number;
+      timeLabel: string;
+    }>;
+    alertStatus?: {
+      enabled: boolean;
+      notifyOnOpen: boolean;
+      notifyOnExit: boolean;
+      ntfyEnabled: boolean;
+      ntfyTopic: string;
+      hasTelegram: boolean;
+      telegramChatId: string;
+      whatsappEnabled: boolean;
+      whatsappPhone: string;
+      whatsappProvider: 'callmebot' | 'meta_cloud' | 'twilio';
+      hasWhatsappCreds: boolean;
+      lastAlertAt: string | null;
+      lastAlertSummary: string | null;
+      lastAlertError: string | null;
+    };
     positions: Array<{
       id: string;
       symbol: string;
       shortCode: string;
       strategyCode: string;
-      side: 'BUY';
+      side: 'BUY' | 'SELL';
       entry: number;
       stop: number;
       initialStop?: number;
@@ -361,13 +424,62 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       trailingSlActive?: boolean;
       target: number;
       quantity: number;
+      ltp?: number;
       status: 'OPEN' | 'TARGET_HIT' | 'SL_HIT' | 'TRAIL_SL_HIT' | 'SQUARED_OFF';
       exitPrice?: number;
       realizedPnl?: number;
       recordedAt: string;
     }>;
     globalLastRunAt?: string | null;
-  }>({ globalTrades: [], positions: [] });
+  }>({ globalTrades: [], kathyLienSignals: [], ema950Signals: [], recentAlertEvents: [], positions: [] });
+
+  // Mobile Trade Alerts & Strategy Playbook Modal State
+  const [alertModalOpen, setAlertModalOpen] = useState<boolean>(false);
+  const [playbookModalOpen, setPlaybookModalOpen] = useState<boolean>(false);
+  const [alertPrefs, setAlertPrefs] = useState<MobileAlertPrefs>(() => getMobileAlertPrefs());
+  const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
+    getBrowserNotificationPermission()
+  );
+  const [liveAlertToast, setLiveAlertToast] = useState<{
+    id: string;
+    title: string;
+    body: string;
+    side: 'BUY' | 'SELL';
+    kind: 'OPEN' | 'EXIT';
+    timeLabel: string;
+  } | null>(null);
+  const seenAlertKeysRef = useRef<Set<string>>(readSeenAlertTradeKeys());
+  const daemonHydratedForAlertRef = useRef<boolean>(false);
+  const localHydratedForAlertRef = useRef<boolean>(false);
+
+  // Mobile Alert Modal Form State (synced to 24/7 Server Daemon)
+  const [srvNtfyEnabled, setSrvNtfyEnabled] = useState<boolean>(true);
+  const [srvNtfyTopic, setSrvNtfyTopic] = useState<string>('');
+  const [srvTgBotToken, setSrvTgBotToken] = useState<string>('');
+  const [srvTgChatId, setSrvTgChatId] = useState<string>('');
+  const [srvWaEnabled, setSrvWaEnabled] = useState<boolean>(false);
+  const [srvWaPhone, setSrvWaPhone] = useState<string>('917870641435');
+  const [srvWaProvider, setSrvWaProvider] = useState<'callmebot' | 'meta_cloud' | 'twilio'>('callmebot');
+  const [srvWaApiKey, setSrvWaApiKey] = useState<string>('');
+  const [alertSaving, setAlertSaving] = useState<boolean>(false);
+  const [alertTesting, setAlertTesting] = useState<boolean>(false);
+  const [alertFeedback, setAlertFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [topicCopied, setTopicCopied] = useState<boolean>(false);
+
+  useEffect(() => {
+    ensureAlertServiceWorker();
+    const unlock = () => unlockMobileAudio();
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
+    window.addEventListener('touchstart', unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    };
+  }, []);
+
+  useEffect(() => {
+    saveMobileAlertPrefs(alertPrefs);
+  }, [alertPrefs]);
 
   useEffect(() => {
     try {
@@ -387,9 +499,21 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         globalActiveSetups: Number(d.globalActiveSetups ?? 0),
         cycleCount: Number(d.cycleCount ?? 0),
         globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
+        kathyLienSignals: Array.isArray(d.kathyLienSignals) ? d.kathyLienSignals : [],
+        ema950Signals: Array.isArray(d.ema950Signals) ? d.ema950Signals : [],
+        recentAlertEvents: Array.isArray(d.recentAlertEvents) ? d.recentAlertEvents : [],
+        alertStatus: d.alertStatus ?? undefined,
         positions: Array.isArray(d.positions) ? d.positions : [],
         globalLastRunAt: d.globalLastRunAt ?? null,
       });
+      if (d.alertStatus) {
+        setSrvNtfyEnabled(Boolean(d.alertStatus.ntfyEnabled));
+        if (d.alertStatus.ntfyTopic) setSrvNtfyTopic((prev) => prev || d.alertStatus.ntfyTopic);
+        if (d.alertStatus.telegramChatId) setSrvTgChatId((prev) => prev || d.alertStatus.telegramChatId);
+        setSrvWaEnabled(Boolean(d.alertStatus.whatsappEnabled));
+        if (d.alertStatus.whatsappPhone) setSrvWaPhone((prev) => prev || d.alertStatus.whatsappPhone);
+        if (d.alertStatus.whatsappProvider) setSrvWaProvider(d.alertStatus.whatsappProvider);
+      }
       if (!daemonBootTriggerRef.current && !d.globalLastRunAt) {
         daemonBootTriggerRef.current = true;
         fetch('/api/algos5/daemon/config', {
@@ -401,16 +525,20 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           .then((res) => {
             const nextState = res?.state || res;
             if (nextState && Array.isArray(nextState.globalTrades)) {
-              setDaemonBook({
+              setDaemonBook((prev) => ({
                 enabled: nextState.enabled !== false,
                 autoExecute: nextState.autoExecute !== false,
                 lastRunAt: nextState.lastRunAt ?? null,
                 globalActiveSetups: Number(nextState.globalActiveSetups ?? 0),
                 cycleCount: Number(nextState.cycleCount ?? 0),
                 globalTrades: nextState.globalTrades,
+                kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
+                ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
+                recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
+                alertStatus: nextState.alertStatus ?? prev.alertStatus,
                 positions: Array.isArray(nextState.positions) ? nextState.positions : [],
                 globalLastRunAt: nextState.globalLastRunAt ?? null,
-              });
+              }));
             }
           })
           .catch(() => {});
@@ -431,16 +559,20 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         const res = await resp.json();
         const nextState = res?.state || res;
         if (nextState && Array.isArray(nextState.globalTrades)) {
-          setDaemonBook({
+          setDaemonBook((prev) => ({
             enabled: nextState.enabled !== false,
             autoExecute: nextState.autoExecute !== false,
             lastRunAt: nextState.lastRunAt ?? null,
             globalActiveSetups: Number(nextState.globalActiveSetups ?? 0),
             cycleCount: Number(nextState.cycleCount ?? 0),
             globalTrades: nextState.globalTrades,
+            kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
+            ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
+            recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
+            alertStatus: nextState.alertStatus ?? prev.alertStatus,
             positions: Array.isArray(nextState.positions) ? nextState.positions : [],
             globalLastRunAt: nextState.globalLastRunAt ?? null,
-          });
+          }));
         }
       }
     } catch {} finally {
@@ -738,11 +870,18 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   const resolveIndiaLiveQuote = useCallback(
     (sym: string): YahooQuote | undefined => {
       const clean = sym.toUpperCase();
-      if (clean === '^NSEI' || clean === 'NIFTY') return quotes['nifty'];
-      if (clean === '^NSEBANK' || clean === 'BANKNIFTY') return quotes['bank_nifty'];
+      if (clean === '^NSEI' || clean === 'NIFTY' || clean === 'NIFTY 50') return quotes['nifty'];
+      if (clean === '^NSEBANK' || clean === 'BANKNIFTY' || clean === 'BANK NIFTY') return quotes['bank_nifty'];
       if (clean === '^BSESN' || clean === 'SENSEX') return quotes['sensex'];
       if (clean === 'NIFTY_FIN_SERVICE.NS' || clean === 'FINNIFTY') return quotes['fin_nifty'];
-      if (clean === '^NSEMDCP50' || clean === 'MIDCPNIFTY') return quotes['midcap'];
+      if (clean === '^NSEMDCP50' || clean === 'MIDCPNIFTY' || clean === 'MIDCAP 50') return quotes['midcap'];
+      if (clean === '^NSMIDCP' || clean === 'NIFTY NEXT 50') return quotes['next_50'];
+      if (clean === '^CNXIT' || clean === 'NIFTY IT') return quotes['nifty_it'];
+      if (clean === '^CNXAUTO' || clean === 'NIFTY AUTO') return quotes['nifty_auto'];
+      if (clean === '^CNXFMCG' || clean === 'NIFTY FMCG') return quotes['nifty_fmcg'];
+      if (clean === '^CNXPHARMA' || clean === 'NIFTY PHARMA') return quotes['nifty_pharma'];
+      if (clean === '^CNXMETAL' || clean === 'NIFTY METAL') return quotes['nifty_metal'];
+      if (clean === '^CNXPSUBANK' || clean === 'PSU BANK') return quotes['psu_bank'];
       return Object.values(quotes).find((q) => q.symbol?.toUpperCase() === clean);
     },
     [quotes]
@@ -859,6 +998,79 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       });
     }
 
+    // 4. Kathy Lien 20/200 SMA Pullback Strategy (Optimal Market x Timeframe daemon scan)
+    for (const kl of daemonBook.kathyLienSignals || []) {
+      if (kl.status === 'NO_CROSS') continue;
+      const isIndia = kl.exchange === 'INDEX';
+      const gTick = !isIndia ? globalTicks[kl.symbol] : undefined;
+      const indQ = isIndia ? resolveIndiaLiveQuote(kl.symbol) : undefined;
+      const rawLive = gTick && gTick.price > 0 ? gTick.price : indQ && indQ.price > 0 ? indQ.price : kl.ltp;
+      const livePrice = roundToTick(rawLive, kl.tickSize);
+      const isReady = kl.status === 'ENTRY_READY';
+      const isDeveloping = kl.status === 'WAITING_PULLBACK_BREAK';
+      out.push({
+        id: `KL:${kl.id}`,
+        source: 'KATHY_LIEN',
+        sourceLabel: `Kathy Lien ${kl.timeframe} SMA${kl.autoTradeEligible ? ' · AUTO' : ''}`,
+        symbol: kl.shortCode,
+        displayName: kl.name,
+        timeframeLabel: `${kl.timeframe} · 20/200 SMA Pullback`,
+        direction: kl.side === 'BUY' ? 'BULLISH' : 'BEARISH',
+        statusLabel: kl.status === 'ENTRY_READY' ? kl.side : kl.status === 'WAITING_PULLBACK_BREAK' ? 'PULLBACK WAIT' : 'TREND ALIGNED',
+        isReady,
+        isDeveloping,
+        score: kl.score,
+        price: livePrice,
+        priceFormatted: formatAssetPrice(livePrice, kl.symbol, kl.exchange, kl.tickSize),
+        changePercent: gTick ? gTick.changePercent : indQ ? indQ.changePercent : null,
+        entryFormatted: formatAssetPrice(kl.entryPrice, kl.symbol, kl.exchange, kl.tickSize),
+        slFormatted: formatAssetPrice(kl.stopLoss, kl.symbol, kl.exchange, kl.tickSize),
+        targetFormatted: formatAssetPrice(kl.target1_2R, kl.symbol, kl.exchange, kl.tickSize),
+        reason: kl.reason,
+        currency: isIndia ? 'INR' : 'USD_FX',
+        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
+      });
+    }
+
+    // 5. 9 & 50 EMA Advance Scalping Strategy (ALL Markets · Sideways Market Filtered)
+    for (const em of daemonBook.ema950Signals || []) {
+      if (em.status === 'NO_SETUP') continue;
+      const isIndia = em.exchange === 'INDEX';
+      const gTick = !isIndia ? globalTicks[em.symbol] : undefined;
+      const indQ = isIndia ? resolveIndiaLiveQuote(em.symbol) : undefined;
+      const rawLive = gTick && gTick.price > 0 ? gTick.price : indQ && indQ.price > 0 ? indQ.price : em.ltp;
+      const livePrice = roundToTick(rawLive, em.tickSize);
+      const isReady = em.status === 'ENTRY_READY';
+      const isDeveloping = em.status === 'WAITING_NEXT_CANDLE_BREAK';
+      out.push({
+        id: `EMA950:${em.id}`,
+        source: 'EMA_9_50',
+        sourceLabel: `9/50 EMA ${em.timeframe}${em.autoTradeEligible ? ' · AUTO' : ''}`,
+        symbol: em.shortCode,
+        displayName: em.optionStrikeHint ? `${em.name} (${em.optionStrikeHint})` : em.name,
+        timeframeLabel: `${em.timeframe} · ${em.setupLabel}`,
+        direction: em.status === 'SIDEWAYS_SKIP' ? 'NEUTRAL' : em.side === 'BUY' ? 'BULLISH' : 'BEARISH',
+        statusLabel:
+          em.status === 'ENTRY_READY'
+            ? em.side
+            : em.status === 'WAITING_NEXT_CANDLE_BREAK'
+            ? 'WAITING BREAK'
+            : 'SIDEWAYS SKIP',
+        isReady,
+        isDeveloping,
+        score: em.score,
+        price: livePrice,
+        priceFormatted: formatAssetPrice(livePrice, em.symbol, em.exchange, em.tickSize),
+        changePercent: gTick ? gTick.changePercent : indQ ? indQ.changePercent : null,
+        entryFormatted: formatAssetPrice(em.entryPrice, em.symbol, em.exchange, em.tickSize),
+        slFormatted: formatAssetPrice(em.stopLoss, em.symbol, em.exchange, em.tickSize),
+        targetFormatted: formatAssetPrice(em.target1_2R, em.symbol, em.exchange, em.tickSize),
+        reason: em.reason,
+        currency: isIndia ? 'INR' : 'USD_FX',
+        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
+      });
+    }
+
     const dedupedOut: UnifiedSignalRow[] = [];
     const seenSignalIds = new Set<string>();
     for (const item of out) {
@@ -880,6 +1092,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     globalTicks,
     csifGlobalSnap,
     csifIndiaSnap,
+    daemonBook.kathyLienSignals,
+    daemonBook.ema950Signals,
     onOpenTerminal,
     onOpenGlobalIntel,
     onOpenAlgos5,
@@ -889,7 +1103,14 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     return unifiedSignals.filter((row) => {
       if (sourceFilter !== 'ALL' && row.source !== sourceFilter) return false;
       if (dirFilter !== 'ALL' && row.direction !== dirFilter) return false;
-      if (readyOnly && !row.isReady && row.statusLabel !== 'WAITING FOR RETEST' && row.statusLabel !== 'FVG FORMED – RETEST PENDING') {
+      if (
+        readyOnly &&
+        !row.isReady &&
+        row.statusLabel !== 'WAITING FOR RETEST' &&
+        row.statusLabel !== 'FVG FORMED – RETEST PENDING' &&
+        row.statusLabel !== 'PULLBACK WAIT' &&
+        row.statusLabel !== 'WAITING BREAK'
+      ) {
         return false;
       }
       return true;
@@ -1127,7 +1348,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     for (const dp of daemonBook.positions) {
       const isOpen = dp.status === 'OPEN';
       const q = resolveIndiaLiveQuote(dp.symbol);
-      const live = isOpen && q && q.price > 0 ? q.price : (dp.exitPrice || dp.entry);
+      const live = isOpen
+        ? ((q && q.price > 0 ? q.price : 0) || (dp.ltp && dp.ltp > 0 ? dp.ltp : 0) || dp.peakPrice || dp.entry)
+        : (dp.exitPrice || dp.ltp || dp.entry);
       const dir = dp.side === 'BUY' ? 1 : -1;
       const pnl = isOpen
         ? Number(((live - dp.entry) * dp.quantity * dir).toFixed(2))
@@ -1191,6 +1414,243 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     () => unifiedAllTrades.filter((t) => t.isOpen),
     [unifiedAllTrades]
   );
+
+  // Real-time Mobile Alert Watcher: fires OS ServiceWorker notification, chime, vibration & toast on ANY new trade open/exit
+  useEffect(() => {
+    const seen = seenAlertKeysRef.current;
+    const nowMs = Date.now();
+    let seenDirty = false;
+    const hasDaemonData =
+      daemonBook.globalTrades.length > 0 ||
+      daemonBook.positions.length > 0 ||
+      (daemonBook.recentAlertEvents?.length ?? 0) > 0 ||
+      Boolean(daemonBook.globalLastRunAt || daemonBook.lastRunAt);
+
+    // 1. Watch 24/7 Server Daemon recentAlertEvents (instant mirror for mobile browser)
+    const srvEvents = daemonBook.recentAlertEvents ?? [];
+    if (hasDaemonData) {
+      if (!daemonHydratedForAlertRef.current) {
+        daemonHydratedForAlertRef.current = true;
+        for (const ev of srvEvents) {
+          const evKey = `SRV:${ev.id}`;
+          if (!seen.has(evKey) && nowMs - ev.timestampMs > 2 * 60_000) {
+            seen.add(evKey);
+            seenDirty = true;
+          }
+        }
+      }
+      for (const ev of srvEvents) {
+        const evKey = `SRV:${ev.id}`;
+        if (seen.has(evKey)) continue;
+        seen.add(evKey);
+        seenDirty = true;
+        if (nowMs - ev.timestampMs <= 5 * 60_000) {
+          const allowType =
+            (ev.kind === 'OPEN' && alertPrefs.notifyOnOpen) ||
+            (ev.kind === 'EXIT' && alertPrefs.notifyOnExit);
+          if (allowType) {
+            setLiveAlertToast({
+              id: ev.id,
+              title: ev.title,
+              body: ev.body,
+              side: ev.side,
+              kind: ev.kind,
+              timeLabel: ev.timeLabel,
+            });
+            void fireMobileTradeNotification({
+              title: ev.title,
+              body: ev.body,
+              tag: evKey,
+              kind: ev.kind === 'EXIT' ? 'EXIT' : ev.side,
+            });
+          }
+        }
+      }
+    }
+
+    // 2. Watch unifiedAllTrades (covers Global Intel, India Algo Bots, Algos 5.0 & Kathy Lien trades)
+    const isInitialLocal = !localHydratedForAlertRef.current;
+    if (isInitialLocal) {
+      localHydratedForAlertRef.current = true;
+    }
+
+    for (const t of unifiedAllTrades) {
+      const stateKey = `TRD:${t.id}:${t.isOpen ? 'OPEN' : t.status}`;
+      if (seen.has(stateKey)) continue;
+
+      const isDaemonTrade = t.id.startsWith('DMN24:') || t.id.startsWith('DMN:');
+      const isFreshTrade = nowMs - t.openedAtMs < 5 * 60_000;
+
+      // On first mount, seed historical trades silently unless newly opened within last 2 mins
+      if (isInitialLocal && !isFreshTrade) {
+        seen.add(stateKey);
+        seenDirty = true;
+        continue;
+      }
+      if (isDaemonTrade && !hasDaemonData) {
+        seen.add(stateKey);
+        seenDirty = true;
+        continue;
+      }
+
+      seen.add(stateKey);
+      seenDirty = true;
+
+      // Daemon trades already emit recentAlertEvents; avoid double-toasting if SRV event just fired,
+      // while ensuring client-only trades (GLB:, IND:, CSIF:) always fire mobile alert + server relay.
+      if (!isDaemonTrade) {
+        const kind: 'OPEN' | 'EXIT' = t.isOpen ? 'OPEN' : 'EXIT';
+        const allowType =
+          (kind === 'OPEN' && alertPrefs.notifyOnOpen) ||
+          (kind === 'EXIT' && alertPrefs.notifyOnExit);
+        if (allowType) {
+          const title =
+            kind === 'OPEN'
+              ? `NEW TRADE: ${t.side} ${t.symbol}`
+              : `${t.status.replace(/_/g, ' ')}: ${t.symbol}`;
+          const body =
+            kind === 'OPEN'
+              ? `${t.engineLabel} (${t.modelTag})\nEntry: ${t.formattedEntry} | Live: ${t.formattedLive}`
+              : `${t.side} ${t.symbol} (${t.modelTag}) closed · PnL: ${t.formattedPnl}`;
+          const timeLabel = new Date().toLocaleTimeString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            hour12: false,
+          });
+          setLiveAlertToast({
+            id: stateKey,
+            title,
+            body,
+            side: t.side,
+            kind,
+            timeLabel,
+          });
+          void fireMobileTradeNotification({
+            title,
+            body,
+            tag: stateKey,
+            kind: kind === 'EXIT' ? 'EXIT' : t.side,
+          });
+          // Relay client-generated trade to server alert dispatcher (ntfy / Telegram / WhatsApp)
+          fetch('/api/algos5/alerts/client-trade', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              dedupeKey: stateKey,
+              kind,
+              symbol: t.symbol,
+              shortCode: t.symbol,
+              side: t.side,
+              strategyLabel: `${t.engineLabel} · ${t.modelTag}`,
+              price: t.isOpen ? t.entry : t.live,
+              stopLoss: t.sl || undefined,
+              target: t.target || undefined,
+              pnlText: kind === 'EXIT' ? t.formattedPnl : undefined,
+              title,
+              body,
+            }),
+          }).catch(() => {});
+        }
+      }
+    }
+
+    if (seenDirty) {
+      saveSeenAlertTradeKeys(seen);
+    }
+  }, [unifiedAllTrades, daemonBook.recentAlertEvents, daemonBook.globalTrades.length, daemonBook.positions.length, daemonBook.globalLastRunAt, daemonBook.lastRunAt, alertPrefs.notifyOnOpen, alertPrefs.notifyOnExit]);
+
+  const handleEnableMobileBrowserAlert = useCallback(async () => {
+    unlockMobileAudio();
+    const perm = await requestMobileNotificationPermission();
+    setNotifPerm(perm);
+    if (perm === 'granted') {
+      setAlertPrefs((prev) => ({ ...prev, browserEnabled: true, soundEnabled: true, vibrationEnabled: true }));
+      const res = await fireMobileTradeNotification({
+        title: 'Mobile Trade Alerts Active',
+        body: 'Naya trade bante hi mobile par notification, sound aur vibration turant aayega.',
+        tag: 'smc-alert-enabled',
+        kind: 'BUY',
+      });
+      setAlertFeedback({
+        ok: true,
+        msg: res.osShown
+          ? 'Mobile Browser Push + Sound + Vibration activate ho gaya!'
+          : 'Browser notification enabled hai; device vibration & sound active.',
+      });
+    } else if (perm === 'denied') {
+      setAlertFeedback({
+        ok: false,
+        msg: 'Chrome/Browser me Notification blocked hai. Site Settings -> Notifications Allow karein, ya neeche ntfy App use karein (24/7 reliable).',
+      });
+    } else {
+      setAlertFeedback({
+        ok: false,
+        msg: 'Browser permission prompt dismissed — dubara Allow tap karein ya ntfy App connect karein.',
+      });
+    }
+  }, []);
+
+  const handleSaveServerAlerts = useCallback(async () => {
+    setAlertSaving(true);
+    setAlertFeedback(null);
+    try {
+      const payload: Record<string, unknown> = {
+        enabled: true,
+        notifyOnOpen: alertPrefs.notifyOnOpen,
+        notifyOnExit: alertPrefs.notifyOnExit,
+        ntfyEnabled: srvNtfyEnabled,
+        ntfyTopic: srvNtfyTopic.trim(),
+        whatsappEnabled: srvWaEnabled,
+        whatsappPhone: srvWaPhone.trim(),
+        whatsappProvider: srvWaProvider,
+      };
+      if (srvTgBotToken.trim()) payload.telegramBotToken = srvTgBotToken.trim();
+      if (srvTgChatId.trim()) payload.telegramChatId = srvTgChatId.trim();
+      if (srvWaApiKey.trim()) payload.whatsappApiKey = srvWaApiKey.trim();
+
+      const resp = await fetch('/api/algos5/alerts/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || !json?.ok) {
+        setAlertFeedback({ ok: false, msg: json?.error || 'Server alert settings save nahi ho paayi.' });
+      } else {
+        setDaemonBook((prev) => ({ ...prev, alertStatus: json.alertStatus }));
+        setAlertFeedback({ ok: true, msg: '24/7 Server Trade Alert settings save ho gayi!' });
+      }
+    } catch (e) {
+      setAlertFeedback({ ok: false, msg: e instanceof Error ? e.message : 'Network error' });
+    } finally {
+      setAlertSaving(false);
+    }
+  }, [alertPrefs.notifyOnOpen, alertPrefs.notifyOnExit, srvNtfyEnabled, srvNtfyTopic, srvTgBotToken, srvTgChatId, srvWaEnabled, srvWaPhone, srvWaProvider, srvWaApiKey]);
+
+  const handleSendTestMobileAlert = useCallback(async () => {
+    unlockMobileAudio();
+    setAlertTesting(true);
+    setAlertFeedback(null);
+    try {
+      await handleEnableMobileBrowserAlert();
+      const resp = await fetch('/api/algos5/alerts/test', { method: 'POST' });
+      const json = await resp.json().catch(() => ({}));
+      if (resp.ok && json?.ok) {
+        const ch = (json.channels || {}) as Record<string, { ok: boolean; detail: string }>;
+        const summary = Object.entries(ch)
+          .map(([k, v]) => `${k.toUpperCase()}: ${v.ok ? 'OK' : v.detail}`)
+          .join(' · ');
+        setDaemonBook((prev) => ({ ...prev, alertStatus: json.alertStatus ?? prev.alertStatus }));
+        setAlertFeedback({
+          ok: true,
+          msg: summary ? `Test Alert sent! (${summary})` : 'Mobile browser & toast test alert bheja gaya!',
+        });
+      }
+    } catch (e) {
+      setAlertFeedback({ ok: false, msg: e instanceof Error ? e.message : 'Test alert failed' });
+    } finally {
+      setAlertTesting(false);
+    }
+  }, [handleEnableMobileBrowserAlert]);
 
   const filteredBookTrades = useMemo(() => {
     return unifiedAllTrades.filter((t) => {
@@ -1531,7 +1991,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     const ind = unifiedSignals.filter((s) => s.source === 'INDIA_TERMINAL' && s.isReady).length;
     const glb = unifiedSignals.filter((s) => s.source === 'GLOBAL_INTEL' && s.isReady).length;
     const a5 = unifiedSignals.filter((s) => s.source === 'ALGOS_5' && s.isReady).length;
-    return { total: ind + glb + a5, ind, glb, a5 };
+    const kl = unifiedSignals.filter((s) => s.source === 'KATHY_LIEN' && s.isReady).length;
+    const ema = unifiedSignals.filter((s) => s.source === 'EMA_9_50' && s.isReady).length;
+    return { total: ind + glb + a5 + kl + ema, ind, glb, a5, kl, ema };
   }, [unifiedSignals]);
 
   const indiaIndexTape = useMemo(
@@ -1551,7 +2013,21 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     if (globalFeed?.instruments && globalFeed.instruments.length > 0) {
       return globalFeed.instruments;
     }
-    const order = ['BTCUSD', 'SOLUSD', 'ETHUSDT.P', 'XAGUSD', 'XAUTUSD.P', 'XAUUSDT.P', 'NZDUSD', 'USDJPY', 'US30', 'DXY'];
+    const order = [
+      'BTCUSD',
+      'SOLUSD',
+      'ETHUSDT.P',
+      'XAGUSD',
+      'XAUTUSD.P',
+      'XAUUSDT.P',
+      'EURAUD',
+      'EURNZD',
+      'EURUSD',
+      'NZDUSD',
+      'USDJPY',
+      'US30',
+      'DXY',
+    ];
     return order
       .map((sym) => globalTicks[sym])
       .filter((t): t is GlobalLiveTick => Boolean(t && t.price > 0))
@@ -1597,9 +2073,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
             <span>Terminal India ({marketHours.status})</span>
             <span aria-hidden="true">·</span>
-            <span>Global 10 ({globalFeed?.activeGlobalSession || 'Syncing'})</span>
+            <span>Global 13 ({globalFeed?.activeGlobalSession || 'Syncing'})</span>
             <span aria-hidden="true">·</span>
-            <span>Algos 5.0 CSIF</span>
+            <span>Algos 5.0 CSIF + Kathy Lien SMA + 9/50 EMA Scalp</span>
             <span aria-hidden="true">·</span>
             <span>Broker: {activeBrokerId} ({executionMode})</span>
           </div>
@@ -1644,6 +2120,34 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           </button>
 
           <button
+            onClick={() => {
+              unlockMobileAudio();
+              setNotifPerm(getBrowserNotificationPermission());
+              setAlertModalOpen(true);
+            }}
+            className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+              notifPerm === 'granted' || daemonBook.alertStatus?.ntfyEnabled || daemonBook.alertStatus?.hasTelegram || daemonBook.alertStatus?.hasWhatsappCreds
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                : 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+            }`}
+          >
+            <Bell size={13} />
+            <span>
+              {notifPerm === 'granted' || daemonBook.alertStatus?.ntfyEnabled
+                ? 'Mobile Alerts ON'
+                : 'Enable Mobile Alerts'}
+            </span>
+          </button>
+
+          <button
+            onClick={() => setPlaybookModalOpen(true)}
+            className="px-3 py-2 rounded-lg text-xs font-semibold border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
+          >
+            <BookOpen size={13} />
+            <span>Strategy Playbook</span>
+          </button>
+
+          <button
             onClick={() => onOpenAlgos5('global', 'global')}
             className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
           >
@@ -1653,15 +2157,47 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         </div>
       </div>
 
+      {/* Live Trade Alert Toast Banner (Instant Pop on Trade Open / Exit) */}
+      {liveAlertToast && (
+        <div
+          className={`rounded-xl border px-4 py-3 flex items-start justify-between gap-3 shadow-sm ${
+            liveAlertToast.kind === 'OPEN'
+              ? liveAlertToast.side === 'BUY'
+                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-900 dark:text-emerald-200'
+                : 'bg-rose-500/10 border-rose-500/40 text-rose-900 dark:text-rose-200'
+              : 'bg-sky-500/10 border-sky-500/40 text-sky-900 dark:text-sky-200'
+          }`}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Bell size={16} className="mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-xs sm:text-sm font-bold flex flex-wrap items-center gap-2">
+                <span>{liveAlertToast.title}</span>
+                <span className="text-[11px] font-mono opacity-75">{liveAlertToast.timeLabel} IST</span>
+              </div>
+              <div className="text-xs mt-0.5 whitespace-pre-line opacity-90">{liveAlertToast.body}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLiveAlertToast(null)}
+            className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+            aria-label="Close alert toast"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* 4-Cell Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-px bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="bg-white dark:bg-slate-950 p-3 sm:p-4 min-w-0">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Ready Signals (All 3)</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">Ready Signals (All Strategies)</div>
           <div className="mt-1 text-xl sm:text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
             {readyCounts.total}
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            Terminal {readyCounts.ind} · Global {readyCounts.glb} · 5.0 {readyCounts.a5}
+            Ind {readyCounts.ind} · Glb {readyCounts.glb} · 5.0 {readyCounts.a5} · KL {readyCounts.kl} · EMA {readyCounts.ema}
           </div>
         </div>
 
@@ -1671,7 +2207,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             {indiaIndexTape.length + liveGlobalCount} Feeds Live
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            India {indiaIndexTape.length} · Global {liveGlobalCount}/{globalInstrumentsList.length || 10} (Prices Only)
+            India {indiaIndexTape.length} · Global {liveGlobalCount}/{globalInstrumentsList.length || 13} (Prices Only)
           </div>
         </div>
 
@@ -2794,9 +3330,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             <div className="xl:col-span-7 min-w-0 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-3 sm:p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div className="min-w-0">
-                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Global 10 Live Matrix</h2>
+                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">Global 13 Live Matrix (incl. EUR Pairs)</h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {liveGlobalCount}/{globalInstrumentsList.length || 10} Live WS &amp; 1.5s Ticks · {globalFeed?.activeGlobalSession || 'Streaming'}{latestGlobalTickLabel ? ` · ${latestGlobalTickLabel} IST` : ''}
+                    {liveGlobalCount}/{globalInstrumentsList.length || 13} Live WS &amp; 1.5s Ticks · {globalFeed?.activeGlobalSession || 'Streaming'}{latestGlobalTickLabel ? ` · ${latestGlobalTickLabel} IST` : ''}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 shrink-0">
@@ -2867,10 +3403,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar max-w-full">
                   {(
                     [
-                      ['ALL', 'All 3'],
+                      ['ALL', 'All Strategies'],
+                      ['EMA_9_50', '9 & 50 EMA Scalp'],
+                      ['KATHY_LIEN', 'Kathy Lien SMA (4H/1H/1D)'],
                       ['INDIA_TERMINAL', 'India Terminal'],
                       ['GLOBAL_INTEL', 'Global Intel'],
                       ['ALGOS_5', 'Algos 5.0'],
@@ -3018,6 +3556,389 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             </div>
           </section>
         </>
+      )}
+
+      {/* Mobile Trade Alerts Modal */}
+      {alertModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+          onClick={() => setAlertModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                  <Smartphone size={18} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Mobile Trade Alert Center
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Trade open / Target / SL hit hote hi mobile par instant notification + sound aayega.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAlertModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {/* 1. Browser Push + Sound + Vibration (Immediate in Chrome Android / iOS / Desktop) */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/50 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-slate-900 dark:text-white">
+                    1. Mobile Browser Notification + Sound + Vibration
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Status:{' '}
+                    <span className={notifPerm === 'granted' ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-amber-600 dark:text-amber-400 font-semibold'}>
+                      {notifPerm === 'granted' ? 'GRANTED (Active)' : notifPerm === 'denied' ? 'BLOCKED in Browser' : 'Permission Pending'}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleEnableMobileBrowserAlert}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Bell size={13} />
+                  <span>{notifPerm === 'granted' ? 'Re-Test Push' : 'Allow Push Now'}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={alertPrefs.soundEnabled}
+                    onChange={(e) => setAlertPrefs((p) => ({ ...p, soundEnabled: e.target.checked }))}
+                  />
+                  {alertPrefs.soundEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+                  <span>Alert Sound</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={alertPrefs.vibrationEnabled}
+                    onChange={(e) => setAlertPrefs((p) => ({ ...p, vibrationEnabled: e.target.checked }))}
+                  />
+                  <span>Phone Vibration</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={alertPrefs.notifyOnOpen}
+                    onChange={(e) => setAlertPrefs((p) => ({ ...p, notifyOnOpen: e.target.checked }))}
+                  />
+                  <span>New Trade Open</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={alertPrefs.notifyOnExit}
+                    onChange={(e) => setAlertPrefs((p) => ({ ...p, notifyOnExit: e.target.checked }))}
+                  />
+                  <span>Target / SL Exit</span>
+                </label>
+              </div>
+            </div>
+
+            {/* 2. 24/7 Background Phone Push via ntfy (Works even when browser is CLOSED!) */}
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold text-slate-900 dark:text-white">
+                    2. 24/7 Lock-Screen Mobile App Push (ntfy · Browser Band Ho Tab Bhi!)
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Phone me free <strong>ntfy</strong> app (Play Store / App Store) install karke ye topic subscribe karein — bina kisi API key ke 24/7 alert aayega.
+                  </div>
+                </div>
+                <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={srvNtfyEnabled}
+                    onChange={(e) => setSrvNtfyEnabled(e.target.checked)}
+                  />
+                  <span>ON</span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={srvNtfyTopic}
+                  onChange={(e) => setSrvNtfyTopic(e.target.value)}
+                  placeholder="smc-algo-topic"
+                  className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (srvNtfyTopic) {
+                      navigator.clipboard?.writeText(srvNtfyTopic).catch(() => {});
+                      setTopicCopied(true);
+                      setTimeout(() => setTopicCopied(false), 2000);
+                    }
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium flex items-center gap-1 text-slate-700 dark:text-slate-200"
+                >
+                  {topicCopied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} />}
+                  <span>{topicCopied ? 'Copied' : 'Copy'}</span>
+                </button>
+                {srvNtfyTopic && (
+                  <a
+                    href={`https://ntfy.sh/${encodeURIComponent(srvNtfyTopic.trim())}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-xs font-medium flex items-center gap-1"
+                  >
+                    <ExternalLink size={12} />
+                    <span>Open Topic</span>
+                  </a>
+                )}
+              </div>
+            </div>
+
+            {/* 3. Telegram & WhatsApp 24/7 Server Sync */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+              <div className="text-xs font-bold text-slate-900 dark:text-white">
+                3. Telegram &amp; WhatsApp 24/7 Server Alerts (Optional)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <input
+                  type="password"
+                  value={srvTgBotToken}
+                  onChange={(e) => setSrvTgBotToken(e.target.value)}
+                  placeholder={daemonBook.alertStatus?.hasTelegram ? 'Telegram Bot Token (Saved)' : 'Telegram Bot Token'}
+                  className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                />
+                <input
+                  type="text"
+                  value={srvTgChatId}
+                  onChange={(e) => setSrvTgChatId(e.target.value)}
+                  placeholder="Telegram Chat ID"
+                  className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                />
+              </div>
+
+              <div className="pt-1 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={srvWaEnabled}
+                    onChange={(e) => setSrvWaEnabled(e.target.checked)}
+                  />
+                  <span>WhatsApp 24/7 Auto Trade Alerts (+{srvWaPhone || '917870641435'})</span>
+                </label>
+                {srvWaEnabled && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={srvWaPhone}
+                      onChange={(e) => setSrvWaPhone(e.target.value)}
+                      placeholder="917870641435"
+                      className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                    />
+                    <input
+                      type="password"
+                      value={srvWaApiKey}
+                      onChange={(e) => setSrvWaApiKey(e.target.value)}
+                      placeholder={daemonBook.alertStatus?.hasWhatsappCreds ? 'CallMeBot API Key (Saved)' : 'CallMeBot API Key'}
+                      className="px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono"
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {daemonBook.alertStatus?.lastAlertAt && (
+              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                Last Server Alert: {daemonBook.alertStatus.lastAlertAt} · {daemonBook.alertStatus.lastAlertSummary}
+                {daemonBook.alertStatus.lastAlertError ? ` (Err: ${daemonBook.alertStatus.lastAlertError})` : ''}
+              </div>
+            )}
+
+            {alertFeedback && (
+              <div
+                className={`p-3 rounded-lg text-xs border ${
+                  alertFeedback.ok
+                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                    : 'bg-rose-500/10 text-rose-700 dark:text-rose-400 border-rose-500/30'
+                }`}
+              >
+                {alertFeedback.msg}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleSaveServerAlerts}
+                disabled={alertSaving}
+                className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+              >
+                {alertSaving ? 'Saving...' : 'Save Settings'}
+              </button>
+              <button
+                type="button"
+                onClick={handleSendTestMobileAlert}
+                disabled={alertTesting}
+                className="px-4 py-2 rounded-lg bg-slate-900 dark:bg-emerald-600 hover:bg-slate-800 dark:hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Send size={13} />
+                <span>{alertTesting ? 'Sending Test...' : 'Send Test Alert to Phone'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Complete Multi-Strategy Playbook Modal (Kab & Kaise Use Karein) */}
+      {playbookModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPlaybookModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-4xl rounded-2xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <BookOpen size={18} className="text-sky-500 shrink-0" />
+                  <span>Complete Algo Strategy Playbook (Kab aur Kaise Use Karein)</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Har market condition aur timeframe ke liye empirical backtest-verified rules — taaki strategies ek-doosre se clash na karein.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPlaybookModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* Strategy 1: 9 & 50 EMA Advance Scalping */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 md:col-span-2 bg-slate-50/70 dark:bg-slate-900/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      1. 9 &amp; 50 EMA Advance Scalping (ALL Markets)
+                    </span>
+                    <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                      India 15m (58% WR · +60R) / Crypto 5m (60% WR · +20R) / Metals 4H (55% WR)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                    <div className="space-y-1">
+                      <div className="font-semibold text-slate-900 dark:text-white">3 Exact Entry Setups</div>
+                      <p><strong>Setup A (50 EMA Main):</strong> Pin Bar ya Marubozu candle 50 EMA ke paas/across close ho, next candle High/Low break kare.</p>
+                      <p><strong>Setup B (9 → 50 Magnet):</strong> 9 EMA aur 50 EMA ke beech gap ho, 9 EMA par Pin Bar/Marubozu break de aur 50 EMA tak min 1:2 RR mile.</p>
+                      <p><strong>Setup C (9×50 Crossover):</strong> Sirf <strong>1m</strong> par leading crossover auto-trade hota hai (62.5% WR). 5m/15m/1H cross lagging hone se watchlist me rehta hai.</p>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="font-semibold text-slate-900 dark:text-white">Best Market × Timeframe</div>
+                      <p><strong>India Indices:</strong> 15m primary + 5m secondary. Option buying me sirf <strong>ITM / ATM strike</strong> lein, OTM avoid karein.</p>
+                      <p><strong>Crypto (24/7):</strong> 5m &amp; 15m (BTC, ETH, SOL) + 1m ETH/SOL cross.</p>
+                      <p><strong>Gold / Silver:</strong> Gold 1H &amp; 4H, Silver 15m &amp; 4H.</p>
+                      <p><strong>Forex &amp; US30/DXY:</strong> EURUSD/NZDUSD 1H, EURAUD 4H, US30 15m/1H/4H, DXY 1H/4H.</p>
+                    </div>
+                    <div className="space-y-1">
+                      <div className="font-semibold text-slate-900 dark:text-white">SL, Target &amp; Kab Avoid Karein</div>
+                      <p><strong>SL &amp; Target:</strong> SL = Signal candle High/Low. T1 = <strong>1:2 RR</strong>, T2 = Nearest Supply/Demand Zone (1R par auto Breakeven trail).</p>
+                      <p className="text-rose-600 dark:text-rose-400"><strong>Avoid (Strict):</strong> Sideways / Range-bound market me 50 EMA flat ho aur candles upar-neeche chop karein to trade NA lein (Engine auto SIDEWAYS SKIP karta hai). Forex 5m/15m aur EURNZD EMA par avoid karein.</p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Strategy 2: Kathy Lien 20/200 SMA */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      2. Kathy Lien 20/200 SMA Pullback
+                    </span>
+                    <span className="font-mono text-[11px] text-sky-600 dark:text-sky-400">4H / 1H / 1D</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    <strong>Kab Use Karein:</strong> Strong trending swing moves ke liye — jab 20 SMA, 200 SMA se Golden/Death cross karke door slope kare aur price 20 SMA par healthy pullback dekar High/Low break kare.
+                  </p>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    <strong>Best Pairs:</strong> EURNZD 4H (100% WR), EURAUD 4H, NZDUSD 4H/1H, DXY 4H, Gold 4H/1D, BTC/ETH 1H/1D, SOL 4H/1D, India Indices 1H/4H.
+                  </p>
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                    <strong>Avoid:</strong> USDJPY, US30 aur 15m/30m intraday noise par auto-blocked hai.
+                  </p>
+                </div>
+
+                {/* Strategy 3: Algos 5.0 CSIF */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      3. Algos 5.0 CSIF (Institutional CRT + SMC)
+                    </span>
+                    <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">Score ≥ 85</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    <strong>Kab Use Karein:</strong> Jab higher timeframe liquidity sweep (M1/M2 Reclaim) ke baad entry TF par CISD + CHoCH/BOS + Displacement + FVG/IFVG/OB/BOB retest + Discount/Premium aur CMF Money Flow match kare.
+                  </p>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    <strong>Pairs:</strong> Daily → 30m, 4H → 5m, 1H → 5m (Intraday/Swing) aur Monthly → Daily / Weekly → 4H (Macro Bias).
+                  </p>
+                  <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                    <strong>Avoid:</strong> Score &lt; 85, bina displacement ke setups, ya against Money Flow entries.
+                  </p>
+                </div>
+
+                {/* Strategy 4: Monthly->Daily CRT & Anti-Conflict Guard */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 md:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      4. Macro CRT Bias + Multi-Strategy Conflict Guard (24/7 Active)
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Zero Opposite Trades</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                    <p>
+                      <strong>Monthly → Daily CRT:</strong> Poore mahine ka smart-money trend filter deta hai. Jab Monthly high/low sweep + reclaim ho, sirf us direction ke high-RR swing trades prefer karein.
+                    </p>
+                    <p>
+                      <strong>Correlation &amp; Risk Shield:</strong> Ek symbol ya correlated group (BTC/ETH/SOL max 2 open, XAU/XAUT same group, EURUSD/DXY inverse) me kabhi duplicate ya opposite trade nahi khulta. Har SL ke baad 45m cooldown + 1R par auto Breakeven trailing chalega.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
+              <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                Live Radar: {(daemonBook.ema950Signals || []).filter((e) => e.status === 'ENTRY_READY').length} EMA Ready ·{' '}
+                {(daemonBook.ema950Signals || []).filter((e) => e.status === 'SIDEWAYS_SKIP').length} Sideways Blocked
+              </span>
+              <button
+                type="button"
+                onClick={() => setPlaybookModalOpen(false)}
+                className="px-4 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white font-semibold"
+              >
+                Got It
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

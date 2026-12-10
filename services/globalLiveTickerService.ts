@@ -23,6 +23,9 @@ const DECIMALS_MAP: Record<string, number> = {
   DXY: 3,
   NZDUSD: 5,
   USDJPY: 3,
+  EURAUD: 5,
+  EURNZD: 5,
+  EURUSD: 5,
 };
 
 const BINANCE_STREAM_TO_SYMBOL: Record<string, string> = {

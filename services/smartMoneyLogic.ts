@@ -31,9 +31,12 @@ export class SmartMoneyLogic {
     for (let i = len - 2; i > 2; i--) {
       const c = s[i], p = s[i-1], n = s[i+1];
       
-      // 1. FVG & IFVG Logic
+      // 1. FVG & IFVG Logic (check ALL subsequent bars after formation, not only final candle)
       if (p.high < n.low) { // Bullish Gap
-        const isBroken = latest < p.high;
+        let isBroken = false;
+        for (let k = i + 2; k < len; k++) {
+          if (s[k].close < p.high) { isBroken = true; break; }
+        }
         zones.push({
           id: `${symbol}-FVG-B-${i}`, symbol, timeframe, candleTime: c.time,
           pattern: isBroken ? 'IFVG' : 'FVG', trend: isBroken ? 'Bearish' : 'Bullish',
@@ -41,7 +44,10 @@ export class SmartMoneyLogic {
         });
       }
       if (p.low > n.high) { // Bearish Gap
-        const isBroken = latest > p.low;
+        let isBroken = false;
+        for (let k = i + 2; k < len; k++) {
+          if (s[k].close > p.low) { isBroken = true; break; }
+        }
         zones.push({
           id: `${symbol}-FVG-S-${i}`, symbol, timeframe, candleTime: c.time,
           pattern: isBroken ? 'IFVG' : 'FVG', trend: isBroken ? 'Bullish' : 'Bearish',
@@ -49,9 +55,12 @@ export class SmartMoneyLogic {
         });
       }
 
-      // 2. OB & BOB Logic
+      // 2. OB & BOB Logic (check ALL subsequent bars after displacement)
       if (c.close < c.open && n.close > n.open && n.close > c.high) { // Bullish OB
-        const isBroken = latest < c.low;
+        let isBroken = false;
+        for (let k = i + 2; k < len; k++) {
+          if (s[k].close < c.low) { isBroken = true; break; }
+        }
         zones.push({
           id: `${symbol}-OB-B-${i}`, symbol, timeframe, candleTime: c.time,
           pattern: isBroken ? 'BOB' : 'OB', trend: isBroken ? 'Bearish' : 'Bullish',
@@ -59,7 +68,10 @@ export class SmartMoneyLogic {
         });
       }
       if (c.close > c.open && n.close < n.open && n.close < c.low) { // Bearish OB
-        const isBroken = latest > c.high;
+        let isBroken = false;
+        for (let k = i + 2; k < len; k++) {
+          if (s[k].close > c.high) { isBroken = true; break; }
+        }
         zones.push({
           id: `${symbol}-OB-S-${i}`, symbol, timeframe, candleTime: c.time,
           pattern: isBroken ? 'BOB' : 'OB', trend: isBroken ? 'Bullish' : 'Bearish',
