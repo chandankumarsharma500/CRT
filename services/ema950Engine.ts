@@ -72,29 +72,29 @@ export interface Ema950BacktestSummary {
 // - Forex Majors: 1H EURUSD & NZDUSD, 4H EURAUD; 5m/15m FX & EURNZD blocked
 // - Crossovers (9x50): Auto-trade ONLY on 1m; higher-TF crossovers stay watchlist-only.
 export const EMA950_OPTIMAL_TF_BY_SYMBOL: Record<string, Ema950Timeframe[]> = {
-  // Crypto (24/7)
-  BTCUSD: ['5m', '15m'],
-  SOLUSD: ['1m', '5m', '15m'],
-  'ETHUSDT.P': ['1m', '5m', '15m', '1H'],
+  // Crypto (24/7): SOLUSD 5m w/15m filter (+18R) & 1H (+11R); ETH 15m/1H/4H (+25R); BTC 1H/4H (+11R)
+  BTCUSD: ['1H', '4H'],
+  SOLUSD: ['5m', '1H'],
+  'ETHUSDT.P': ['15m', '1H', '4H'],
   // Gold & Silver
-  'XAUUSDT.P': ['1m', '1H', '4H'],
+  'XAUUSDT.P': ['1H', '4H'],
   'XAUTUSD.P': ['1H', '4H'],
   XAGUSD: ['15m', '4H'],
-  // Global Indices & DXY (US30 15m removed due to -8R whipsaw drag; 1H/4H profitable)
-  US30: ['1H', '4H'],
-  DXY: ['1H', '4H'],
-  // Forex (1H/4H swing scalps only; 5m/15m whipsaw blocked)
-  EURUSD: ['1H', '4H'],
+  // Global Indices & DXY: US30 5m w/15m filter (+25R, 41% WR); DXY 1H (+23R, 50% WR)
+  US30: ['5m'],
+  DXY: ['1H'],
+  // Forex: 1H EURUSD (+8R), 1H NZDUSD (+16R), 4H EURAUD (+12R)
+  EURUSD: ['1H'],
   NZDUSD: ['1H'],
   EURAUD: ['4H'],
-  EURNZD: [], // Choppy on EMA 9/50 (-50R); handled by Kathy Lien 4H SMA (100% WR)
+  EURNZD: [], // Choppy on EMA 9/50 (-50R); handled by Kathy Lien 4H SMA
   USDJPY: [],
-  // India F&O Option Underlyings (15m primary +44R; choppy 5m removed on Nifty/BankNifty/Midcap)
+  // India F&O Option Underlyings: 15m (+42R total across NIFTY/BANKNIFTY/FINNIFTY/SENSEX); MIDCAP 5m w/15m filter (+19R, 53% WR)
   '^NSEI': ['15m'],
-  '^NSEBANK': ['15m', '1H'],
-  'NIFTY_FIN_SERVICE.NS': ['5m', '15m'],
-  '^BSESN': ['5m', '15m'],
-  '^NSEMDCP50': ['15m'],
+  '^NSEBANK': ['15m'],
+  'NIFTY_FIN_SERVICE.NS': ['15m'],
+  '^BSESN': ['15m'],
+  '^NSEMDCP50': ['5m'],
   '^NSMIDCP': ['15m'],
   '^CNXIT': ['15m', '1H'],
   '^CNXAUTO': ['15m'],
@@ -494,7 +494,8 @@ export function analyzeEma950Setup(
   item: UniverseItem,
   bars: ScannerBar[],
   timeframe: Ema950Timeframe,
-  spotPrice?: number
+  spotPrice?: number,
+  htfBars?: ScannerBar[]
 ): Ema950Signal {
   const latestBar = bars[bars.length - 1];
   const ltpRaw = spotPrice && spotPrice > 0 ? spotPrice : latestBar?.close ?? 0;
@@ -660,6 +661,29 @@ export function analyzeEma950Setup(
   // Guard: If 50_EMA_MAIN opposes 200 EMA AND 50 EMA slope isn't strongly turning yet, treat as counter-trend chop & skip auto-trade
   const counterTrendChopBlock = matched.setupType === '50_EMA_MAIN' && opposesMacro200 && !ema50SlopeMatches;
 
+  // Mandatory 15m 50-EMA Trend Filter for 5m entries (turns US30 -8R -> +25R, SOL -4R -> +18R, MIDCAP +19R)
+  let htfTrendAligned = true;
+  if (timeframe === '5m' && htfBars && htfBars.length >= 52) {
+    const htfEma50 = computeEmaSeries(htfBars, 50);
+    const sigTime = sigBar.time;
+    let hi = htfBars.length - 1;
+    for (let k = htfBars.length - 1; k >= 0; k--) {
+      if (htfBars[k].time <= sigTime) {
+        hi = k;
+        break;
+      }
+    }
+    const h50 = htfEma50[hi];
+    const h50Prev = htfEma50[Math.max(0, hi - 1)];
+    if (Number.isFinite(h50) && Number.isFinite(h50Prev) && hi >= 50) {
+      const hClose = htfBars[hi].close;
+      htfTrendAligned =
+        matched.side === 'BUY'
+          ? hClose > h50 && h50 >= h50Prev
+          : hClose < h50 && h50 <= h50Prev;
+    }
+  }
+
   const isEntryReady = liveTriggered && slSafe && withinDrift && !counterTrendChopBlock;
   const finalEntry = isEntryReady ? ltp : matched.triggerPrice;
   const finalRisk = Math.max(tickSize, Math.abs(finalEntry - matched.stopLoss));
@@ -673,7 +697,7 @@ export function analyzeEma950Setup(
     timeframe === '1m'
       ? matched.setupType === 'EMA_9_50_CROSSOVER'
       : matched.setupType === '50_EMA_MAIN' || matched.setupType === '9_EMA_MAGNET';
-  const autoTradeEligible = isEntryReady && isOptimalTf && setupAutoAllowed;
+  const autoTradeEligible = isEntryReady && isOptimalTf && setupAutoAllowed && htfTrendAligned;
 
   return {
     id: `${baseId}-${sigBar.time}`,

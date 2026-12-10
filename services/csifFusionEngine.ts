@@ -689,14 +689,16 @@ export function hasRecentSlCooldown(
   cooldownMs = 45 * 60_000
 ): boolean {
   const cleanSym = symbol.trim().toUpperCase();
+  const exitCooldownMs = Math.min(cooldownMs, 15 * 60_000);
   for (const t of trades) {
     if (t.symbol.trim().toUpperCase() !== cleanSym) continue;
-    if (t.status !== 'SL_HIT') continue;
-    if (t.closedAtMs && nowMs - t.closedAtMs < cooldownMs) return true;
+    if (t.status === 'OPEN') continue;
+    const activeCooldown = t.status === 'SL_HIT' ? cooldownMs : exitCooldownMs;
+    if (t.closedAtMs && nowMs - t.closedAtMs < activeCooldown) return true;
     const idMatch = typeof t.id === 'string' ? t.id.match(/-(1\d{12})-/) : null;
     if (!t.closedAtMs && idMatch) {
       const openedMs = Number(idMatch[1]);
-      if (Number.isFinite(openedMs) && nowMs - openedMs < cooldownMs) return true;
+      if (Number.isFinite(openedMs) && nowMs - openedMs < activeCooldown) return true;
     }
   }
   return false;

@@ -49,29 +49,29 @@ export const KATHY_LIEN_CORE_PAIRS = new Set<string>([
 // - 15m & 30m are excluded from auto-execution due to whipsaw chop (-6.7R / -19.4R)
 export const KATHY_LIEN_OPTIMAL_TF_BY_SYMBOL: Record<string, KathyLienTimeframe[]> = {
   // Forex
-  EURNZD: ['4H'],                 // 4H: 100% (+9.27R); 1H blocked (-7.67R)
-  NZDUSD: ['4H', '1H'],           // 4H: 86% (+9.25R), 1H: 56% (+5.84R)
-  EURAUD: ['4H', '1H'],           // 4H: 90% (+5.48R), 1H: 56% (+2.01R)
-  EURUSD: ['4H', '1H', '1D'],     // 4H: 100% (+0.36R), 1H: 56% (+1.09R), 1D: 75% (+2.99R)
-  USDJPY: [],                     // Blocked across all TFs (choppy whipsaws: -1.92R 4H / -4.28R 1H)
+  EURNZD: ['4H'],                 // 4H profitable; 1H blocked
+  NZDUSD: ['4H', '1H'],           // 1H: +12R, 4H: +5R
+  EURAUD: ['4H'],                 // 4H: +4R (40% WR); 1H weak (34%)
+  EURUSD: ['4H', '1D'],           // 4H: 83% (+9R); 1H blocked (-8R)
+  USDJPY: [],                     // Blocked across all TFs (-2R to -4.3R)
   // Global Index & Precious Metals
-  DXY: ['4H'],                    // 4H: 83% (+3.34R); 1H blocked (-3.77R)
-  'XAUUSDT.P': ['4H', '1D'],      // 4H: 100% (+3.11R), 1D: 100% (+2.62R)
-  'XAUTUSD.P': ['4H', '1D'],      // 1D: 100% (+2.80R)
-  XAGUSD: ['4H', '1H', '1D'],     // 4H: 60% (+1.19R), 1H: 58% (+1.44R), 1D: 100% (+1.62R)
-  US30: [],                       // Blocked (-0.76R 4H / -5.15R 1H)
-  // Crypto (24/7): 1H & 1D strongly outperform 4H on BTC/ETH; 4H & 1D on SOL
-  BTCUSD: ['1H', '1D'],           // 1H: 100% (+9.46R), 1D: 80% (+4.04R); 4H blocked (-2.38R)
-  'ETHUSDT.P': ['1H', '1D'],      // 1H: 80% (+4.77R), 1D: 55% (+2.73R); 4H blocked (-7.51R)
-  SOLUSD: ['4H', '1D'],           // 4H: 67% (+2.11R), 1D: 78% (+4.40R); 1H blocked (-1.88R)
-  // India NSE Indices (Trading Hours)
-  '^NSEI': ['4H', '1H'],          // NIFTY 50: 4H 100% (+2.11R), 1H 100% (+0.76R)
-  '^NSEBANK': ['1H'],             // BANK NIFTY: 1H 100% (+0.86R); 4H blocked (-0.88R)
-  'NIFTY_FIN_SERVICE.NS': ['1H', '4H', '1D'], // FINNIFTY: 1H 100% (+3.72R), 4H 100% (+0.96R), 1D 100% (+1.13R)
-  '^BSESN': ['1H', '4H', '1D'],   // SENSEX: 1H 100% (+1.60R), 4H 100% (+1.21R), 1D 100% (+3.69R)
-  '^NSEMDCP50': ['4H', '1D'],     // MIDCAP 50: 4H 67% (+2.16R), 1D 100% (+1.57R)
-  '^CNXIT': ['1H'],               // NIFTY IT: 1H 100% (+2.05R); 4H blocked (-4.22R)
-  '^CNXPHARMA': ['4H', '1H', '1D'], // NIFTY PHARMA: 4H 100% (+1.67R), 1H 100% (+1.08R), 1D 100% (+0.99R)
+  DXY: ['4H', '1H'],              // 1H: 50% (+18R), 4H: 83% (+3.34R)
+  'XAUUSDT.P': ['4H', '1D'],      // 4H + 1D profitable
+  'XAUTUSD.P': ['4H', '1D'],
+  XAGUSD: ['4H', '1D'],           // 4H profitable; 1H blocked (-7R)
+  US30: [],                       // Handled by EMA950 5m w/15m trend (+25R) & CSIF DAILY_30M
+  // Crypto (24/7): 1H & 1D strongly outperform 4H on BTC/ETH; 1H/4H/1D on SOL
+  BTCUSD: ['1H', '1D'],           // 1H: +25R; 4H blocked (-5R)
+  'ETHUSDT.P': ['1H', '1D'],      // 1H: +20R; 4H blocked (-2R)
+  SOLUSD: ['1H', '4H', '1D'],     // 1H: +4R, 4H: +1R
+  // India F&O & Sector Indices
+  '^NSEI': ['4H'],                // 4H only; 1H blocked (-3R)
+  '^NSEBANK': [],                 // 1H blocked (-3R); BANKNIFTY traded via EMA950 15m (+5R) & CSIF
+  'NIFTY_FIN_SERVICE.NS': ['1H', '4H', '1D'], // FINNIFTY 1H: 50% (+6R)
+  '^BSESN': ['1H', '4H', '1D'],   // SENSEX 1H: 100% (+2R)
+  '^NSEMDCP50': ['4H', '1D'],     // MIDCAP 4H/1D
+  '^CNXIT': ['1H'],
+  '^CNXPHARMA': ['4H', '1H', '1D'],
 };
 
 export function getKathyLienOptimalTimeframes(symbol: string): KathyLienTimeframe[] {

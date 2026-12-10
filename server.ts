@@ -27,10 +27,13 @@ import {
 } from './services/csifFusionEngine.ts';
 import {
   analyzeKathyLienSmaSetup,
+  getKathyLienOptimalTimeframes,
+  isKathyLienAutoEligible,
   type KathyLienSignal,
 } from './services/kathyLienSmaEngine.ts';
 import {
   analyzeEma950Setup,
+  getEma950OptimalTimeframes,
   type Ema950Signal,
 } from './services/ema950Engine.ts';
 
@@ -3318,8 +3321,23 @@ async function startServer() {
           seenGlobalKeys: Array.isArray(parsed.seenGlobalKeys) ? parsed.seenGlobalKeys.slice(-300) : [],
           globalLastRunAt: parsed.globalLastRunAt ?? null,
           globalActiveSetups: typeof parsed.globalActiveSetups === 'number' ? parsed.globalActiveSetups : 0,
-          kathyLienSignals: Array.isArray(parsed.kathyLienSignals) ? parsed.kathyLienSignals : [],
-          ema950Signals: Array.isArray(parsed.ema950Signals) ? parsed.ema950Signals : [],
+          kathyLienSignals: Array.isArray(parsed.kathyLienSignals)
+            ? parsed.kathyLienSignals.map((k) => ({
+                ...k,
+                optimalTimeframes: getKathyLienOptimalTimeframes(k.symbol),
+                autoTradeEligible: k.status === 'ENTRY_READY' && isKathyLienAutoEligible(k.symbol, k.timeframe),
+              }))
+            : [],
+          ema950Signals: Array.isArray(parsed.ema950Signals)
+            ? parsed.ema950Signals.map((e) => {
+                const opt = getEma950OptimalTimeframes(e.symbol);
+                return {
+                  ...e,
+                  optimalTimeframes: opt,
+                  autoTradeEligible: e.autoTradeEligible && opt.includes(e.timeframe),
+                };
+              })
+            : [],
           alertConfig,
           recentAlertEvents: Array.isArray(parsed.recentAlertEvents) ? parsed.recentAlertEvents.slice(0, 30) : [],
           logs: baseLogs.slice(0, 60),
@@ -3386,6 +3404,7 @@ async function startServer() {
   let daemonState: Algos5DaemonState = loadDaemonState();
   let daemonTimer: NodeJS.Timeout | null = null;
   let daemonCycleBusy = false;
+  let daemonCycleStartedAtMs = 0;
 
   const saveDaemonState = () => {
     try {
@@ -4016,8 +4035,13 @@ async function startServer() {
       daemonState.lastPausedDate = null;
       addDaemonLog('INFO', `New IST trading day (${todayIst}): Permanent Auto Daemon re-armed.`);
     }
+    if (daemonCycleBusy && Date.now() - daemonCycleStartedAtMs > 120_000) {
+      daemonCycleBusy = false;
+      addDaemonLog('RISK', 'Daemon cycle watchdog cleared stale lock (>120s).');
+    }
     if (daemonCycleBusy || !daemonState.enabled) return;
     daemonCycleBusy = true;
+    daemonCycleStartedAtMs = Date.now();
     try {
       // 1. ALWAYS run 24/7 Global 11 CSIF (DAILY_30M, 4H_5M, 1H_5M) cycle — even outside NSE hours / browser closed
       try {
@@ -4028,7 +4052,6 @@ async function startServer() {
         const needed = new Map<string, { interval: string; range: string }>();
         needed.set('1d|2y', { interval: '1d', range: '2y' });
         needed.set('15m|1mo', { interval: '15m', range: '1mo' });
-        needed.set('1m|1d', { interval: '1m', range: '1d' });
         for (const p of globalPairs) {
           const ck = `${p.crtInterval}|${p.crtInterval === '1d' ? '6mo' : p.crtRange}`;
           if (!needed.has(ck)) needed.set(ck, { interval: p.crtInterval, range: p.crtInterval === '1d' ? '6mo' : p.crtRange });
@@ -4306,7 +4329,13 @@ async function startServer() {
           (s.timeframe === '4H' ? 25 : s.timeframe === '1H' ? 15 : 10) +
           s.score;
         klSignals.sort((a, b) => klRankWeight(b) - klRankWeight(a));
-        const existingIndiaKl = (daemonState.kathyLienSignals || []).filter((k) => DAEMON_INDEX_SET.has(k.symbol));
+        const existingIndiaKl = (daemonState.kathyLienSignals || [])
+          .filter((k) => DAEMON_INDEX_SET.has(k.symbol))
+          .map((k) => ({
+            ...k,
+            optimalTimeframes: getKathyLienOptimalTimeframes(k.symbol),
+            autoTradeEligible: k.status === 'ENTRY_READY' && isKathyLienAutoEligible(k.symbol, k.timeframe),
+          }));
         daemonState.kathyLienSignals = [...klSignals, ...existingIndiaKl].slice(0, 56);
 
         const klAutoReady = klSignals.filter((k) => k.autoTradeEligible);
@@ -4404,28 +4433,34 @@ async function startServer() {
           }
         }
 
-        // Evaluate 9 & 50 EMA Advance Scalping Strategy (50 EMA Pin/Marubozu, 9->50 Magnet, 1m Cross)
+        // Evaluate 9 & 50 EMA Advance Scalping Strategy (with mandatory 15m 50-EMA Trend Filter on 5m entries)
         const emaGlobalSignals: Ema950Signal[] = [];
-        const bars1mMap = intervalBars['1m|1d'] ?? {};
         const bars5mMap = intervalBars['5m|5d'] ?? {};
         const bars15mMap = intervalBars['15m|1mo'] ?? {};
         for (const item of GLOBAL_11_UNIVERSE) {
           const spot = ltpMap.get(item.symbol);
-          const e15m = analyzeEma950Setup(item, bars15mMap[item.symbol] ?? [], '15m', spot);
-          const e5m = analyzeEma950Setup(item, bars5mMap[item.symbol] ?? [], '5m', spot);
+          const b15 = bars15mMap[item.symbol] ?? [];
+          const e15m = analyzeEma950Setup(item, b15, '15m', spot);
+          const e5m = analyzeEma950Setup(item, bars5mMap[item.symbol] ?? [], '5m', spot, b15);
           const e1h = analyzeEma950Setup(item, bars1hMap[item.symbol] ?? [], '1H', spot);
           const e4h = analyzeEma950Setup(item, bars4hMap[item.symbol] ?? [], '4H', spot);
           emaGlobalSignals.push(e15m, e5m, e1h, e4h);
-          if (item.symbol === 'SOLUSD' || item.symbol === 'ETHUSDT.P' || item.symbol === 'XAUUSDT.P') {
-            emaGlobalSignals.push(analyzeEma950Setup(item, bars1mMap[item.symbol] ?? [], '1m', spot));
-          }
         }
         const emaRankWeight = (s: Ema950Signal) =>
           (s.autoTradeEligible ? 450 : 0) +
           (s.status === 'ENTRY_READY' ? 300 : s.status === 'WAITING_NEXT_CANDLE_BREAK' ? 180 : s.status === 'SIDEWAYS_SKIP' ? 20 : 0) +
           s.score;
         emaGlobalSignals.sort((a, b) => emaRankWeight(b) - emaRankWeight(a));
-        const existingIndiaEma = (daemonState.ema950Signals || []).filter((e) => DAEMON_INDEX_SET.has(e.symbol));
+        const existingIndiaEma = (daemonState.ema950Signals || [])
+          .filter((e) => DAEMON_INDEX_SET.has(e.symbol))
+          .map((e) => {
+            const opt = getEma950OptimalTimeframes(e.symbol);
+            return {
+              ...e,
+              optimalTimeframes: opt,
+              autoTradeEligible: e.autoTradeEligible && opt.includes(e.timeframe),
+            };
+          });
         daemonState.ema950Signals = [...emaGlobalSignals, ...existingIndiaEma].slice(0, 96);
 
         const emaAutoReady = emaGlobalSignals.filter((e) => e.autoTradeEligible);
@@ -4525,8 +4560,9 @@ async function startServer() {
 
         daemonState.globalTrades = workingGlobal;
         daemonState.seenGlobalKeys = Array.from(seenKeys).slice(-300);
-      } catch {
-        // Keep existing 24/7 Global trades safe if transient fetch error
+      } catch (globalErr) {
+        const msg = globalErr instanceof Error ? globalErr.message : String(globalErr);
+        addDaemonLog('RISK', `[24/7 Global Scan Warning] Transient fetch issue: ${msg.slice(0, 120)}`);
       }
 
       // 2. Outside NSE trading hours (09:15 - 15:15 IST): NEVER open new NSE trades; auto-close open intraday NSE Option positions at live/last Option LTP
@@ -4556,6 +4592,7 @@ async function startServer() {
             addDaemonLog('INFO', closedBanner);
           }
         }
+        daemonState.cycleCount += 1;
         daemonState.lastSignalsCount = 0;
         daemonState.lastRunAt = new Date().toLocaleTimeString('en-IN', {
           timeZone: 'Asia/Kolkata',
@@ -4722,8 +4759,9 @@ async function startServer() {
             });
           }
         }
-        const emaInd15m = analyzeEma950Setup(itemMeta, indiaBarMap['15m|1mo']?.[sym] ?? [], '15m', spot);
-        const emaInd5m = analyzeEma950Setup(itemMeta, indiaBarMap['5m|5d']?.[sym] ?? [], '5m', spot);
+        const b15Ind = indiaBarMap['15m|1mo']?.[sym] ?? [];
+        const emaInd15m = analyzeEma950Setup(itemMeta, b15Ind, '15m', spot);
+        const emaInd5m = analyzeEma950Setup(itemMeta, indiaBarMap['5m|5d']?.[sym] ?? [], '5m', spot, b15Ind);
         const emaInd1h = analyzeEma950Setup(itemMeta, indiaBarMap['1h|1mo']?.[sym] ?? [], '1H', spot);
         indiaEmaSignals.push(emaInd15m, emaInd5m, emaInd1h);
         for (const emInd of [emaInd15m, emaInd5m, emaInd1h]) {
