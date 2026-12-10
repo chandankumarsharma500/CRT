@@ -36,6 +36,12 @@ import {
   getEma950OptimalTimeframes,
   type Ema950Signal,
 } from './services/ema950Engine.ts';
+import {
+  analyzeNr4BreakoutSetup,
+  getNr4OptimalTimeframes,
+  isNr4AutoEligible,
+  type Nr4Signal,
+} from './services/nr4BreakoutEngine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2993,6 +2999,7 @@ async function startServer() {
     globalActiveSetups?: number;
     kathyLienSignals?: KathyLienSignal[];
     ema950Signals?: Ema950Signal[];
+    nr4Signals?: Nr4Signal[];
     alertConfig?: DaemonAlertConfig;
     recentAlertEvents?: DaemonTradeAlertEvent[];
     logs: DaemonLogEntry[];
@@ -3338,6 +3345,13 @@ async function startServer() {
                 };
               })
             : [],
+          nr4Signals: Array.isArray(parsed.nr4Signals)
+            ? parsed.nr4Signals.map((n) => ({
+                ...n,
+                optimalTimeframes: getNr4OptimalTimeframes(n.symbol),
+                autoTradeEligible: n.status === 'ENTRY_READY' && isNr4AutoEligible(n.symbol, n.timeframe),
+              }))
+            : [],
           alertConfig,
           recentAlertEvents: Array.isArray(parsed.recentAlertEvents) ? parsed.recentAlertEvents.slice(0, 30) : [],
           logs: baseLogs.slice(0, 60),
@@ -3368,6 +3382,7 @@ async function startServer() {
       globalActiveSetups: 0,
       kathyLienSignals: [],
       ema950Signals: [],
+      nr4Signals: [],
       alertConfig: {
         enabled: true,
         notifyOnOpen: true,
@@ -3842,6 +3857,7 @@ async function startServer() {
     spotEntry: number;
     spotStop: number;
     riskBudgetRs: number;
+    targetRR?: number;
   }): Promise<{
     ok: boolean;
     reason?: string;
@@ -3931,7 +3947,8 @@ async function startServer() {
       }
 
       const optStop = Math.max(0.05, roundTo005(optEntry - optRisk));
-      const optTarget = roundTo005(optEntry + optRisk * 2.2);
+      const rrMult = params.targetRR && params.targetRR > 0 ? params.targetRR : 2.2;
+      const optTarget = roundTo005(optEntry + optRisk * rrMult);
       const lots = Math.max(1, Math.min(4, Math.floor(params.riskBudgetRs / Math.max(1, lotSize * optRisk))));
       const quantity = lots * lotSize;
 
@@ -4558,6 +4575,124 @@ async function startServer() {
           }
         }
 
+        // Evaluate Institutional NR4 Volatility Coil Breakout Strategy (1:3.5R T1 · 1:4R T2)
+        const nr4GlobalSignals: Nr4Signal[] = [];
+        for (const item of GLOBAL_11_UNIVERSE) {
+          const spot = ltpMap.get(item.symbol);
+          const n4h = analyzeNr4BreakoutSetup(item, bars4hMap[item.symbol] ?? [], '4H', spot);
+          const n1h = analyzeNr4BreakoutSetup(item, bars1hMap[item.symbol] ?? [], '1H', spot);
+          const n1d = analyzeNr4BreakoutSetup(item, bars1dMap[item.symbol] ?? [], '1D', spot);
+          nr4GlobalSignals.push(n4h, n1h, n1d);
+        }
+        const nr4RankWeight = (s: Nr4Signal) =>
+          (s.autoTradeEligible ? 450 : 0) +
+          (s.status === 'ENTRY_READY' ? 300 : s.status === 'COIL_ARMED' ? 210 : s.status === 'TREND_ALIGNED' ? 90 : 0) +
+          s.score;
+        nr4GlobalSignals.sort((a, b) => nr4RankWeight(b) - nr4RankWeight(a));
+        const existingIndiaNr4 = (daemonState.nr4Signals || [])
+          .filter((n) => DAEMON_INDEX_SET.has(n.symbol))
+          .map((n) => ({
+            ...n,
+            optimalTimeframes: getNr4OptimalTimeframes(n.symbol),
+            autoTradeEligible: n.status === 'ENTRY_READY' && isNr4AutoEligible(n.symbol, n.timeframe),
+          }));
+        daemonState.nr4Signals = [...nr4GlobalSignals, ...existingIndiaNr4].slice(0, 72);
+
+        const nr4AutoReady = nr4GlobalSignals.filter((n) => n.autoTradeEligible);
+        daemonState.globalActiveSetups = confirmedGlobal.length + klAutoReady.length + emaAutoReady.length + nr4AutoReady.length;
+
+        if (daemonState.autoExecute && nr4AutoReady.length > 0 && !computeDaemonRiskStatus().globalLocked) {
+          const nowMs = Date.now();
+          const rc = getDaemonRiskConfig();
+          for (const nr of nr4AutoReady) {
+            if (hasRecentSlCooldown(workingGlobal, nr.symbol, nowMs, rc.slCooldownMinutes * 60_000)) continue;
+            const nrSigKey = `NR4|${nr.symbol}|${nr.timeframe}|${nr.side}|${nr.signalCandleTime}`;
+            if (seenKeys.has(nrSigKey)) continue;
+            const corrGroup = getCorrelationGroup(nr.symbol);
+            if (
+              workingGlobal.some(
+                (t) => t.status === 'OPEN' && (t.symbol === nr.symbol || getCorrelationGroup(t.symbol) === corrGroup)
+              )
+            ) {
+              continue;
+            }
+            const openGlobals = workingGlobal.filter((t) => t.status === 'OPEN');
+            if (
+              isCryptoBetaSymbol(nr.symbol) &&
+              openGlobals.filter((t) => isCryptoBetaSymbol(t.symbol)).length >= 2
+            ) {
+              continue;
+            }
+            if (
+              isUsdForexSymbol(nr.symbol) &&
+              openGlobals.filter((t) => isUsdForexSymbol(t.symbol)).length >= 2
+            ) {
+              continue;
+            }
+            const usdBias = getUsdDirectionalBias(nr.symbol, nr.side);
+            if (
+              usdBias &&
+              openGlobals.some((t) => {
+                const ob = getUsdDirectionalBias(t.symbol, t.side);
+                return ob !== null && ob !== usdBias;
+              })
+            ) {
+              continue;
+            }
+            if (openGlobals.length >= rc.globalMaxOpenPositions) break;
+
+            const riskPerUnit = Math.max(nr.tickSize, Math.abs(nr.entryPrice - nr.stopLoss));
+            const qty = Number(Math.max(0.001, rc.globalRiskPerTradeUsd / riskPerUnit).toFixed(nr.entryPrice < 10 ? 0 : 4));
+            const mappedPairId =
+              nr.timeframe === '1H' ? '1H_5M' : nr.timeframe === '1D' ? 'DAILY_30M' : '4H_5M';
+            const nrLabel = `NR4 Coil ${nr.timeframe} (1:3.5R Breakout)`;
+            const newNrTrade: FusionPaperTrade = {
+              id: `PT-24X7-${Date.now()}-${nr.shortCode}-NR4${nr.timeframe}`,
+              symbol: nr.symbol,
+              shortCode: nr.shortCode,
+              pairId: mappedPairId,
+              pairLabel: nrLabel,
+              side: nr.side,
+              entryModel: 'NR4',
+              entry: nr.entryPrice,
+              stopLoss: nr.stopLoss,
+              initialStopLoss: nr.stopLoss,
+              peakPrice: nr.entryPrice,
+              trailingStage: 'NONE',
+              trailingSlActive: false,
+              target1_2R: nr.target1_3R,
+              target2_3R: nr.target2_4R,
+              quantity: qty,
+              ltp: nr.entryPrice,
+              status: 'OPEN',
+              realizedPnl: 0,
+              rMultiple: 0,
+              openedAt: nowIstStr,
+              autoExecuted: true,
+              signalKey: nrSigKey,
+              instrumentType: 'FUTURES',
+            };
+            workingGlobal = [newNrTrade, ...workingGlobal].slice(0, 120);
+            seenKeys.add(nrSigKey);
+            addDaemonLog(
+              'EXECUTION',
+              `[24/7 AUTO NR4-${nr.timeframe}] ${nr.side} ${nr.shortCode} (1:3.5R Coil Breakout) @ ${nr.entryPrice} (SL ${nr.stopLoss}, T1(3.5R) ${nr.target1_3R}, T2(4R) ${nr.target2_4R})`
+            );
+            void dispatchServerTradeAlert({
+              kind: 'OPEN',
+              symbol: nr.symbol,
+              shortCode: nr.shortCode,
+              side: nr.side,
+              strategyLabel: nrLabel,
+              price: nr.entryPrice,
+              stopLoss: nr.stopLoss,
+              target: nr.target1_3R,
+              title: `NEW NR4 COIL ${nr.timeframe} (1:3.5R): ${nr.side} ${nr.shortCode}`,
+              body: `NR4 Volatility Coil Breakout (${Math.round(nr.nr4RangeRatio * 100)}% ATR)\nEntry: ${nr.entryPrice} | SL: ${nr.stopLoss} | T1(3.5R): ${nr.target1_3R} | T2(4R): ${nr.target2_4R}`,
+            });
+          }
+        }
+
         daemonState.globalTrades = workingGlobal;
         daemonState.seenGlobalKeys = Array.from(seenKeys).slice(-300);
       } catch (globalErr) {
@@ -4734,6 +4869,7 @@ async function startServer() {
 
       const indiaKlSignals: KathyLienSignal[] = [];
       const indiaEmaSignals: Ema950Signal[] = [];
+      const indiaNr4Signals: Nr4Signal[] = [];
       for (const sym of DAEMON_SYMBOLS) {
         const shortCode = DAEMON_INDEX_LABELS[sym] || sym.replace(/\.(NS|BO)$/, '').replace(/^\^/, '');
         const itemMeta = { symbol: sym, shortCode, name: shortCode, sector: 'India Index', exchange: 'INDEX' as const };
@@ -4775,6 +4911,23 @@ async function startServer() {
               stop: emInd.stopLoss,
               target: emInd.target1_2R,
               score: emInd.score,
+            });
+          }
+        }
+        const nrInd1h = analyzeNr4BreakoutSetup(itemMeta, indiaBarMap['1h|1mo']?.[sym] ?? [], '1H', spot);
+        const nrInd4h = analyzeNr4BreakoutSetup(itemMeta, indiaBarMap['4h|3mo']?.[sym] ?? [], '4H', spot);
+        indiaNr4Signals.push(nrInd1h, nrInd4h);
+        for (const nrInd of [nrInd1h, nrInd4h]) {
+          if (nrInd.autoTradeEligible) {
+            csifCandidates.push({
+              symbol: sym,
+              shortCode,
+              setup: `NR4-${nrInd.timeframe}-COIL`,
+              side: nrInd.side,
+              close: nrInd.entryPrice,
+              stop: nrInd.stopLoss,
+              target: nrInd.target1_3R,
+              score: nrInd.score,
             });
           }
         }
@@ -4822,6 +4975,14 @@ async function startServer() {
           s.score;
         daemonState.ema950Signals = [...globalOnlyEma, ...indiaEmaSignals].sort((a, b) => rankEma(b) - rankEma(a)).slice(0, 96);
       }
+      if (indiaNr4Signals.length > 0) {
+        const globalOnlyNr4 = (daemonState.nr4Signals || []).filter((n) => !DAEMON_INDEX_SET.has(n.symbol));
+        const rankNr4 = (s: Nr4Signal) =>
+          (s.autoTradeEligible ? 450 : 0) +
+          (s.status === 'ENTRY_READY' ? 300 : s.status === 'COIL_ARMED' ? 210 : s.status === 'TREND_ALIGNED' ? 90 : 0) +
+          s.score;
+        daemonState.nr4Signals = [...globalOnlyNr4, ...indiaNr4Signals].sort((a, b) => rankNr4(b) - rankNr4(a)).slice(0, 72);
+      }
 
       csifCandidates.sort((a, b) => b.score - a.score);
       for (const c of csifCandidates) {
@@ -4859,6 +5020,7 @@ async function startServer() {
           peakPrice: pos.peakPrice,
           live: ltp,
           tickSize: 0.05,
+          wideTrailForHighRR: pos.strategyCode.startsWith('NR4-'),
         });
         pos.initialStop = trail.initialSl;
         pos.peakPrice = trail.peakPrice;
@@ -4948,6 +5110,7 @@ async function startServer() {
               spotEntry: sig.close,
               spotStop: sig.stop,
               riskBudgetRs: (daemonState.capital * rcInd.indiaRiskPerTradePct) / 100,
+              targetRR: sig.setup.startsWith('NR4-') ? 3.5 : 2.2,
             });
             if (!optSetup.ok || !optSetup.optionSymbol || !optSetup.optEntry || !optSetup.optStop || !optSetup.optTarget || !optSetup.quantity) {
               addDaemonLog('INFO', `[OPTION SKIP] ${sig.shortCode} ${sig.side}: ${optSetup.reason || 'Risk/OI filter'}`);
@@ -5105,6 +5268,7 @@ async function startServer() {
             peakPrice: nextPos.peakPrice,
             live,
             tickSize: 0.05,
+            wideTrailForHighRR: nextPos.strategyCode.startsWith('NR4-'),
           });
           nextPos.initialStop = trail.initialSl;
           nextPos.peakPrice = trail.peakPrice;
@@ -5269,6 +5433,22 @@ async function startServer() {
       strategyName: '9 & 50 EMA Advance Scalping (Pin Bar / Marubozu / 9→50 Magnet · Sideways Filtered · 1:2 RR)',
       updatedAt: daemonState.globalLastRunAt ?? null,
       signals: daemonState.ema950Signals ?? [],
+    });
+  });
+
+  app.get('/api/strategy/nr4-breakout', async (_req: Request, res: Response) => {
+    if (!Array.isArray(daemonState.nr4Signals) || daemonState.nr4Signals.length === 0) {
+      try {
+        await runAlgos5DaemonCycle('MANUAL');
+      } catch {
+        // Non-fatal
+      }
+    }
+    res.json({
+      ok: true,
+      strategyName: 'NR4 Volatility Coil Breakout (EMA20/50/200 Aligned · 1:3.5R T1 / 1:4R T2)',
+      updatedAt: daemonState.globalLastRunAt ?? null,
+      signals: daemonState.nr4Signals ?? [],
     });
   });
 

@@ -55,6 +55,7 @@ import {
 } from '../services/scanner5Service';
 import type { KathyLienSignal } from '../services/kathyLienSmaEngine';
 import type { Ema950Signal } from '../services/ema950Engine';
+import type { Nr4Signal } from '../services/nr4BreakoutEngine';
 import {
   ensureAlertServiceWorker,
   fireMobileTradeNotification,
@@ -82,7 +83,7 @@ interface UnifiedCommandCenterProps {
 }
 
 type DeskLayoutMode = 'RADAR' | 'SPLIT_3';
-type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50';
+type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'NR4_BREAKOUT';
 type DirectionFilter = 'ALL' | 'BULLISH' | 'BEARISH';
 
 interface LocalIndiaAlgoOrder {
@@ -164,7 +165,7 @@ interface SnapshotPayload {
 
 interface UnifiedSignalRow {
   id: string;
-  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50';
+  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'NR4_BREAKOUT';
   sourceLabel: string;
   symbol: string;
   displayName: string;
@@ -378,6 +379,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     globalTrades: FusionPaperTrade[];
     kathyLienSignals?: KathyLienSignal[];
     ema950Signals?: Ema950Signal[];
+    nr4Signals?: Nr4Signal[];
     recentAlertEvents?: Array<{
       id: string;
       kind: 'OPEN' | 'EXIT';
@@ -456,7 +458,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       recordedAt: string;
     }>;
     globalLastRunAt?: string | null;
-  }>({ globalTrades: [], kathyLienSignals: [], ema950Signals: [], recentAlertEvents: [], positions: [] });
+  }>({ globalTrades: [], kathyLienSignals: [], ema950Signals: [], nr4Signals: [], recentAlertEvents: [], positions: [] });
 
   // Mobile Trade Alerts & Strategy Playbook Modal State
   const [alertModalOpen, setAlertModalOpen] = useState<boolean>(false);
@@ -526,6 +528,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
         kathyLienSignals: Array.isArray(d.kathyLienSignals) ? d.kathyLienSignals : [],
         ema950Signals: Array.isArray(d.ema950Signals) ? d.ema950Signals : [],
+        nr4Signals: Array.isArray(d.nr4Signals) ? d.nr4Signals : [],
         recentAlertEvents: Array.isArray(d.recentAlertEvents) ? d.recentAlertEvents : [],
         alertStatus: d.alertStatus ?? undefined,
         riskStatus: d.riskStatus ?? undefined,
@@ -560,6 +563,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 globalTrades: nextState.globalTrades,
                 kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
                 ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
+                nr4Signals: Array.isArray(nextState.nr4Signals) ? nextState.nr4Signals : [],
                 recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
                 alertStatus: nextState.alertStatus ?? prev.alertStatus,
                 riskStatus: res?.riskStatus ?? nextState.riskStatus ?? prev.riskStatus,
@@ -595,6 +599,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             globalTrades: nextState.globalTrades,
             kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
             ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
+            nr4Signals: Array.isArray(nextState.nr4Signals) ? nextState.nr4Signals : [],
             recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
             alertStatus: nextState.alertStatus ?? prev.alertStatus,
             riskStatus: res?.riskStatus ?? nextState.riskStatus ?? prev.riskStatus,
@@ -1099,6 +1104,40 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       });
     }
 
+    // 6. NR4 Volatility Coil Breakout (1:3.5R T1 / 1:4R T2 High-RR Strategy)
+    for (const nr of daemonBook.nr4Signals || []) {
+      if (nr.status === 'NO_SETUP') continue;
+      const isIndia = nr.exchange === 'INDEX';
+      const gTick = !isIndia ? globalTicks[nr.symbol] : undefined;
+      const indQ = isIndia ? resolveIndiaLiveQuote(nr.symbol) : undefined;
+      const rawLive = gTick && gTick.price > 0 ? gTick.price : indQ && indQ.price > 0 ? indQ.price : nr.ltp;
+      const livePrice = roundToTick(rawLive, nr.tickSize);
+      const isReady = nr.status === 'ENTRY_READY';
+      const isDeveloping = nr.status === 'COIL_ARMED';
+      out.push({
+        id: `NR4:${nr.id}`,
+        source: 'NR4_BREAKOUT',
+        sourceLabel: `NR4 Coil ${nr.timeframe} (1:3.5R)${nr.autoTradeEligible ? ' · AUTO' : ''}`,
+        symbol: nr.shortCode,
+        displayName: nr.name,
+        timeframeLabel: `${nr.timeframe} · NR4 Coil Breakout (${Math.round(nr.nr4RangeRatio * 100)}% ATR)`,
+        direction: nr.side === 'BUY' ? 'BULLISH' : 'BEARISH',
+        statusLabel: nr.status === 'ENTRY_READY' ? nr.side : nr.status === 'COIL_ARMED' ? 'COIL ARMED' : 'TREND ALIGNED',
+        isReady,
+        isDeveloping,
+        score: nr.score,
+        price: livePrice,
+        priceFormatted: formatAssetPrice(livePrice, nr.symbol, nr.exchange, nr.tickSize),
+        changePercent: gTick ? gTick.changePercent : indQ ? indQ.changePercent : null,
+        entryFormatted: formatAssetPrice(nr.entryPrice, nr.symbol, nr.exchange, nr.tickSize),
+        slFormatted: formatAssetPrice(nr.stopLoss, nr.symbol, nr.exchange, nr.tickSize),
+        targetFormatted: formatAssetPrice(nr.target1_3R, nr.symbol, nr.exchange, nr.tickSize),
+        reason: nr.reason,
+        currency: isIndia ? 'INR' : 'USD_FX',
+        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
+      });
+    }
+
     const dedupedOut: UnifiedSignalRow[] = [];
     const seenSignalIds = new Set<string>();
     for (const item of out) {
@@ -1122,6 +1161,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     csifIndiaSnap,
     daemonBook.kathyLienSignals,
     daemonBook.ema950Signals,
+    daemonBook.nr4Signals,
     onOpenTerminal,
     onOpenGlobalIntel,
     onOpenAlgos5,
@@ -1137,7 +1177,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         row.statusLabel !== 'WAITING FOR RETEST' &&
         row.statusLabel !== 'FVG FORMED – RETEST PENDING' &&
         row.statusLabel !== 'PULLBACK WAIT' &&
-        row.statusLabel !== 'WAITING BREAK'
+        row.statusLabel !== 'WAITING BREAK' &&
+        row.statusLabel !== 'COIL ARMED'
       ) {
         return false;
       }
@@ -2031,7 +2072,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     const a5 = unifiedSignals.filter((s) => s.source === 'ALGOS_5' && s.isReady).length;
     const kl = unifiedSignals.filter((s) => s.source === 'KATHY_LIEN' && s.isReady).length;
     const ema = unifiedSignals.filter((s) => s.source === 'EMA_9_50' && s.isReady).length;
-    return { total: ind + glb + a5 + kl + ema, ind, glb, a5, kl, ema };
+    const nr4 = unifiedSignals.filter((s) => s.source === 'NR4_BREAKOUT' && s.isReady).length;
+    return { total: ind + glb + a5 + kl + ema + nr4, ind, glb, a5, kl, ema, nr4 };
   }, [unifiedSignals]);
 
   const indiaIndexTape = useMemo(
@@ -3458,6 +3500,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   {(
                     [
                       ['ALL', 'All Strategies'],
+                      ['NR4_BREAKOUT', 'NR4 Coil (1:3.5R)'],
                       ['EMA_9_50', '9 & 50 EMA Scalp'],
                       ['KATHY_LIEN', 'Kathy Lien SMA (4H/1H/1D)'],
                       ['INDIA_TERMINAL', 'India Terminal'],
@@ -3955,11 +3998,31 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   </p>
                 </div>
 
-                {/* Strategy 4: Monthly->Daily CRT & Anti-Conflict Guard */}
+                {/* Strategy 4: NR4 Volatility Coil Breakout (1:3.5R / 1:4R) */}
+                <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/15 p-4 space-y-2 md:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      4. NR4 Volatility Coil Breakout (High RR · 1:3.5R T1 / 1:4R T2)
+                    </span>
+                    <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                      India 1H (+48R · 40% WR) / Global 4H (+60R) &amp; 1H (+64R)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                    <p>
+                      <strong>Entry Logic:</strong> Jab EMA20 &amp; EMA50 (&amp; EMA200) trend aligned ho aur ek tight <strong>NR4 Narrow-Range Candle (&lt;85% ATR)</strong> bane, agla candle NR4 High/Low break kare to entry + tight SL (NR4 opposite extreme).
+                    </p>
+                    <p>
+                      <strong>Target &amp; Trailing:</strong> Direct <strong>1:3.5R T1 / 1:4R T2</strong> target chase karta hai. +2R par +1R lock aur +2.8R par +1.8R lock hota hai taaki early trail me 1:3+ breakout miss na ho.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Strategy 5: Monthly->Daily CRT & Anti-Conflict Guard */}
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 md:col-span-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      4. Macro CRT Bias + Multi-Strategy Conflict Guard (24/7 Active)
+                      5. Macro CRT Bias + Multi-Strategy Conflict Guard (24/7 Active)
                     </span>
                     <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Zero Opposite Trades</span>
                   </div>

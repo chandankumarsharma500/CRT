@@ -210,7 +210,7 @@ export function formatAssetPrice(
 export type FusionUniverseKey = 'STOCKS_NSE' | 'STOCKS_BSE' | 'ALL_INDEX' | 'GLOBAL_11';
 export type FusionDirectionFilter = 'BOTH' | 'BULLISH' | 'BEARISH';
 export type FusionEntryModel = 'AUTO' | 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'BOTH_FVG_IFVG';
-export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'SMA20' | 'EMA950';
+export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'SMA20' | 'EMA950' | 'NR4';
 export type SetupTier = 'A+ Setup' | 'A Setup' | 'Watchlist' | 'Reject / Wait';
 
 export type FusionSetupStatus =
@@ -474,6 +474,7 @@ export function computeSmartTrailingSl(params: {
   peakPrice?: number;
   live: number;
   tickSize: number;
+  wideTrailForHighRR?: boolean;
 }): {
   initialSl: number;
   peakPrice: number;
@@ -482,7 +483,7 @@ export function computeSmartTrailingSl(params: {
   trailingSlActive: boolean;
   baseRisk: number;
 } {
-  const { side, entry, currentSl, live, tickSize } = params;
+  const { side, entry, currentSl, live, tickSize, wideTrailForHighRR } = params;
   const initialSl = params.initialSl && params.initialSl > 0 ? params.initialSl : currentSl;
   const baseRisk = Math.max(tickSize, Math.abs(entry - initialSl));
   const prevPeak = params.peakPrice && params.peakPrice > 0 ? params.peakPrice : entry;
@@ -491,7 +492,14 @@ export function computeSmartTrailingSl(params: {
   const peakR = peakProfit / baseRisk;
 
   let rawCandidate = currentSl;
-  if (peakR >= 2.2) {
+  if (wideTrailForHighRR) {
+    // High-RR Breakout Trailing (1:3.5R - 1:4R): do not tighten early at 0.75R; let breakouts run
+    if (peakR >= 2.8) {
+      rawCandidate = side === 'BUY' ? entry + baseRisk * 1.8 : entry - baseRisk * 1.8;
+    } else if (peakR >= 2.0) {
+      rawCandidate = side === 'BUY' ? entry + baseRisk * 1.0 : entry - baseRisk * 1.0;
+    }
+  } else if (peakR >= 2.2) {
     // Stage 3: Runner Lock — lock 72% of peak move (>= +1.58R guaranteed) while chasing 3R
     rawCandidate = side === 'BUY' ? entry + peakProfit * 0.72 : entry - peakProfit * 0.72;
   } else if (peakR >= 1.35) {
@@ -551,6 +559,7 @@ export function evaluateFusionTradeTick(
     peakPrice: pt.peakPrice,
     live,
     tickSize,
+    wideTrailForHighRR: pt.entryModel === 'NR4',
   });
 
   const closeTime = nowLabel || new Date().toLocaleTimeString('en-IN', { hour12: false });
@@ -2545,7 +2554,7 @@ export function analyzeSingleSymbolPair(
   return enriched;
 }
 
-const ENTRY_MODELS_FOR_COMPARISON: { id: Exclude<CoreEntryZoneModel, 'SMA20' | 'EMA950'>; label: string }[] = [
+const ENTRY_MODELS_FOR_COMPARISON: { id: Exclude<CoreEntryZoneModel, 'SMA20' | 'EMA950' | 'NR4'>; label: string }[] = [
   { id: 'FVG', label: 'FVG (Primary)' },
   { id: 'IFVG', label: 'IFVG (Inversion FVG)' },
   { id: 'OB', label: 'Order Block (OB)' },
