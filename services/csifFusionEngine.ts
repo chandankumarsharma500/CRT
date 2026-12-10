@@ -454,6 +454,16 @@ export interface FusionPaperTrade {
   closedAtMs?: number;
   autoExecuted?: boolean;
   signalKey?: string;
+  instrumentType?: 'OPTION' | 'FUTURES';
+  underlyingSymbol?: string;
+  optionSymbol?: string;
+  optionType?: 'CE' | 'PE';
+  strike?: number;
+  expiry?: string;
+  lotSize?: number;
+  lots?: number;
+  spotAtEntry?: number;
+  delta?: number;
 }
 
 export function computeSmartTrailingSl(params: {
@@ -527,7 +537,10 @@ export function evaluateFusionTradeTick(
     return { trade: pt, changed: false };
   }
   const isGlob = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
-  const tickSize = getInstrumentTickSize(live, isGlob ? 'GLOBAL' : 'NSE');
+  const tickSize =
+    pt.instrumentType === 'OPTION'
+      ? 0.05
+      : getInstrumentTickSize(live, isGlob ? 'GLOBAL' : 'NSE');
   const dir = pt.side === 'BUY' ? 1 : -1;
 
   const trail = computeSmartTrailingSl({
@@ -630,6 +643,22 @@ export function isCryptoBetaSymbol(symbol: string): boolean {
   return clean === 'BTCUSD' || clean === 'ETHUSDT.P' || clean === 'SOLUSD';
 }
 
+export function isUsdForexSymbol(symbol: string): boolean {
+  const clean = symbol.trim().toUpperCase();
+  return clean === 'DXY' || clean === 'EURUSD' || clean === 'NZDUSD' || clean === 'USDJPY';
+}
+
+export function getUsdDirectionalBias(symbol: string, side: 'BUY' | 'SELL'): 'USD_BULL' | 'USD_BEAR' | null {
+  const clean = symbol.trim().toUpperCase();
+  if (clean === 'DXY' || clean === 'USDJPY') {
+    return side === 'BUY' ? 'USD_BULL' : 'USD_BEAR';
+  }
+  if (clean === 'EURUSD' || clean === 'NZDUSD') {
+    return side === 'BUY' ? 'USD_BEAR' : 'USD_BULL';
+  }
+  return null;
+}
+
 export function isAutoTradeQualitySetup(setup: FusionScannerResult): boolean {
   if (setup.status !== 'BUY' && setup.status !== 'SELL') return false;
   if (setup.setupScore < 85) return false;
@@ -637,8 +666,17 @@ export function isAutoTradeQualitySetup(setup: FusionScannerResult): boolean {
   if (!setup.displacementConfirmed) return false;
   if (!setup.premiumDiscountAligned) return false;
   if (!setup.moneyFlowAligned) return false;
-  // Walk-forward filter: 1H->5M has low WR on Crypto (25%) & Forex chop; restrict Crypto/Forex to Daily->30M & 4H->5M
-  if ((isCryptoBetaSymbol(setup.symbol) || setup.sector === 'Forex') && setup.pairId === '1H_5M') {
+  // Walk-forward fix: 1H->5M is net-negative / choppy across Global (DXY -0.89R drag, Crypto 25% WR, FX chop) and India; restrict auto-trades to DAILY_30M & 4H_5M (plus HTF Weekly/Monthly)
+  if (setup.pairId === '1H_5M') {
+    return false;
+  }
+  // Option Chain OI Confluence gate: block India trades when live Option Chain OI actively opposes the trade direction
+  if (
+    setup.optionChainConfluence &&
+    setup.optionChainConfluence.source !== 'UNAVAILABLE' &&
+    setup.optionChainConfluence.oiBias !== 'NEUTRAL' &&
+    !setup.optionChainConfluence.alignedWithSetup
+  ) {
     return false;
   }
   return true;

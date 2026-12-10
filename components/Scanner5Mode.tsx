@@ -57,6 +57,7 @@ import {
   evaluateFusionTradeTick,
   getAnchorRisk,
   getCorrelationGroup,
+  getUsdDirectionalBias,
   hasRecentSlCooldown,
   isAutoTradeQualitySetup,
   isCryptoBetaSymbol,
@@ -102,7 +103,7 @@ const SCAN_CFG_STORAGE_KEY = 'csif_fusion_config_v4';
 
 const DEFAULT_CONFIG: FusionScanConfig = {
   universe: 'ALL_INDEX',
-  pairIds: ['MONTHLY_DAILY', 'WEEKLY_4H', 'DAILY_30M', '4H_5M', '1H_5M'],
+  pairIds: ['MONTHLY_DAILY', 'WEEKLY_4H', 'DAILY_30M', '4H_5M'],
   directionFilter: 'BOTH',
   entryModel: 'AUTO',
   pivotLeft: 3,
@@ -112,9 +113,139 @@ const DEFAULT_CONFIG: FusionScanConfig = {
   showOnlyActiveOrConfirmed: false,
   highAccuracyFilter: false,
   moneyFlowFilter: false,
-  nseOptionChainFilter: false,
+  nseOptionChainFilter: true,
   autoScanIntervalSec: 60,
 };
+
+const INDIA_FNO_OPTION_META: Record<
+  string,
+  { canonical: string; step: number; defaultLotSize: number }
+> = {
+  '^NSEI': { canonical: 'NIFTY', step: 50, defaultLotSize: 65 },
+  '^NSEBANK': { canonical: 'BANKNIFTY', step: 100, defaultLotSize: 30 },
+  'NIFTY_FIN_SERVICE.NS': { canonical: 'FINNIFTY', step: 50, defaultLotSize: 60 },
+  '^NSEMDCP50': { canonical: 'MIDCPNIFTY', step: 25, defaultLotSize: 120 },
+  '^BSESN': { canonical: 'SENSEX', step: 100, defaultLotSize: 20 },
+};
+
+interface ResolvedBrowserOptionContract {
+  ok: boolean;
+  reason?: string;
+  optionSymbol?: string;
+  optionType?: 'CE' | 'PE';
+  strike?: number;
+  expiry?: string;
+  lotSize?: number;
+  lots?: number;
+  quantity?: number;
+  optEntry?: number;
+  optStop?: number;
+  optTarget1?: number;
+  optTarget2?: number;
+  delta?: number;
+  spotAtEntry?: number;
+}
+
+async function resolveBrowserOptionContract(
+  setup: FusionScannerResult,
+  liveSpot: number,
+  spotStop: number,
+  riskBudgetRs: number
+): Promise<ResolvedBrowserOptionContract> {
+  const meta = INDIA_FNO_OPTION_META[setup.symbol];
+  if (!meta) {
+    return {
+      ok: false,
+      reason: `${setup.shortCode} ka F&O Option contract nahi hai. Indian market me sirf NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY aur SENSEX Options me trade hoga.`,
+    };
+  }
+  const directionSide: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+  const optionType: 'CE' | 'PE' = directionSide === 'BUY' ? 'CE' : 'PE';
+  let oc: any = null;
+  try {
+    const resp = await fetch(`/api/option-chain?symbol=${encodeURIComponent(meta.canonical)}`);
+    if (resp.ok) oc = await resp.json();
+  } catch {}
+
+  const spot = oc?.spotPrice && oc.spotPrice > 0 ? Number(oc.spotPrice) : liveSpot;
+  if (!spot || spot <= 0) {
+    return { ok: false, reason: 'Underlying spot price unavailable for option strike selection.' };
+  }
+
+  if (oc && oc.source !== 'UNAVAILABLE') {
+    if (optionType === 'CE') {
+      if (oc.pcr !== null && oc.pcr <= 0.72 && (oc.totalCallOiChange ?? 0) > (oc.totalPutOiChange ?? 0) * 1.25) {
+        return { ok: false, reason: `OI Bearish Trap Guard: PCR ${oc.pcr} & heavy Call OI writing` };
+      }
+      if (oc.maxCallOiStrike && oc.maxCallOiStrike > spot && oc.maxCallOiStrike - spot < spot * 0.0018) {
+        return { ok: false, reason: `Call Resistance Wall too close @ ${oc.maxCallOiStrike}` };
+      }
+    } else {
+      if (oc.pcr !== null && oc.pcr >= 1.25 && (oc.totalPutOiChange ?? 0) > (oc.totalCallOiChange ?? 0) * 1.25) {
+        return { ok: false, reason: `OI Bullish Trap Guard: PCR ${oc.pcr} & heavy Put OI writing` };
+      }
+      if (oc.maxPutOiStrike && oc.maxPutOiStrike < spot && spot - oc.maxPutOiStrike < spot * 0.0018) {
+        return { ok: false, reason: `Put Support Floor too close @ ${oc.maxPutOiStrike}` };
+      }
+    }
+  }
+
+  const atmStrike = Math.round(spot / meta.step) * meta.step;
+  const itmStrike = optionType === 'CE' ? atmStrike - meta.step : atmStrike + meta.step;
+  const otm1Strike = optionType === 'CE' ? atmStrike + meta.step : atmStrike - meta.step;
+  const lotSize = meta.defaultLotSize;
+  const spotRisk = Math.max(meta.step * 0.25, Math.abs(spot - spotStop));
+  const oneLotMaxRiskRs = Math.max(riskBudgetRs * 1.6, 4800);
+
+  const candidates = [
+    { strike: itmStrike, delta: 0.62, kind: 'ITM1' },
+    { strike: atmStrike, delta: 0.52, kind: 'ATM' },
+    { strike: otm1Strike, delta: 0.40, kind: 'OTM1' },
+  ];
+
+  for (const cand of candidates) {
+    const row = Array.isArray(oc?.rows) ? oc.rows.find((r: any) => Number(r.strike) === cand.strike) : null;
+    const rawLtp = optionType === 'CE' ? Number(row?.call?.ltp) : Number(row?.put?.ltp);
+    const estFactor = cand.kind === 'ITM1' ? 0.0068 : cand.kind === 'ATM' ? 0.0048 : 0.0032;
+    const fallbackLtp = Math.max(35, roundToTick(spot * estFactor, 0.05));
+    const optEntry = rawLtp > 12 ? roundToTick(rawLtp, 0.05) : fallbackLtp;
+    if (optEntry <= 12) continue;
+
+    const rawRisk = roundToTick(spotRisk * cand.delta, 0.05);
+    const minSl = Math.max(8, roundToTick(optEntry * 0.14, 0.05));
+    const maxSl = Math.max(minSl, roundToTick(optEntry * 0.28, 0.05));
+    let optRisk = Math.min(maxSl, Math.max(minSl, rawRisk));
+
+    if (lotSize * optRisk > oneLotMaxRiskRs) {
+      const tightened = roundToTick((oneLotMaxRiskRs * 0.95) / lotSize, 0.05);
+      if (tightened >= Math.max(6, optEntry * 0.11)) {
+        optRisk = tightened;
+      } else {
+        continue;
+      }
+    }
+
+    const lots = Math.max(1, Math.min(4, Math.floor(riskBudgetRs / Math.max(1, lotSize * optRisk))));
+    return {
+      ok: true,
+      optionSymbol: `${meta.canonical} ${cand.strike} ${optionType}`,
+      optionType,
+      strike: cand.strike,
+      expiry: String(oc?.activeExpiry || ''),
+      lotSize,
+      lots,
+      quantity: lots * lotSize,
+      optEntry,
+      optStop: Math.max(0.05, roundToTick(optEntry - optRisk, 0.05)),
+      optTarget1: roundToTick(optEntry + optRisk * 2, 0.05),
+      optTarget2: roundToTick(optEntry + optRisk * 3, 0.05),
+      delta: cand.delta,
+      spotAtEntry: spot,
+    };
+  }
+
+  return { ok: false, reason: `1-Lot option SL risk exceeds ₹${Math.round(oneLotMaxRiskRs)} cap.` };
+}
 
 function statusTone(status: FusionSetupStatus): string {
   switch (status) {
@@ -545,6 +676,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       shortCode: string;
       strategyCode: string;
       side: 'BUY' | 'SELL';
+      instrumentType?: 'OPTION' | 'FUTURES';
+      underlyingSymbol?: string;
+      optionSymbol?: string;
+      optionType?: 'CE' | 'PE';
+      strike?: number;
+      expiry?: string;
+      lotSize?: number;
+      lots?: number;
+      spotAtEntry?: number;
+      delta?: number;
       entry: number;
       stop: number;
       initialStop?: number;
@@ -559,6 +700,21 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       realizedPnl?: number;
       recordedAt: string;
     }>;
+    riskStatus?: {
+      todayIst: string;
+      indiaDailyPnl: number;
+      indiaDailyLossLimit: number;
+      indiaLocked: boolean;
+      indiaOpenCount: number;
+      indiaMaxOpenPositions: number;
+      indiaRiskPerTradeRs: number;
+      globalDailyPnl: number;
+      globalDailyLossLimit: number;
+      globalLocked: boolean;
+      globalOpenCount: number;
+      globalMaxOpenPositions: number;
+      globalRiskPerTradeUsd: number;
+    };
     globalLastRunAt?: string | null;
     cycleCount?: number;
   }>({ globalTrades: [], positions: [] });
@@ -811,6 +967,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       setDaemonStateSync({
         globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
         positions: Array.isArray(d.positions) ? d.positions : [],
+        riskStatus: d.riskStatus ?? undefined,
         globalLastRunAt: d.globalLastRunAt ?? null,
         cycleCount: typeof d.cycleCount === 'number' ? d.cycleCount : 0,
       });
@@ -1192,10 +1349,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         const nextTrades = prev.map((pt) => {
           if (pt.status !== 'OPEN') return pt;
           const ptGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
-          const isMcx = pt.symbol.endsWith('=F') || pt.symbol.includes('GOLD') || pt.symbol.includes('SILVER') || pt.symbol.includes('CRUDE');
+          const isOption = pt.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(pt.optionSymbol || pt.shortCode || '');
+          const isMcx = !isOption && (pt.symbol.endsWith('=F') || pt.symbol.includes('GOLD') || pt.symbol.includes('SILVER') || pt.symbol.includes('CRUDE'));
           if (!ptGlobal && !(isMcx ? isMcxMarketOpenIst() : marketHours.isOpen)) return pt;
-          const live = ltpMap.get(pt.symbol) ?? pt.ltp;
-          if (!live) return pt;
+          const rawSpot = ltpMap.get(pt.symbol);
+          let live = pt.ltp;
+          if (isOption) {
+            if (rawSpot && rawSpot > 0 && pt.spotAtEntry && pt.spotAtEntry > 0 && Math.abs(rawSpot - pt.spotAtEntry) / pt.spotAtEntry <= 0.04) {
+              const deltaMove = (rawSpot - pt.spotAtEntry) * (pt.optionType === 'PE' ? -1 : 1) * (pt.delta ?? 0.58);
+              live = Math.max(0.05, roundToTick(pt.entry + deltaMove, 0.05));
+            }
+          } else if (rawSpot && rawSpot > 0) {
+            live = rawSpot;
+          }
+          if (!live || live <= 0) return pt;
           const risk = getAnchorRisk(pt.entry, pt.stopLoss, pt.initialStopLoss, ptGlobal ? 0.00001 : 0.05);
           const dir = pt.side === 'BUY' ? 1 : -1;
           const pnl = Number(((live - pt.entry) * pt.quantity * dir).toFixed(2));
@@ -1218,7 +1385,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
         return changed ? nextTrades : prev;
       });
 
-      // Automatic Paper Trading on High-Accuracy Confirmed Setups (Global 24/7, NSE Indices 09:15-14:45 IST — NO Stocks)
+      // Automatic Paper Trading: Global Futures (24/7) + India F&O Index Options ONLY (09:15-14:45 IST)
       if (autoPaperEnabledRef.current) {
         const nseEntriesOpen = isBeforeNseEntryCutoffIst();
         const pairWeight = (pid: string) => (pid === 'DAILY_30M' ? 1 : pid === '4H_5M' ? 2 : pid === 'WEEKLY_4H' ? 0 : 3);
@@ -1231,20 +1398,33 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 ? isConfirmedReady || s.status === 'FVG FORMED – RETEST PENDING'
                 : isConfirmedReady;
             if (!isMatch) return false;
-            // Enforce institutional confluence: Score>=85, CHoCH/BOS, Displacement, PD, Money Flow
             if (isConfirmedReady) {
               if (!isAutoTradeQualitySetup(s)) return false;
             } else {
               if (s.setupScore < 85 || !s.moneyFlowAligned || !s.premiumDiscountAligned) return false;
             }
             const isGl = isGlobalSymbol(s.symbol, s.exchange);
-            const isMcx = s.exchange === 'COMMODITY';
-            if (!isGl && !(isMcx ? isMcxMarketOpenIst() : nseEntriesOpen)) return false;
+            if (!isGl && !INDIA_FNO_OPTION_META[s.symbol]) return false;
+            if (!isGl && !nseEntriesOpen) return false;
             const entry = s.confirmedEntry ?? s.plannedEntry;
             return Boolean(entry && s.stopLoss && s.target1_2R && s.target2_3R);
           })
           .sort((a, b) => pairWeight(a.pairId) - pairWeight(b.pairId) || b.setupScore - a.setupScore);
+
         if (eligible.length > 0) {
+          // Pre-resolve India Option contracts cleanly before functional state update
+          const resolvedIndiaOptions = new Map<string, ResolvedBrowserOptionContract>();
+          const indiaRiskBudget = Math.max(1500, paperCapitalRef.current * 0.015);
+          for (const setup of eligible) {
+            if (isGlobalSymbol(setup.symbol, setup.exchange)) continue;
+            const liveSpot = setup.ltp > 0 ? setup.ltp : Number(setup.confirmedEntry ?? setup.plannedEntry ?? 0);
+            const stopSpot = Number(setup.stopLoss ?? 0);
+            if (liveSpot > 0 && stopSpot > 0 && !resolvedIndiaOptions.has(setup.id)) {
+              const opt = await resolveBrowserOptionContract(setup, liveSpot, stopSpot, indiaRiskBudget);
+              resolvedIndiaOptions.set(setup.id, opt);
+            }
+          }
+
           const newlyOpened: FusionPaperTrade[] = [];
           setPaperTrades((prev) => {
             let next = [...prev];
@@ -1254,8 +1434,8 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
               const sl = setup.stopLoss as number;
               const isGl = isGlobalSymbol(setup.symbol, setup.exchange);
-              const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
-              const dir = side === 'BUY' ? 1 : -1;
+              const rawSide: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+
               let liveFill: number;
               if (setup.status === 'BUY' || setup.status === 'SELL') {
                 const execCheck = isSetupFreshForExecution(setup, setup.ltp);
@@ -1263,62 +1443,113 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 liveFill = execCheck.liveEntry;
               } else {
                 liveFill = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedRaw, setup.tickSize);
-                if (side === 'BUY' && (liveFill <= sl || liveFill >= (setup.target1_2R as number))) continue;
-                if (side === 'SELL' && (liveFill >= sl || liveFill <= (setup.target1_2R as number))) continue;
+                if (rawSide === 'BUY' && (liveFill <= sl || liveFill >= (setup.target1_2R as number))) continue;
+                if (rawSide === 'SELL' && (liveFill >= sl || liveFill <= (setup.target1_2R as number))) continue;
                 const plannedRisk = Math.max(setup.tickSize, Math.abs(plannedRaw - sl));
                 if (Math.abs(liveFill - plannedRaw) > plannedRisk * 1.15) continue;
               }
 
-              const entry = liveFill;
               const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
               if (autoPaperKeysRef.current.has(sigKey)) continue;
               const corrGroup = getCorrelationGroup(setup.symbol);
-              // Never stack multiple open trades on the same or correlated symbol across different pairs
               if (next.some((t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup))) continue;
-              if (
-                isCryptoBetaSymbol(setup.symbol) &&
-                next.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
-              ) {
-                continue;
-              }
-              if (!isGl && next.filter((t) => t.status === 'OPEN' && !GLOBAL_11_SYMBOL_SET.has(t.symbol)).length >= 4) continue;
-              if (next.filter((t) => t.status === 'OPEN').length >= 8) break;
 
-              const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
-              const t1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);
-              const t2 = roundToTick(entry + dir * riskPerUnit * 3, setup.tickSize);
-              const maxRisk = isGl ? 250 : paperCapitalRef.current * 0.01;
-              const rawQty = maxRisk / riskPerUnit;
-              const qty = isGl
-                ? Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4))
-                : Math.max(1, Math.floor(rawQty));
+              const openList = next.filter((t) => t.status === 'OPEN');
+              if (isGl) {
+                if (isCryptoBetaSymbol(setup.symbol) && openList.filter((t) => isCryptoBetaSymbol(t.symbol)).length >= 2) {
+                  continue;
+                }
+                const newUsdBias = getUsdDirectionalBias(setup.symbol, rawSide);
+                if (newUsdBias !== null) {
+                  const openUsd = openList.filter((t) => getUsdDirectionalBias(t.symbol, t.side) !== null);
+                  if (openUsd.length >= 2) continue;
+                  if (openUsd.some((t) => getUsdDirectionalBias(t.symbol, t.side) !== newUsdBias)) continue;
+                }
+                if (openList.filter((t) => GLOBAL_11_SYMBOL_SET.has(t.symbol)).length >= 6) continue;
+              } else {
+                if (openList.filter((t) => !GLOBAL_11_SYMBOL_SET.has(t.symbol)).length >= 3) continue;
+              }
+              if (openList.length >= 9) break;
+
               const matchedModel: CoreEntryZoneModel =
                 setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
-              const trade: FusionPaperTrade = {
-                id: `PT-AUTO-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
-                symbol: setup.symbol,
-                shortCode: setup.shortCode,
-                pairId: setup.pairId,
-                pairLabel: setup.pairLabel,
-                side,
-                entryModel: matchedModel,
-                entry,
-                stopLoss: sl,
-                initialStopLoss: sl,
-                peakPrice: entry,
-                trailingStage: 'NONE',
-                trailingSlActive: false,
-                target1_2R: t1,
-                target2_3R: t2,
-                quantity: qty,
-                ltp: entry,
-                status: 'OPEN',
-                realizedPnl: 0,
-                rMultiple: 0,
-                openedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
-                autoExecuted: true,
-                signalKey: sigKey,
-              };
+
+              let trade: FusionPaperTrade;
+              if (isGl) {
+                const dir = rawSide === 'BUY' ? 1 : -1;
+                const riskPerUnit = Math.max(setup.tickSize, Math.abs(liveFill - sl));
+                const t1 = roundToTick(liveFill + dir * riskPerUnit * 2, setup.tickSize);
+                const t2 = roundToTick(liveFill + dir * riskPerUnit * 3, setup.tickSize);
+                const rawQty = 200 / riskPerUnit;
+                const qty = Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4));
+                trade = {
+                  id: `PT-AUTO-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
+                  symbol: setup.symbol,
+                  shortCode: setup.shortCode,
+                  pairId: setup.pairId,
+                  pairLabel: setup.pairLabel,
+                  side: rawSide,
+                  instrumentType: 'FUTURES',
+                  entryModel: matchedModel,
+                  entry: liveFill,
+                  stopLoss: sl,
+                  initialStopLoss: sl,
+                  peakPrice: liveFill,
+                  trailingStage: 'NONE',
+                  trailingSlActive: false,
+                  target1_2R: t1,
+                  target2_3R: t2,
+                  quantity: qty,
+                  ltp: liveFill,
+                  status: 'OPEN',
+                  realizedPnl: 0,
+                  rMultiple: 0,
+                  openedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+                  autoExecuted: true,
+                  signalKey: sigKey,
+                };
+              } else {
+                const opt = resolvedIndiaOptions.get(setup.id);
+                if (!opt || !opt.ok || !opt.optEntry || !opt.optStop || !opt.optTarget1 || !opt.optTarget2 || !opt.quantity) {
+                  continue;
+                }
+                trade = {
+                  id: `PT-AUTO-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
+                  symbol: setup.symbol,
+                  shortCode: opt.optionSymbol || setup.shortCode,
+                  pairId: setup.pairId,
+                  pairLabel: setup.pairLabel,
+                  side: 'BUY',
+                  instrumentType: 'OPTION',
+                  underlyingSymbol: setup.symbol,
+                  optionSymbol: opt.optionSymbol,
+                  optionType: opt.optionType,
+                  strike: opt.strike,
+                  expiry: opt.expiry,
+                  lotSize: opt.lotSize,
+                  lots: opt.lots,
+                  spotAtEntry: opt.spotAtEntry,
+                  delta: opt.delta,
+                  entryModel: matchedModel,
+                  entry: opt.optEntry,
+                  stopLoss: opt.optStop,
+                  initialStopLoss: opt.optStop,
+                  peakPrice: opt.optEntry,
+                  trailingStage: 'NONE',
+                  trailingSlActive: false,
+                  target1_2R: opt.optTarget1,
+                  target2_3R: opt.optTarget2,
+                  quantity: opt.quantity,
+                  ltp: opt.optEntry,
+                  status: 'OPEN',
+                  realizedPnl: 0,
+                  rMultiple: 0,
+                  openedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+                  autoExecuted: true,
+                  signalKey: sigKey,
+                };
+              }
+
               autoPaperKeysRef.current.add(sigKey);
               newlyOpened.push(trade);
               next = [trade, ...next];
@@ -1335,11 +1566,12 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
           });
           if (newlyOpened.length > 0) {
             setPaperNotice(
-              `Auto Paper Executed (${newlyOpened.length}): ${newlyOpened.map((t) => `${t.side} ${t.shortCode} @ ${t.entry}`).join(', ')}`
+              `Auto Paper Executed (${newlyOpened.length}): ${newlyOpened.map((t) => `${t.side} ${t.optionSymbol || t.shortCode} @ ${t.entry}`).join(', ')}`
             );
             for (const nt of newlyOpened) {
-              const title = `NEW TRADE: ${nt.side} ${nt.shortCode}`;
-              const body = `${nt.pairLabel} (${nt.entryModel})\nEntry: ${nt.entry} | SL: ${nt.stopLoss} | T1(2R): ${nt.target1_2R}`;
+              const label = nt.optionSymbol || nt.shortCode;
+              const title = `NEW TRADE: ${nt.side} ${label}`;
+              const body = `${nt.pairLabel} (${nt.entryModel}${nt.instrumentType === 'OPTION' ? ` · ${nt.lots}L` : ' · FUT'})\nEntry: ${nt.entry} | SL: ${nt.stopLoss} | T1(2R): ${nt.target1_2R}`;
               void fireMobileTradeNotification({ title, body, tag: `CSIF:${nt.id}`, kind: nt.side });
               fetch('/api/algos5/alerts/client-trade', {
                 method: 'POST',
@@ -1348,7 +1580,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                   dedupeKey: `CSIF:${nt.signalKey || nt.id}`,
                   kind: 'OPEN',
                   symbol: nt.symbol,
-                  shortCode: nt.shortCode,
+                  shortCode: label,
                   side: nt.side,
                   strategyLabel: `${nt.pairLabel} · ${nt.entryModel}`,
                   price: nt.entry,
@@ -1591,17 +1823,24 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               if (autoPaperKeysRef.current.has(sigKey)) continue;
               const corrGroup = getCorrelationGroup(setup.symbol);
               if (next.some((t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup))) continue;
+              const openGlobals = next.filter((t) => t.status === 'OPEN' && GLOBAL_11_SYMBOL_SET.has(t.symbol));
               if (
                 isCryptoBetaSymbol(setup.symbol) &&
-                next.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
+                openGlobals.filter((t) => isCryptoBetaSymbol(t.symbol)).length >= 2
               ) {
                 continue;
               }
-              if (next.filter((t) => t.status === 'OPEN').length >= 10) break;
+              const newUsdBias = getUsdDirectionalBias(setup.symbol, side);
+              if (newUsdBias !== null) {
+                const openUsd = openGlobals.filter((t) => getUsdDirectionalBias(t.symbol, t.side) !== null);
+                if (openUsd.length >= 2) continue;
+                if (openUsd.some((t) => getUsdDirectionalBias(t.symbol, t.side) !== newUsdBias)) continue;
+              }
+              if (openGlobals.length >= 6) break;
               const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
               const t1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);
               const t2 = roundToTick(entry + dir * riskPerUnit * 3, setup.tickSize);
-              const rawQty = 250 / riskPerUnit;
+              const rawQty = 200 / riskPerUnit;
               const qty = Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4));
               const matchedModel: CoreEntryZoneModel =
                 setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
@@ -1612,6 +1851,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 pairId: setup.pairId,
                 pairLabel: setup.pairLabel,
                 side,
+                instrumentType: 'FUTURES',
                 entryModel: matchedModel,
                 entry,
                 stopLoss: sl,
@@ -2056,9 +2296,19 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       const next = prev.map((pt) => {
         if (pt.status !== 'OPEN') return pt;
         const ptGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
-        const isMcx = pt.symbol.endsWith('=F') || pt.symbol.includes('GOLD') || pt.symbol.includes('SILVER') || pt.symbol.includes('CRUDE');
+        const isOption = pt.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(pt.optionSymbol || pt.shortCode || '');
+        const isMcx = !isOption && (pt.symbol.endsWith('=F') || pt.symbol.includes('GOLD') || pt.symbol.includes('SILVER') || pt.symbol.includes('CRUDE'));
         if (!ptGlobal && !(isMcx ? isMcxMarketOpenIst() : marketHours.isOpen)) return pt;
-        const live = mergedQuotes[pt.symbol]?.price ?? pt.ltp;
+        const spotLive = mergedQuotes[pt.symbol]?.price;
+        let live = pt.ltp;
+        if (isOption) {
+          if (spotLive && spotLive > 0 && pt.spotAtEntry && pt.spotAtEntry > 0 && Math.abs(spotLive - pt.spotAtEntry) / pt.spotAtEntry <= 0.04) {
+            const deltaMove = (spotLive - pt.spotAtEntry) * (pt.optionType === 'PE' ? -1 : 1) * (pt.delta ?? 0.58);
+            live = Math.max(0.05, roundToTick(pt.entry + deltaMove, 0.05));
+          }
+        } else if (spotLive && spotLive > 0) {
+          live = spotLive;
+        }
         if (!live || live <= 0) return pt;
         const risk = getAnchorRisk(pt.entry, pt.stopLoss, pt.initialStopLoss, ptGlobal ? 0.00001 : 0.05);
         const dir = pt.side === 'BUY' ? 1 : -1;
@@ -2384,16 +2634,16 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     );
   };
 
-  // Paper trade helper (Indices & Global non-stock assets only; stocks completely excluded)
-  const openPaperTrade = (setup: FusionScannerResult) => {
+  // Paper trade helper (India = F&O Index Options CE/PE ONLY; Global = Futures/Perps ONLY)
+  const openPaperTrade = async (setup: FusionScannerResult) => {
     if (isDisallowedStockSymbol(setup.symbol, setup.exchange)) {
-      setPaperNotice('Stocks Disabled: Kisi bhi individual stock me trade add nahi hoga. Sirf Indices, Crypto, Gold/Silver aur Forex allowed hain.');
+      setPaperNotice('Stocks Disabled: Kisi bhi individual stock me trade add nahi hoga. Sirf F&O Index Options aur Global Futures allowed hain.');
       return;
     }
     const isGlobal = isGlobalSymbol(setup.symbol, setup.exchange);
     if (!isGlobal && !marketHours.isOpen) {
       setPaperNotice(
-        `Market Band Hai (${marketHours.statusText}): Indian Paper Trading sirf trading hours (09:15 AM – 03:15 PM IST) me open hoti hai. Global Paper Trades 24/7 active hain.`
+        `Market Band Hai (${marketHours.statusText}): Indian Option Paper Trading sirf trading hours (09:15 AM – 03:15 PM IST) me open hoti hai. Global Futures 24/7 active hain.`
       );
       return;
     }
@@ -2402,22 +2652,66 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       setPaperNotice('FVG/IFVG Entry, SL aur Targets banne ke baad hi Paper Trade open kar sakte hain.');
       return;
     }
-    const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
-    const liveEntry = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedEntry, setup.tickSize);
-    if ((side === 'BUY' && liveEntry <= setup.stopLoss) || (side === 'SELL' && liveEntry >= setup.stopLoss)) {
+    const rawSide: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+    const liveSpot = setup.ltp > 0 ? roundToTick(setup.ltp, setup.tickSize) : roundToTick(plannedEntry, setup.tickSize);
+    if ((rawSide === 'BUY' && liveSpot <= setup.stopLoss) || (rawSide === 'SELL' && liveSpot >= setup.stopLoss)) {
       setPaperNotice('Live price already Stop Loss level ke paar hai — trade invalid hai.');
       return;
     }
-    const dir = side === 'BUY' ? 1 : -1;
-    const riskPerUnit = Math.max(setup.tickSize, Math.abs(liveEntry - setup.stopLoss));
-    const maxRisk = isGlobal ? 250 : paperCapital * 0.01;
-    const rawQty = maxRisk / riskPerUnit;
-    const qty = isGlobal
-      ? Number(Math.max(0.001, rawQty).toFixed(setup.ltp < 10 ? 0 : 4))
-      : Math.max(1, Math.floor(rawQty));
-
     const matchedModel: CoreEntryZoneModel =
       setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
+
+    if (!isGlobal) {
+      const riskBudget = Math.max(1500, paperCapital * 0.015);
+      const opt = await resolveBrowserOptionContract(setup, liveSpot, setup.stopLoss, riskBudget);
+      if (!opt.ok || !opt.optEntry || !opt.optStop || !opt.optTarget1 || !opt.optTarget2 || !opt.quantity) {
+        setPaperNotice(opt.reason || 'Option contract resolve nahi ho paya.');
+        return;
+      }
+      const newTrade: FusionPaperTrade = {
+        id: `PT-${Date.now()}-${setup.shortCode}`,
+        symbol: setup.symbol,
+        shortCode: opt.optionSymbol || setup.shortCode,
+        pairId: setup.pairId,
+        pairLabel: setup.pairLabel,
+        side: 'BUY',
+        instrumentType: 'OPTION',
+        underlyingSymbol: setup.symbol,
+        optionSymbol: opt.optionSymbol,
+        optionType: opt.optionType,
+        strike: opt.strike,
+        expiry: opt.expiry,
+        lotSize: opt.lotSize,
+        lots: opt.lots,
+        spotAtEntry: opt.spotAtEntry,
+        delta: opt.delta,
+        entryModel: matchedModel,
+        entry: opt.optEntry,
+        stopLoss: opt.optStop,
+        initialStopLoss: opt.optStop,
+        peakPrice: opt.optEntry,
+        trailingStage: 'NONE',
+        trailingSlActive: false,
+        target1_2R: opt.optTarget1,
+        target2_3R: opt.optTarget2,
+        quantity: opt.quantity,
+        ltp: opt.optEntry,
+        status: 'OPEN',
+        realizedPnl: 0,
+        rMultiple: 0,
+        openedAt: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+      };
+      setPaperTrades((prev) => [newTrade, ...prev]);
+      setPaperNotice(
+        `Option Paper Trade recorded (${opt.lots} Lot · ${opt.quantity} Qty): BUY ${opt.optionSymbol} @ ₹${opt.optEntry} (SL ₹${opt.optStop} | T1 ₹${opt.optTarget1})`
+      );
+      setActiveTab('paper');
+      return;
+    }
+
+    const dir = rawSide === 'BUY' ? 1 : -1;
+    const riskPerUnit = Math.max(setup.tickSize, Math.abs(liveSpot - setup.stopLoss));
+    const qty = Number(Math.max(0.001, 200 / riskPerUnit).toFixed(setup.ltp < 10 ? 0 : 4));
 
     const newTrade: FusionPaperTrade = {
       id: `PT-${Date.now()}-${setup.shortCode}`,
@@ -2425,18 +2719,19 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       shortCode: setup.shortCode,
       pairId: setup.pairId,
       pairLabel: setup.pairLabel,
-      side,
+      side: rawSide,
+      instrumentType: 'FUTURES',
       entryModel: matchedModel,
-      entry: liveEntry,
+      entry: liveSpot,
       stopLoss: setup.stopLoss,
       initialStopLoss: setup.stopLoss,
-      peakPrice: liveEntry,
+      peakPrice: liveSpot,
       trailingStage: 'NONE',
       trailingSlActive: false,
-      target1_2R: roundToTick(liveEntry + dir * riskPerUnit * 2, setup.tickSize),
-      target2_3R: roundToTick(liveEntry + dir * riskPerUnit * 3, setup.tickSize),
+      target1_2R: roundToTick(liveSpot + dir * riskPerUnit * 2, setup.tickSize),
+      target2_3R: roundToTick(liveSpot + dir * riskPerUnit * 3, setup.tickSize),
       quantity: qty,
-      ltp: liveEntry,
+      ltp: liveSpot,
       status: 'OPEN',
       realizedPnl: 0,
       rMultiple: 0,
@@ -2444,7 +2739,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     };
     setPaperTrades((prev) => [newTrade, ...prev]);
     setPaperNotice(
-      `Paper Trade recorded (Research Only · No Broker Order): ${side} ${qty} ${setup.shortCode} @ ${formatAssetPrice(newTrade.entry, setup.symbol, setup.exchange, setup.tickSize)}`
+      `Futures Paper Trade recorded (Research Only): ${rawSide} ${qty} ${setup.shortCode} @ ${formatAssetPrice(newTrade.entry, setup.symbol, setup.exchange, setup.tickSize)}`
     );
     setActiveTab('paper');
   };
@@ -2483,7 +2778,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
     );
   };
 
-  // Merge local browser CSIF paper trades + 24/7 Server Daemon Global & NSE trades (deduped + live MTM)
+  // Merge local browser CSIF paper trades + 24/7 Server Daemon Global Futures & India Option trades
   const combinedPositions = useMemo(() => {
     const seen = new Set<string>();
     const merged: Array<FusionPaperTrade & { sourceTag: '24/7 SERVER' | 'AUTO/LOCAL'; isIndiaAsset: boolean }> = [];
@@ -2492,11 +2787,21 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       const key = pt.signalKey || pt.id;
       seen.add(key);
       const isGlobal = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
+      const isOption = pt.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(pt.optionSymbol || pt.shortCode || '');
       let patched = pt;
       if (pt.status === 'OPEN') {
-        const live = isGlobal
+        const spotLive = isGlobal
           ? (globalLiveTicks[pt.symbol]?.price || livePricesMap[pt.symbol] || pt.ltp)
-          : (livePricesMap[pt.symbol] || pt.ltp);
+          : livePricesMap[pt.symbol];
+        let live = pt.ltp;
+        if (isOption) {
+          if (spotLive && spotLive > 0 && pt.spotAtEntry && pt.spotAtEntry > 0 && Math.abs(spotLive - pt.spotAtEntry) / pt.spotAtEntry <= 0.04) {
+            const deltaMove = (spotLive - pt.spotAtEntry) * (pt.optionType === 'PE' ? -1 : 1) * (pt.delta ?? 0.58);
+            live = Math.max(0.05, roundToTick(pt.entry + deltaMove, 0.05));
+          }
+        } else if (spotLive && spotLive > 0) {
+          live = spotLive;
+        }
         if (live && live > 0 && live !== pt.ltp) {
           const risk = getAnchorRisk(pt.entry, pt.stopLoss, pt.initialStopLoss, isGlobal ? 0.00001 : 0.05);
           const dir = pt.side === 'BUY' ? 1 : -1;
@@ -2510,6 +2815,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       }
       merged.push({
         ...patched,
+        shortCode: isOption ? (pt.optionSymbol || pt.shortCode) : pt.shortCode,
         sourceTag: 'AUTO/LOCAL',
         isIndiaAsset: !isGlobal,
       });
@@ -2535,6 +2841,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       }
       merged.push({
         ...patchedDt,
+        instrumentType: dt.instrumentType || 'FUTURES',
         sourceTag: '24/7 SERVER',
         isIndiaAsset: false,
       });
@@ -2542,16 +2849,19 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
 
     for (const dp of daemonStateSync.positions) {
       if (merged.some((m) => m.id === dp.id)) continue;
+      const isOption = dp.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(dp.optionSymbol || dp.shortCode || '');
       const dir = dp.side === 'BUY' ? 1 : -1;
       const liveLtp =
         dp.status === 'OPEN'
-          ? (livePricesMap[dp.symbol] && livePricesMap[dp.symbol] > 0
-              ? livePricesMap[dp.symbol]
-              : dp.ltp && dp.ltp > 0
-              ? dp.ltp
-              : dp.peakPrice && dp.peakPrice > 0
-              ? dp.peakPrice
-              : dp.entry)
+          ? (isOption
+              ? (dp.ltp && dp.ltp > 0 ? dp.ltp : dp.peakPrice && dp.peakPrice > 0 ? dp.peakPrice : dp.entry)
+              : (livePricesMap[dp.symbol] && livePricesMap[dp.symbol] > 0
+                  ? livePricesMap[dp.symbol]
+                  : dp.ltp && dp.ltp > 0
+                  ? dp.ltp
+                  : dp.peakPrice && dp.peakPrice > 0
+                  ? dp.peakPrice
+                  : dp.entry))
           : (dp.exitPrice ?? dp.ltp ?? dp.entry);
       const pnl =
         dp.status === 'OPEN'
@@ -2565,10 +2875,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
       merged.push({
         id: dp.id,
         symbol: dp.symbol,
-        shortCode: dp.shortCode,
+        shortCode: isOption ? (dp.optionSymbol || dp.shortCode) : dp.shortCode,
         pairId: 'DAILY_30M',
-        pairLabel: dp.strategyCode || 'NSE Daemon',
+        pairLabel: dp.strategyCode || (isOption ? 'India Option Daemon' : 'NSE Daemon'),
         side: dp.side,
+        instrumentType: dp.instrumentType,
+        underlyingSymbol: dp.underlyingSymbol,
+        optionSymbol: dp.optionSymbol,
+        optionType: dp.optionType,
+        strike: dp.strike,
+        expiry: dp.expiry,
+        lotSize: dp.lotSize,
+        lots: dp.lots,
+        spotAtEntry: dp.spotAtEntry,
+        delta: dp.delta,
         entryModel: 'FVG',
         entry: dp.entry,
         stopLoss: dp.stop,
@@ -4853,11 +5173,24 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 <span>Taken Positions &amp; Auto Paper Book (24/7 Active)</span>
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Indian NSE: {marketHours.isOpen ? 'Open' : `${marketHours.statusText}`} · MCX: {isMcxMarketOpenIst() ? 'Open' : 'Closed'} · Global 11 + 24/7 Server Daemon: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">LIVE 24/7 ({daemonStateSync.globalLastRunAt || 'Synced'})</span> ·{' '}
+                India F&amp;O Options (CE/PE Premiums · Lots): {marketHours.isOpen ? 'Open' : `${marketHours.statusText}`} · Global Futures (24/7): <span className="text-emerald-600 dark:text-emerald-400 font-semibold">LIVE ({daemonStateSync.globalLastRunAt || 'Synced'})</span> ·{' '}
                 <span className={autoPaperEnabled ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : ''}>
                   Auto Execute: {autoPaperEnabled ? 'ON' : 'OFF'}
                 </span>
               </p>
+              {daemonStateSync.riskStatus && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                  <span className={daemonStateSync.riskStatus.indiaLocked ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}>
+                    India Opt Today: {daemonStateSync.riskStatus.indiaDailyPnl >= 0 ? '+' : ''}₹{daemonStateSync.riskStatus.indiaDailyPnl.toLocaleString('en-IN')} / Limit ₹{daemonStateSync.riskStatus.indiaDailyLossLimit.toLocaleString('en-IN')} ({daemonStateSync.riskStatus.indiaOpenCount}/{daemonStateSync.riskStatus.indiaMaxOpenPositions})
+                    {daemonStateSync.riskStatus.indiaLocked ? ' · DAILY LOCK' : ''}
+                  </span>
+                  <span className="text-slate-400">|</span>
+                  <span className={daemonStateSync.riskStatus.globalLocked ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}>
+                    Global Fut Today: {daemonStateSync.riskStatus.globalDailyPnl >= 0 ? '+' : ''}${daemonStateSync.riskStatus.globalDailyPnl.toFixed(2)} / Limit -${Math.abs(daemonStateSync.riskStatus.globalDailyLossLimit)} ({daemonStateSync.riskStatus.globalOpenCount}/{daemonStateSync.riskStatus.globalMaxOpenPositions})
+                    {daemonStateSync.riskStatus.globalLocked ? ' · DAILY LOCK' : ''}
+                  </span>
+                </div>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
               <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
@@ -4963,14 +5296,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 font-mono tabular-nums">
                   {filteredPositions.map((pt) => {
                     const pnlSym = pt.isIndiaAsset ? '₹' : '$';
+                    const isOpt = pt.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(pt.optionSymbol || pt.shortCode || '');
+                    const fmtPrice = (val: number) =>
+                      isOpt ? `₹${val.toFixed(2)}` : formatAssetPrice(val, pt.symbol);
                     return (
                       <tr key={pt.id}>
                         <td className="py-3 px-3 font-sans">
                           <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-                            <span>{pt.shortCode}</span>
-                            <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">{pt.sourceTag}</span>
+                            <span>{pt.optionSymbol || pt.shortCode}</span>
+                            <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                              {isOpt ? 'OPT' : 'FUT'} · {pt.sourceTag}
+                            </span>
                           </div>
                           <div className="text-[11px] text-slate-500">
+                            {isOpt && pt.lots ? `${pt.lots}L (${pt.lotSize || pt.quantity}q)${pt.expiry ? ` · ${pt.expiry}` : ''} · ` : ''}
                             {pt.pairLabel} · {pt.openedAt}{pt.closedAt ? ` → ${pt.closedAt}` : ''}
                           </div>
                         </td>
@@ -4981,7 +5320,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                           · {pt.entryModel}{pt.autoExecuted ? ' · AUTO' : ''}
                         </td>
                         <td className="py-3 px-3 text-right">{pt.quantity}</td>
-                        <td className="py-3 px-3 text-right">{formatAssetPrice(pt.entry, pt.symbol)}</td>
+                        <td className="py-3 px-3 text-right">{fmtPrice(pt.entry)}</td>
                         <td className={`py-3 px-3 text-right font-semibold ${
                           pt.status === 'OPEN'
                             ? ((pt.side === 'BUY' ? pt.ltp >= pt.entry : pt.ltp <= pt.entry)
@@ -4989,11 +5328,11 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                                 : 'text-rose-600 dark:text-rose-400')
                             : ''
                         }`}>
-                          {formatAssetPrice(pt.ltp, pt.symbol)}
+                          {fmtPrice(pt.ltp)}
                         </td>
                         <td className="py-3 px-3 text-right">
                           <div className={pt.trailingSlActive ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-rose-600 dark:text-rose-400'}>
-                            {formatAssetPrice(pt.stopLoss, pt.symbol)}
+                            {fmtPrice(pt.stopLoss)}
                           </div>
                           {pt.trailingSlActive && (
                             <div className="text-[10px] font-sans font-semibold text-emerald-600 dark:text-emerald-400">
@@ -5002,7 +5341,7 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
                           )}
                         </td>
                         <td className="py-3 px-3 text-right text-emerald-700 dark:text-emerald-400">
-                          {formatAssetPrice(pt.target1_2R, pt.symbol)} / {formatAssetPrice(pt.target2_3R, pt.symbol)}
+                          {fmtPrice(pt.target1_2R)} / {fmtPrice(pt.target2_3R)}
                         </td>
                         <td className={`py-3 px-3 text-right font-semibold ${pt.realizedPnl >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {pt.realizedPnl >= 0 ? '+' : ''}{pnlSym}{pt.realizedPnl} ({pt.rMultiple}R)

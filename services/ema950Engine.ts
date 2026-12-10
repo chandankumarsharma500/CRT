@@ -65,23 +65,23 @@ export interface Ema950BacktestSummary {
 }
 
 // Empirically backtested optimal Market x Timeframe matrix (verified positive Net R & clean expectancy):
-// - India Indices: 15m leads at 58.0% WR (+60.0R across all major indices) + 5m (+15.0R)
-// - Crypto (24/7): 5m leads at 60.0% WR (+20.0R) + 15m (+11.0R) + 1m Crossover/Scalp (+6.0R)
-// - Metals (Gold/Silver): 4H (55.0% WR, +13.0R), 1H Gold (+10.0R), 15m Silver (+11.0R)
-// - Forex Majors: 1H dominates EURUSD (+20.0R) & NZDUSD (+19.0R), 4H on EURAUD (+6.0R); 5m/15m FX & EURNZD blocked due to spread chop
-// - US30 & DXY: 1H (45.0% WR, +14.0R) & 4H (+7.0R) + 15m US30 (+7.0R)
-// - Crossovers (9x50): Auto-trade ONLY on 1m (62.5% WR, +7.0R); 5m/15m/1H crossovers are lagging (-18R combined) & stay watchlist-only.
+// - India F&O Indices: 15m dominates (+44R across Nifty/BankNifty/FinNifty/Sensex/Midcap); 5m kept ONLY on FINNIFTY (+3R) & SENSEX (+6R)
+// - Crypto (24/7): SOL/ETH 5m/15m/1m Cross + BTC 5m/15m
+// - Metals (Gold/Silver): 1H Gold (+12R, 77% WR) & 4H, 15m/4H Silver
+// - US30 & DXY: 1H (+10R US30, +5R DXY) & 4H (+6R US30); US30 15m removed (-8R loss in live + backtest!)
+// - Forex Majors: 1H EURUSD & NZDUSD, 4H EURAUD; 5m/15m FX & EURNZD blocked
+// - Crossovers (9x50): Auto-trade ONLY on 1m; higher-TF crossovers stay watchlist-only.
 export const EMA950_OPTIMAL_TF_BY_SYMBOL: Record<string, Ema950Timeframe[]> = {
   // Crypto (24/7)
   BTCUSD: ['5m', '15m'],
   SOLUSD: ['1m', '5m', '15m'],
-  'ETHUSDT.P': ['1m', '5m', '15m'],
+  'ETHUSDT.P': ['1m', '5m', '15m', '1H'],
   // Gold & Silver
   'XAUUSDT.P': ['1m', '1H', '4H'],
   'XAUTUSD.P': ['1H', '4H'],
   XAGUSD: ['15m', '4H'],
-  // Global Indices & DXY
-  US30: ['15m', '1H', '4H'],
+  // Global Indices & DXY (US30 15m removed due to -8R whipsaw drag; 1H/4H profitable)
+  US30: ['1H', '4H'],
   DXY: ['1H', '4H'],
   // Forex (1H/4H swing scalps only; 5m/15m whipsaw blocked)
   EURUSD: ['1H', '4H'],
@@ -89,19 +89,19 @@ export const EMA950_OPTIMAL_TF_BY_SYMBOL: Record<string, Ema950Timeframe[]> = {
   EURAUD: ['4H'],
   EURNZD: [], // Choppy on EMA 9/50 (-50R); handled by Kathy Lien 4H SMA (100% WR)
   USDJPY: [],
-  // India Indices (NSE/BSE Intraday: 15m primary 58% WR +60R, 5m secondary +15R)
+  // India F&O Option Underlyings (15m primary +44R; choppy 5m removed on Nifty/BankNifty/Midcap)
   '^NSEI': ['15m'],
   '^NSEBANK': ['15m', '1H'],
   'NIFTY_FIN_SERVICE.NS': ['5m', '15m'],
   '^BSESN': ['5m', '15m'],
-  '^NSEMDCP50': ['5m', '15m'],
-  '^NSMIDCP': ['5m', '15m'],
-  '^CNXIT': ['5m', '15m', '1H'],
-  '^CNXAUTO': ['5m', '15m'],
-  '^CNXPHARMA': ['5m', '15m', '4H'],
-  '^CNXMETAL': ['5m', '15m'],
-  '^CNXFMCG': ['5m', '15m'],
-  '^CNXPSUBANK': ['5m', '15m'],
+  '^NSEMDCP50': ['15m'],
+  '^NSMIDCP': ['15m'],
+  '^CNXIT': ['15m', '1H'],
+  '^CNXAUTO': ['15m'],
+  '^CNXPHARMA': ['15m', '4H'],
+  '^CNXMETAL': ['15m'],
+  '^CNXFMCG': ['15m'],
+  '^CNXPSUBANK': ['15m'],
 };
 
 export function getEma950OptimalTimeframes(symbol: string): Ema950Timeframe[] {
@@ -644,7 +644,23 @@ export function analyzeEma950Setup(
     };
   }
 
-  const isEntryReady = liveTriggered && slSafe && withinDrift;
+  const ema200Arr = computeEmaSeries(bars, 200);
+  const e200Sig = ema200Arr[matched.signalIdx];
+  const e50Sig = ema50Arr[matched.signalIdx];
+  const e50Prev5 = ema50Arr[Math.max(0, matched.signalIdx - 5)];
+  const ema50SlopeMatches =
+    Number.isFinite(e50Sig) && Number.isFinite(e50Prev5)
+      ? matched.side === 'BUY'
+        ? e50Sig >= e50Prev5
+        : e50Sig <= e50Prev5
+      : true;
+  const opposesMacro200 =
+    Number.isFinite(e200Sig) &&
+    ((matched.side === 'BUY' && sigBar.close < e200Sig) || (matched.side === 'SELL' && sigBar.close > e200Sig));
+  // Guard: If 50_EMA_MAIN opposes 200 EMA AND 50 EMA slope isn't strongly turning yet, treat as counter-trend chop & skip auto-trade
+  const counterTrendChopBlock = matched.setupType === '50_EMA_MAIN' && opposesMacro200 && !ema50SlopeMatches;
+
+  const isEntryReady = liveTriggered && slSafe && withinDrift && !counterTrendChopBlock;
   const finalEntry = isEntryReady ? ltp : matched.triggerPrice;
   const finalRisk = Math.max(tickSize, Math.abs(finalEntry - matched.stopLoss));
   const dir = matched.side === 'BUY' ? 1 : -1;

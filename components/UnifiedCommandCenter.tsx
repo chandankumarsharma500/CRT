@@ -410,12 +410,37 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       lastAlertSummary: string | null;
       lastAlertError: string | null;
     };
+    riskStatus?: {
+      todayIst: string;
+      indiaDailyPnl: number;
+      indiaDailyLossLimit: number;
+      indiaLocked: boolean;
+      indiaOpenCount: number;
+      indiaMaxOpenPositions: number;
+      indiaRiskPerTradeRs: number;
+      globalDailyPnl: number;
+      globalDailyLossLimit: number;
+      globalLocked: boolean;
+      globalOpenCount: number;
+      globalMaxOpenPositions: number;
+      globalRiskPerTradeUsd: number;
+    };
     positions: Array<{
       id: string;
       symbol: string;
       shortCode: string;
       strategyCode: string;
       side: 'BUY' | 'SELL';
+      instrumentType?: 'OPTION' | 'FUTURES';
+      underlyingSymbol?: string;
+      optionSymbol?: string;
+      optionType?: 'CE' | 'PE';
+      strike?: number;
+      expiry?: string;
+      lotSize?: number;
+      lots?: number;
+      spotAtEntry?: number;
+      delta?: number;
       entry: number;
       stop: number;
       initialStop?: number;
@@ -503,6 +528,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         ema950Signals: Array.isArray(d.ema950Signals) ? d.ema950Signals : [],
         recentAlertEvents: Array.isArray(d.recentAlertEvents) ? d.recentAlertEvents : [],
         alertStatus: d.alertStatus ?? undefined,
+        riskStatus: d.riskStatus ?? undefined,
         positions: Array.isArray(d.positions) ? d.positions : [],
         globalLastRunAt: d.globalLastRunAt ?? null,
       });
@@ -536,6 +562,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
                 recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
                 alertStatus: nextState.alertStatus ?? prev.alertStatus,
+                riskStatus: res?.riskStatus ?? nextState.riskStatus ?? prev.riskStatus,
                 positions: Array.isArray(nextState.positions) ? nextState.positions : [],
                 globalLastRunAt: nextState.globalLastRunAt ?? null,
               }));
@@ -570,6 +597,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
             recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
             alertStatus: nextState.alertStatus ?? prev.alertStatus,
+            riskStatus: res?.riskStatus ?? nextState.riskStatus ?? prev.riskStatus,
             positions: Array.isArray(nextState.positions) ? nextState.positions : [],
             globalLastRunAt: nextState.globalLastRunAt ?? null,
           }));
@@ -1263,8 +1291,11 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     for (const c of csifPaperTrades) {
       const isOpen = c.status === 'OPEN';
       const isGlob = GLOBAL_11_SYMBOL_SET.has(c.symbol);
+      const isOption = c.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(c.optionSymbol || c.shortCode || '');
       const live = isOpen
-        ? (isGlob
+        ? (isOption
+            ? c.ltp
+            : isGlob
             ? globalTicks[c.symbol]?.price || c.ltp
             : resolveIndiaLiveQuote(c.symbol)?.price || c.ltp)
         : c.ltp;
@@ -1274,11 +1305,13 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         : Number((Number(c.realizedPnl) || 0).toFixed(2));
       if (c.signalKey) seenSignalKeys.add(c.signalKey);
       const tsMs = extractTradeTimestampMs(c.id);
+      const displaySym = isOption ? (c.optionSymbol || c.shortCode) : c.shortCode;
+      const lotText = isOption && c.lots ? `${c.lots}L (${c.quantity}q) · ` : '';
       list.push({
         id: `CSIF:${c.id}`,
         engine: 'ALGOS_5',
-        engineLabel: isGlob ? 'Algos 5.0 Global' : 'Algos 5.0 India',
-        symbol: c.shortCode,
+        engineLabel: isGlob ? 'Algos 5.0 Futures' : isOption ? 'Algos 5.0 Options' : 'Algos 5.0 India',
+        symbol: displaySym,
         marketBucket: resolveMarketBucket(c.symbol, isGlob ? 'USD' : 'INR'),
         side: c.side,
         qty: c.quantity,
@@ -1288,8 +1321,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         target: c.target1_2R,
         pnl,
         currency: isGlob ? 'USD' : 'INR',
-        formattedEntry: formatAssetPrice(c.entry, c.symbol, isGlob ? 'GLOBAL' : 'NSE'),
-        formattedLive: formatAssetPrice(live, c.symbol, isGlob ? 'GLOBAL' : 'NSE'),
+        formattedEntry: isOption ? formatInr(c.entry) : formatAssetPrice(c.entry, c.symbol, isGlob ? 'GLOBAL' : 'NSE'),
+        formattedLive: isOption ? formatInr(live) : formatAssetPrice(live, c.symbol, isGlob ? 'GLOBAL' : 'NSE'),
         formattedPnl: isGlob
           ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`
           : `${pnl >= 0 ? '+' : ''}₹${pnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
@@ -1298,7 +1331,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         openedAt: c.openedAt || '--',
         openedAtMs: tsMs,
         istDateKey: getIstDateKeyFromMs(tsMs),
-        modelTag: `${c.pairLabel} · ${c.entryModel}${c.autoExecuted ? ' · AUTO' : ''}`,
+        modelTag: `${lotText}${c.pairLabel} · ${c.entryModel}${c.autoExecuted ? ' · AUTO' : ''}`,
         trailingStage: c.trailingStage,
         trailingSlActive: c.trailingSlActive,
         onManage: () => onOpenAlgos5('paper'),
@@ -1318,7 +1351,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       list.push({
         id: `DMN_GLB:${dt.id}`,
         engine: 'ALGOS_5',
-        engineLabel: '24/7 Server Global',
+        engineLabel: '24/7 Futures Daemon',
         symbol: dt.shortCode,
         marketBucket: resolveMarketBucket(dt.symbol, 'USD'),
         side: dt.side,
@@ -1337,7 +1370,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         openedAt: dt.openedAt || '--',
         openedAtMs: tsMs,
         istDateKey: getIstDateKeyFromMs(tsMs),
-        modelTag: `${dt.pairLabel} · ${dt.entryModel} · 24/7`,
+        modelTag: `${dt.pairLabel} · ${dt.entryModel} · FUT`,
         trailingStage: dt.trailingStage,
         trailingSlActive: dt.trailingSlActive,
         onManage: () => onOpenAlgos5('paper'),
@@ -1347,20 +1380,25 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
     for (const dp of daemonBook.positions) {
       const isOpen = dp.status === 'OPEN';
-      const q = resolveIndiaLiveQuote(dp.symbol);
+      const isOption = dp.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(dp.optionSymbol || dp.shortCode || '');
+      const q = isOption ? null : resolveIndiaLiveQuote(dp.symbol);
       const live = isOpen
-        ? ((q && q.price > 0 ? q.price : 0) || (dp.ltp && dp.ltp > 0 ? dp.ltp : 0) || dp.peakPrice || dp.entry)
+        ? (isOption
+            ? ((dp.ltp && dp.ltp > 0 ? dp.ltp : 0) || dp.peakPrice || dp.entry)
+            : ((q && q.price > 0 ? q.price : 0) || (dp.ltp && dp.ltp > 0 ? dp.ltp : 0) || dp.peakPrice || dp.entry))
         : (dp.exitPrice || dp.ltp || dp.entry);
       const dir = dp.side === 'BUY' ? 1 : -1;
       const pnl = isOpen
         ? Number(((live - dp.entry) * dp.quantity * dir).toFixed(2))
         : Number((Number(dp.realizedPnl) || 0).toFixed(2));
       const tsMs = extractTradeTimestampMs(dp.id);
+      const displaySym = isOption ? (dp.optionSymbol || dp.shortCode) : dp.shortCode;
+      const lotTag = isOption && dp.lots ? `${dp.lots}L (${dp.lotSize || dp.quantity}q)${dp.expiry ? ` · ${dp.expiry}` : ''} · ` : '';
       list.push({
         id: `DMN_IND:${dp.id}`,
         engine: 'ALGOS_5',
-        engineLabel: 'Server India Daemon',
-        symbol: dp.shortCode,
+        engineLabel: isOption ? 'India Option Daemon' : 'Server India Daemon',
+        symbol: displaySym,
         marketBucket: 'INDIA_NSE',
         side: dp.side,
         qty: dp.quantity,
@@ -1378,7 +1416,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         openedAt: dp.recordedAt || '--',
         openedAtMs: tsMs,
         istDateKey: getIstDateKeyFromMs(tsMs),
-        modelTag: `${dp.strategyCode} · 24/7`,
+        modelTag: `${lotTag}${dp.strategyCode} · ${isOption ? 'OPT' : '24/7'}`,
         trailingStage: dp.trailingStage,
         trailingSlActive: dp.trailingSlActive,
         onManage: () => onOpenAlgos5('paper'),
@@ -3102,8 +3140,21 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                     </button>
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Global 10 (24/7) aur India (NSE Indices/MCX) ke sabhi strict SMC auto (OPEN) aur cut chuke (SL/Target/Closed) trades
+                    India F&amp;O Options (CE/PE Premiums · Lots) aur Global Markets (Crypto/Gold/Forex/US30 Futures) ke auto (OPEN) aur cut trades
                   </p>
+                  {daemonBook.riskStatus && (
+                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                      <span className={daemonBook.riskStatus.indiaLocked ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}>
+                        India Opt: {daemonBook.riskStatus.indiaDailyPnl >= 0 ? '+' : ''}₹{daemonBook.riskStatus.indiaDailyPnl.toLocaleString('en-IN')} / Limit ₹{daemonBook.riskStatus.indiaDailyLossLimit.toLocaleString('en-IN')} ({daemonBook.riskStatus.indiaOpenCount}/{daemonBook.riskStatus.indiaMaxOpenPositions})
+                        {daemonBook.riskStatus.indiaLocked ? ' · DAILY LOCK' : ''}
+                      </span>
+                      <span className="text-slate-400">|</span>
+                      <span className={daemonBook.riskStatus.globalLocked ? 'text-rose-600 dark:text-rose-400 font-bold' : ''}>
+                        Global Fut: {daemonBook.riskStatus.globalDailyPnl >= 0 ? '+' : ''}${daemonBook.riskStatus.globalDailyPnl.toFixed(2)} / Limit -${Math.abs(daemonBook.riskStatus.globalDailyLossLimit)} ({daemonBook.riskStatus.globalOpenCount}/{daemonBook.riskStatus.globalMaxOpenPositions})
+                        {daemonBook.riskStatus.globalLocked ? ' · DAILY LOCK' : ''}
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 text-xs shrink-0">
                   <div className="flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar max-w-full">

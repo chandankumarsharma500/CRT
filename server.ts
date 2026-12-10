@@ -13,13 +13,16 @@ import {
   getAnchorRisk,
   getCorrelationGroup,
   getInstrumentTickSize,
+  getUsdDirectionalBias,
   hasRecentSlCooldown,
   isAutoTradeQualitySetup,
   isCryptoBetaSymbol,
   isSetupFreshForExecution,
+  isUsdForexSymbol,
   roundToTick,
   type CoreEntryZoneModel,
   type FusionPaperTrade,
+  type OptionChainSummaryRaw,
   type TrailingStage,
 } from './services/csifFusionEngine.ts';
 import {
@@ -2894,7 +2897,42 @@ async function startServer() {
     exitPrice?: number;
     realizedPnl?: number;
     recordedAt: string;
+    recordedDateKey?: string;
+    closedAtMs?: number;
+    instrumentType?: 'OPTION' | 'FUTURES';
+    underlyingSymbol?: string;
+    optionSymbol?: string;
+    optionType?: 'CE' | 'PE';
+    strike?: number;
+    expiry?: string;
+    lotSize?: number;
+    lots?: number;
+    spotAtEntry?: number;
+    spotAtLastOc?: number;
+    lastOcPremium?: number;
+    lastOcTs?: number;
+    delta?: number;
   }
+  interface DaemonRiskConfig {
+    indiaRiskPerTradePct: number;
+    indiaMaxDailyLossPct: number;
+    indiaMaxOpenPositions: number;
+    globalCapitalUsd: number;
+    globalRiskPerTradeUsd: number;
+    globalMaxDailyLossUsd: number;
+    globalMaxOpenPositions: number;
+    slCooldownMinutes: number;
+  }
+  const DEFAULT_DAEMON_RISK_CONFIG: DaemonRiskConfig = {
+    indiaRiskPerTradePct: 1.5,
+    indiaMaxDailyLossPct: 3.5,
+    indiaMaxOpenPositions: 3,
+    globalCapitalUsd: 25000,
+    globalRiskPerTradeUsd: 200,
+    globalMaxDailyLossUsd: 600,
+    globalMaxOpenPositions: 6,
+    slCooldownMinutes: 45,
+  };
   interface DaemonTradeAlertEvent {
     id: string;
     kind: 'OPEN' | 'EXIT';
@@ -2944,6 +2982,7 @@ async function startServer() {
     lastRunAt: string | null;
     lastSignalsCount: number;
     capital: number;
+    riskConfig?: DaemonRiskConfig;
     positions: DaemonPosition[];
     globalTrades?: FusionPaperTrade[];
     seenGlobalKeys?: string[];
@@ -3156,8 +3195,27 @@ async function startServer() {
               rMultiple: Number.isFinite(fixedR) ? fixedR : t.rMultiple,
             };
           });
-        const rawPositions = Array.isArray(parsed.positions) ? parsed.positions.slice(0, 50) : [];
-        const cleanedPositions = rawPositions.filter((p) => DAEMON_INDEX_SET.has(p.symbol));
+        const rawPositions = Array.isArray(parsed.positions) ? parsed.positions.slice(0, 60) : [];
+        let legacySpotClosedCount = 0;
+        const cleanedPositions = rawPositions
+          .filter((p) => DAEMON_INDEX_SET.has(p.symbol) || DAEMON_INDEX_SET.has(p.underlyingSymbol || ''))
+          .map((p) => {
+            // Migrate any pre-existing OPEN India Spot positions so active India book runs 100% Option Premiums (CE/PE)
+            if (p.status === 'OPEN' && p.instrumentType !== 'OPTION') {
+              legacySpotClosedCount += 1;
+              const dir = p.side === 'SELL' ? -1 : 1;
+              const exitPx = p.ltp && p.ltp > 0 ? p.ltp : p.entry;
+              const pnl = Number(((exitPx - p.entry) * p.quantity * dir).toFixed(2));
+              return {
+                ...p,
+                status: 'SQUARED_OFF' as const,
+                exitPrice: exitPx,
+                realizedPnl: pnl,
+                closedAtMs: Date.now(),
+              };
+            }
+            return p;
+          });
         const purgedStockCount = rawPositions.length - cleanedPositions.length;
         const baseLogs = Array.isArray(parsed.logs) ? parsed.logs.slice(0, 60) : [];
         if (purgedStockCount > 0) {
@@ -3165,7 +3223,15 @@ async function startServer() {
             id: `purge-stocks-${Date.now()}`,
             time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
             level: 'INFO',
-            message: `Stock filter active: removed ${purgedStockCount} stock position(s). Only India Indices & Global non-stock instruments allowed.`,
+            message: `Stock filter active: removed ${purgedStockCount} stock position(s). Only India Index Options & Global Futures allowed.`,
+          });
+        }
+        if (legacySpotClosedCount > 0) {
+          baseLogs.unshift({
+            id: `opt-migrate-${Date.now()}`,
+            time: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
+            level: 'RISK',
+            message: `India Option-Only Upgrade: Closed ${legacySpotClosedCount} legacy Spot index open trade(s). New India signals execute strictly in ATM/ITM Option Premiums (CE/PE).`,
           });
         }
         if (sanitizedPhantomCount > 0) {
@@ -3223,6 +3289,17 @@ async function startServer() {
           lastAlertSummary: rawAlert.lastAlertSummary ?? null,
           lastAlertError: rawAlert.lastAlertError ?? null,
         };
+        const rawRisk = (parsed.riskConfig || {}) as Partial<DaemonRiskConfig>;
+        const riskConfig: DaemonRiskConfig = {
+          indiaRiskPerTradePct: Number.isFinite(rawRisk.indiaRiskPerTradePct) ? Math.max(0.5, Math.min(5, Number(rawRisk.indiaRiskPerTradePct))) : DEFAULT_DAEMON_RISK_CONFIG.indiaRiskPerTradePct,
+          indiaMaxDailyLossPct: Number.isFinite(rawRisk.indiaMaxDailyLossPct) ? Math.max(1, Math.min(15, Number(rawRisk.indiaMaxDailyLossPct))) : DEFAULT_DAEMON_RISK_CONFIG.indiaMaxDailyLossPct,
+          indiaMaxOpenPositions: Number.isFinite(rawRisk.indiaMaxOpenPositions) ? Math.max(1, Math.min(6, Math.round(Number(rawRisk.indiaMaxOpenPositions)))) : DEFAULT_DAEMON_RISK_CONFIG.indiaMaxOpenPositions,
+          globalCapitalUsd: Number.isFinite(rawRisk.globalCapitalUsd) ? Math.max(1000, Number(rawRisk.globalCapitalUsd)) : DEFAULT_DAEMON_RISK_CONFIG.globalCapitalUsd,
+          globalRiskPerTradeUsd: Number.isFinite(rawRisk.globalRiskPerTradeUsd) ? Math.max(25, Number(rawRisk.globalRiskPerTradeUsd)) : DEFAULT_DAEMON_RISK_CONFIG.globalRiskPerTradeUsd,
+          globalMaxDailyLossUsd: Number.isFinite(rawRisk.globalMaxDailyLossUsd) ? Math.max(100, Number(rawRisk.globalMaxDailyLossUsd)) : DEFAULT_DAEMON_RISK_CONFIG.globalMaxDailyLossUsd,
+          globalMaxOpenPositions: Number.isFinite(rawRisk.globalMaxOpenPositions) ? Math.max(1, Math.min(10, Math.round(Number(rawRisk.globalMaxOpenPositions)))) : DEFAULT_DAEMON_RISK_CONFIG.globalMaxOpenPositions,
+          slCooldownMinutes: Number.isFinite(rawRisk.slCooldownMinutes) ? Math.max(15, Math.min(240, Math.round(Number(rawRisk.slCooldownMinutes)))) : DEFAULT_DAEMON_RISK_CONFIG.slCooldownMinutes,
+        };
         return {
           enabled,
           autoExecute,
@@ -3235,6 +3312,7 @@ async function startServer() {
           lastRunAt: parsed.lastRunAt ?? null,
           lastSignalsCount: typeof parsed.lastSignalsCount === 'number' ? parsed.lastSignalsCount : 0,
           capital: typeof parsed.capital === 'number' ? parsed.capital : 100000,
+          riskConfig,
           positions: cleanedPositions,
           globalTrades: cleanedGlobal,
           seenGlobalKeys: Array.isArray(parsed.seenGlobalKeys) ? parsed.seenGlobalKeys.slice(-300) : [],
@@ -3264,6 +3342,7 @@ async function startServer() {
       lastRunAt: null,
       lastSignalsCount: 0,
       capital: 100000,
+      riskConfig: { ...DEFAULT_DAEMON_RISK_CONFIG },
       positions: [],
       globalTrades: [],
       seenGlobalKeys: [],
@@ -3639,6 +3718,292 @@ async function startServer() {
     return resolveNsePositionLivePrices(openPositions, true);
   }
 
+  const INDIA_OPTION_META_BY_SYMBOL: Record<
+    string,
+    { canonical: 'NIFTY' | 'BANKNIFTY' | 'FINNIFTY' | 'MIDCPNIFTY' | 'SENSEX'; step: number; defaultLotSize: number }
+  > = {
+    '^NSEI': { canonical: 'NIFTY', step: 50, defaultLotSize: 65 },
+    '^NSEBANK': { canonical: 'BANKNIFTY', step: 100, defaultLotSize: 30 },
+    'NIFTY_FIN_SERVICE.NS': { canonical: 'FINNIFTY', step: 50, defaultLotSize: 60 },
+    '^NSEMDCP50': { canonical: 'MIDCPNIFTY', step: 25, defaultLotSize: 120 },
+    '^BSESN': { canonical: 'SENSEX', step: 100, defaultLotSize: 20 },
+  };
+
+  const roundTo005 = (val: number): number => Number((Math.round(val / 0.05) * 0.05).toFixed(2));
+
+  async function resolveIndiaFnoLotSize(canonical: string, fallbackLot: number): Promise<number> {
+    if (canonical === 'SENSEX') return fallbackLot;
+    try {
+      const contracts = dhanFnoMasterCache?.contracts?.length
+        ? dhanFnoMasterCache.contracts
+        : await getDhanOptIdxContracts();
+      const hit = contracts.find((c) => c.underlying === canonical && c.lotSize > 0);
+      if (hit) return hit.lotSize;
+    } catch {
+      // Fallback to verified exchange contract lot size
+    }
+    return fallbackLot;
+  }
+
+  function extractIstDateKeyFromRecord(recordedDateKey?: string, id?: string, closedAtMs?: number): string {
+    if (recordedDateKey && /^\d{4}-\d{2}-\d{2}$/.test(recordedDateKey)) return recordedDateKey;
+    const ms =
+      closedAtMs && Number.isFinite(closedAtMs)
+        ? closedAtMs
+        : (() => {
+            const m = typeof id === 'string' ? id.match(/-(\d{13})-/) : null;
+            return m ? Number(m[1]) : 0;
+          })();
+    if (!ms || !Number.isFinite(ms)) return getIstDateKey();
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(ms));
+  }
+
+  function getDaemonRiskConfig(): DaemonRiskConfig {
+    if (!daemonState.riskConfig) {
+      daemonState.riskConfig = { ...DEFAULT_DAEMON_RISK_CONFIG };
+    }
+    return daemonState.riskConfig;
+  }
+
+  function computeDaemonRiskStatus() {
+    const todayIst = getIstDateKey();
+    const rc = getDaemonRiskConfig();
+
+    let indiaDailyPnl = 0;
+    let indiaOpenCount = 0;
+    for (const p of daemonState.positions || []) {
+      const isOpen = p.status === 'OPEN';
+      if (isOpen) indiaOpenCount += 1;
+      const dKey = extractIstDateKeyFromRecord(p.recordedDateKey, p.id, p.closedAtMs);
+      if (isOpen || dKey === todayIst) {
+        indiaDailyPnl += Number(p.realizedPnl || 0);
+      }
+    }
+
+    let globalDailyPnl = 0;
+    let globalOpenCount = 0;
+    for (const t of daemonState.globalTrades || []) {
+      const isOpen = t.status === 'OPEN';
+      if (isOpen) globalOpenCount += 1;
+      const dKey = extractIstDateKeyFromRecord(undefined, t.id, t.closedAtMs);
+      if (isOpen || dKey === todayIst) {
+        globalDailyPnl += Number(t.realizedPnl || 0);
+      }
+    }
+
+    const indiaDailyLossLimit = -Number(((daemonState.capital * rc.indiaMaxDailyLossPct) / 100).toFixed(2));
+    const globalDailyLossLimit = -Number(rc.globalMaxDailyLossUsd.toFixed(2));
+
+    return {
+      todayIst,
+      indiaDailyPnl: Number(indiaDailyPnl.toFixed(2)),
+      indiaDailyLossLimit,
+      indiaLocked: indiaDailyPnl <= indiaDailyLossLimit,
+      indiaOpenCount,
+      indiaMaxOpenPositions: rc.indiaMaxOpenPositions,
+      indiaRiskPerTradeRs: Number(((daemonState.capital * rc.indiaRiskPerTradePct) / 100).toFixed(0)),
+      globalDailyPnl: Number(globalDailyPnl.toFixed(2)),
+      globalDailyLossLimit,
+      globalLocked: globalDailyPnl <= globalDailyLossLimit,
+      globalOpenCount,
+      globalMaxOpenPositions: rc.globalMaxOpenPositions,
+      globalRiskPerTradeUsd: rc.globalRiskPerTradeUsd,
+      riskConfig: rc,
+    };
+  }
+
+  async function resolveOptionPremiumSetup(params: {
+    underlyingSym: string;
+    directionSide: 'BUY' | 'SELL';
+    spotEntry: number;
+    spotStop: number;
+    riskBudgetRs: number;
+  }): Promise<{
+    ok: boolean;
+    reason?: string;
+    optionSymbol?: string;
+    canonical?: string;
+    optionType?: 'CE' | 'PE';
+    strike?: number;
+    expiry?: string;
+    lotSize?: number;
+    lots?: number;
+    quantity?: number;
+    optEntry?: number;
+    optStop?: number;
+    optTarget?: number;
+    delta?: number;
+    ocSpot?: number;
+    ocTs?: number;
+    pcr?: number | null;
+  }> {
+    const meta = INDIA_OPTION_META_BY_SYMBOL[params.underlyingSym];
+    if (!meta) {
+      return { ok: false, reason: `${params.underlyingSym} has no Index Options contract` };
+    }
+    const oc = await loadOptionChainPayload(meta.canonical, '', false, '', '');
+    const spot = oc.spotPrice > 0 ? oc.spotPrice : params.spotEntry;
+    if (!spot || spot <= 0) {
+      return { ok: false, reason: 'Missing underlying spot price' };
+    }
+
+    // Live Option Chain OI & PCR Confluence Gate (prevents buying CE into Call Walls / PE into Put Walls)
+    const optionType: 'CE' | 'PE' = params.directionSide === 'BUY' ? 'CE' : 'PE';
+    if (oc.source !== 'UNAVAILABLE') {
+      if (optionType === 'CE') {
+        if (oc.pcr !== null && oc.pcr <= 0.72 && (oc.totalCallOiChange ?? 0) > (oc.totalPutOiChange ?? 0) * 1.25) {
+          return { ok: false, reason: `OI Bearish Trap Guard: PCR ${oc.pcr} & heavy Call OI writing` };
+        }
+        if (oc.maxCallOiStrike && oc.maxCallOiStrike > spot && oc.maxCallOiStrike - spot < spot * 0.0018) {
+          return { ok: false, reason: `Call Resistance Wall too close @ ${oc.maxCallOiStrike}` };
+        }
+      } else {
+        if (oc.pcr !== null && oc.pcr >= 1.25 && (oc.totalPutOiChange ?? 0) > (oc.totalCallOiChange ?? 0) * 1.25) {
+          return { ok: false, reason: `OI Bullish Trap Guard: PCR ${oc.pcr} & heavy Put OI writing` };
+        }
+        if (oc.maxPutOiStrike && oc.maxPutOiStrike < spot && spot - oc.maxPutOiStrike < spot * 0.0018) {
+          return { ok: false, reason: `Put Support Floor too close @ ${oc.maxPutOiStrike}` };
+        }
+      }
+    }
+
+    const atmStrike = Math.round(spot / meta.step) * meta.step;
+    const itmStrike = optionType === 'CE' ? atmStrike - meta.step : atmStrike + meta.step;
+    const otm1Strike = optionType === 'CE' ? atmStrike + meta.step : atmStrike - meta.step;
+    const lotSize = await resolveIndiaFnoLotSize(meta.canonical, meta.defaultLotSize);
+
+    // Prefer 1-step ITM (delta 0.62), then ATM (0.52), then 1-step OTM (0.40) if 1-lot risk needs smaller premium
+    const candidateStrikes = [
+      { strike: itmStrike, delta: 0.62, kind: 'ITM1' },
+      { strike: atmStrike, delta: 0.52, kind: 'ATM' },
+      { strike: otm1Strike, delta: 0.40, kind: 'OTM1' },
+    ];
+
+    const spotRisk = Math.max(meta.step * 0.25, Math.abs(params.spotEntry - params.spotStop));
+    const oneLotMaxRiskRs = Math.max(params.riskBudgetRs * 1.6, 4800);
+
+    for (const cand of candidateStrikes) {
+      const row = oc.rows?.find((r) => r.strike === cand.strike);
+      const rawLtp = optionType === 'CE' ? row?.call?.ltp : row?.put?.ltp;
+      // Fallback realistic ATM/ITM fair estimate only if exchange OC rows momentarily missing
+      const estFactor = cand.kind === 'ITM1' ? 0.0068 : cand.kind === 'ATM' ? 0.0048 : 0.0032;
+      const fallbackLtp = Math.max(35, roundTo005(spot * estFactor));
+      const optEntry = rawLtp && rawLtp > 12 ? roundTo005(rawLtp) : fallbackLtp;
+      if (optEntry <= 12) continue;
+
+      const rawOptRisk = roundTo005(spotRisk * cand.delta);
+      const minOptSl = Math.max(8, roundTo005(optEntry * 0.14));
+      const maxOptSl = Math.max(minOptSl, roundTo005(optEntry * 0.28));
+      let optRisk = Math.min(maxOptSl, Math.max(minOptSl, rawOptRisk));
+
+      const oneLotRisk = lotSize * optRisk;
+      if (oneLotRisk > oneLotMaxRiskRs) {
+        const tightenedRisk = roundTo005((oneLotMaxRiskRs * 0.95) / lotSize);
+        if (tightenedRisk >= Math.max(6, optEntry * 0.11)) {
+          optRisk = tightenedRisk;
+        } else {
+          continue;
+        }
+      }
+
+      const optStop = Math.max(0.05, roundTo005(optEntry - optRisk));
+      const optTarget = roundTo005(optEntry + optRisk * 2.2);
+      const lots = Math.max(1, Math.min(4, Math.floor(params.riskBudgetRs / Math.max(1, lotSize * optRisk))));
+      const quantity = lots * lotSize;
+
+      return {
+        ok: true,
+        optionSymbol: `${meta.canonical} ${cand.strike} ${optionType}`,
+        canonical: meta.canonical,
+        optionType,
+        strike: cand.strike,
+        expiry: oc.activeExpiry || '',
+        lotSize,
+        lots,
+        quantity,
+        optEntry,
+        optStop,
+        optTarget,
+        delta: cand.delta,
+        ocSpot: spot,
+        ocTs: oc.timestamp || Date.now(),
+        pcr: oc.pcr,
+      };
+    }
+
+    return { ok: false, reason: `1-Lot option SL risk exceeds ₹${Math.round(oneLotMaxRiskRs)} cap` };
+  }
+
+  async function resolveIndiaPositionMarkPrices(
+    openPositions: DaemonPosition[],
+    forceFresh = false
+  ): Promise<Map<string, { price: number; spot?: number; ocTs?: number; fromOc?: boolean }>> {
+    const out = new Map<string, { price: number; spot?: number; ocTs?: number; fromOc?: boolean }>();
+    if (openPositions.length === 0) return out;
+
+    const spotFakePositions = openPositions.map((p) => ({ ...p, symbol: p.underlyingSymbol || p.symbol }));
+    const spotPrices = await resolveNsePositionLivePrices(spotFakePositions, forceFresh);
+
+    const optUnderlyings = Array.from(
+      new Set(
+        openPositions
+          .filter((p) => p.instrumentType === 'OPTION' && p.strike && p.optionType)
+          .map((p) => INDIA_OPTION_META_BY_SYMBOL[p.underlyingSymbol || p.symbol]?.canonical)
+          .filter((x): x is 'NIFTY' | 'BANKNIFTY' | 'FINNIFTY' | 'MIDCPNIFTY' | 'SENSEX' => Boolean(x))
+      )
+    );
+
+    const ocMap = new Map<string, OptionChainPayload>();
+    if (optUnderlyings.length > 0) {
+      await Promise.allSettled(
+        optUnderlyings.map(async (canon) => {
+          const payload = await loadOptionChainPayload(canon, '', forceFresh, '', '');
+          ocMap.set(canon, payload);
+        })
+      );
+    }
+
+    for (const pos of openPositions) {
+      const underSym = pos.underlyingSymbol || pos.symbol;
+      const liveSpot = spotPrices.get(underSym);
+      if (pos.instrumentType === 'OPTION' && pos.strike && pos.optionType) {
+        const meta = INDIA_OPTION_META_BY_SYMBOL[underSym];
+        const oc = meta ? ocMap.get(meta.canonical) : undefined;
+        const row = oc?.rows?.find((r) => r.strike === pos.strike);
+        const ocLtp = pos.optionType === 'CE' ? row?.call?.ltp : row?.put?.ltp;
+        if (ocLtp && ocLtp > 0 && (!pos.lastOcTs || (oc?.timestamp || 0) > pos.lastOcTs || forceFresh)) {
+          out.set(pos.id, {
+            price: roundTo005(ocLtp),
+            spot: oc?.spotPrice || liveSpot,
+            ocTs: oc?.timestamp || Date.now(),
+            fromOc: true,
+          });
+          continue;
+        }
+        // Fast micro-tick interpolation between option-chain refreshes ONLY if spot matches option underlying (<4% diff)
+        const refSpot = pos.spotAtLastOc || oc?.spotPrice || pos.spotAtEntry || 0;
+        if (liveSpot && liveSpot > 0 && refSpot > 0 && Math.abs(liveSpot - refSpot) / refSpot <= 0.04) {
+          const basePrem = pos.lastOcPremium || pos.ltp || pos.entry;
+          const signedDelta = (pos.optionType === 'CE' ? 1 : -1) * (pos.delta || 0.55);
+          const est = Math.max(0.05, roundTo005(basePrem + signedDelta * (liveSpot - refSpot)));
+          out.set(pos.id, { price: est, spot: refSpot, ocTs: pos.lastOcTs, fromOc: false });
+          continue;
+        }
+        if (ocLtp && ocLtp > 0) {
+          out.set(pos.id, { price: roundTo005(ocLtp), spot: oc?.spotPrice, ocTs: oc?.timestamp, fromOc: true });
+        }
+      } else if (liveSpot && liveSpot > 0) {
+        out.set(pos.id, { price: liveSpot, spot: liveSpot, fromOc: false });
+      }
+    }
+    return out;
+  }
+
   async function runAlgos5DaemonCycle(reason = 'AUTO') {
     const todayIst = getIstDateKey();
     const mkt = getNseTradingStatusIst();
@@ -3816,67 +4181,93 @@ async function startServer() {
 
         if (daemonState.autoExecute) {
           const nowMs = Date.now();
-          for (const setup of confirmedGlobal) {
-            if (setup.symbol === 'NVDA' || setup.sector === 'US Equities') continue;
-            if (hasRecentSlCooldown(workingGlobal, setup.symbol, nowMs)) continue;
-            const liveSpot = ltpMap.get(setup.symbol) ?? setup.ltp;
-            const execCheck = isSetupFreshForExecution(setup, liveSpot);
-            if (!execCheck.valid || !setup.stopLoss) continue;
+          const rc = getDaemonRiskConfig();
+          const riskStatus = computeDaemonRiskStatus();
+          if (riskStatus.globalLocked) {
+            addDaemonLog(
+              'RISK',
+              `[GLOBAL DAILY LOSS LOCK] Daily PnL $${riskStatus.globalDailyPnl} hit limit $${riskStatus.globalDailyLossLimit}. New Global Futures paused until next day.`
+            );
+          } else {
+            for (const setup of confirmedGlobal) {
+              if (setup.symbol === 'NVDA' || setup.sector === 'US Equities') continue;
+              if (hasRecentSlCooldown(workingGlobal, setup.symbol, nowMs, rc.slCooldownMinutes * 60_000)) continue;
+              const liveSpot = ltpMap.get(setup.symbol) ?? setup.ltp;
+              const execCheck = isSetupFreshForExecution(setup, liveSpot);
+              if (!execCheck.valid || !setup.stopLoss) continue;
 
-            const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
-            const sl = setup.stopLoss;
-            const entry = execCheck.liveEntry;
-            const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
-            if (seenKeys.has(sigKey)) continue;
-            const corrGroup = getCorrelationGroup(setup.symbol);
-            if (
-              workingGlobal.some(
-                (t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup)
-              )
-            ) {
-              continue;
-            }
-            if (
-              isCryptoBetaSymbol(setup.symbol) &&
-              workingGlobal.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
-            ) {
-              continue;
-            }
-            if (workingGlobal.filter((t) => t.status === 'OPEN').length >= 10) break;
+              const plannedRaw = (setup.confirmedEntry ?? setup.plannedEntry) as number;
+              const sl = setup.stopLoss;
+              const entry = execCheck.liveEntry;
+              const sigKey = `${setup.id}|${setup.direction}|${setup.confirmCandleTime ?? setup.m2Date}|${roundToTick(plannedRaw, setup.tickSize)}`;
+              if (seenKeys.has(sigKey)) continue;
+              const corrGroup = getCorrelationGroup(setup.symbol);
+              if (
+                workingGlobal.some(
+                  (t) => t.status === 'OPEN' && (t.symbol === setup.symbol || getCorrelationGroup(t.symbol) === corrGroup)
+                )
+              ) {
+                continue;
+              }
+              const openGlobals = workingGlobal.filter((t) => t.status === 'OPEN');
+              if (
+                isCryptoBetaSymbol(setup.symbol) &&
+                openGlobals.filter((t) => isCryptoBetaSymbol(t.symbol)).length >= 2
+              ) {
+                continue;
+              }
+              const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
+              if (
+                isUsdForexSymbol(setup.symbol) &&
+                openGlobals.filter((t) => isUsdForexSymbol(t.symbol)).length >= 2
+              ) {
+                continue;
+              }
+              const usdBias = getUsdDirectionalBias(setup.symbol, side);
+              if (
+                usdBias &&
+                openGlobals.some((t) => {
+                  const ob = getUsdDirectionalBias(t.symbol, t.side);
+                  return ob !== null && ob !== usdBias;
+                })
+              ) {
+                continue;
+              }
+              if (openGlobals.length >= rc.globalMaxOpenPositions) break;
 
-            const side: 'BUY' | 'SELL' = setup.direction === 'BEARISH' ? 'SELL' : 'BUY';
-            const dir = side === 'BUY' ? 1 : -1;
-            const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
-            const target1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);
-            const target2 = roundToTick(entry + dir * riskPerUnit * 3, setup.tickSize);
-            const qty = Number(Math.max(0.001, 250 / riskPerUnit).toFixed(entry < 10 ? 0 : 4));
-            const matchedModel: CoreEntryZoneModel = setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
+              const dir = side === 'BUY' ? 1 : -1;
+              const riskPerUnit = Math.max(setup.tickSize, Math.abs(entry - sl));
+              const target1 = roundToTick(entry + dir * riskPerUnit * 2, setup.tickSize);
+              const target2 = roundToTick(entry + dir * riskPerUnit * 3, setup.tickSize);
+              const qty = Number(Math.max(0.001, rc.globalRiskPerTradeUsd / riskPerUnit).toFixed(entry < 10 ? 0 : 4));
+              const matchedModel: CoreEntryZoneModel = setup.entryModelMatched === 'NONE' ? 'FVG' : setup.entryModelMatched;
 
-            const newTrade: FusionPaperTrade = {
-              id: `PT-24X7-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
-              symbol: setup.symbol,
-              shortCode: setup.shortCode,
-              pairId: setup.pairId,
-              pairLabel: setup.pairLabel,
-              side,
-              entryModel: matchedModel,
-              entry,
-              stopLoss: sl,
-              initialStopLoss: sl,
-              peakPrice: entry,
-              trailingStage: 'NONE',
-              trailingSlActive: false,
-              target1_2R: target1,
-              target2_3R: target2,
-              quantity: qty,
-              ltp: entry,
-              status: 'OPEN',
-              realizedPnl: 0,
-              rMultiple: 0,
-              openedAt: nowIstStr,
-              autoExecuted: true,
-              signalKey: sigKey,
-            };
+              const newTrade: FusionPaperTrade = {
+                id: `PT-24X7-${Date.now()}-${setup.shortCode}-${setup.pairId}`,
+                symbol: setup.symbol,
+                shortCode: setup.shortCode,
+                pairId: setup.pairId,
+                pairLabel: setup.pairLabel,
+                side,
+                entryModel: matchedModel,
+                entry,
+                stopLoss: sl,
+                initialStopLoss: sl,
+                peakPrice: entry,
+                trailingStage: 'NONE',
+                trailingSlActive: false,
+                target1_2R: target1,
+                target2_3R: target2,
+                quantity: qty,
+                ltp: entry,
+                status: 'OPEN',
+                realizedPnl: 0,
+                rMultiple: 0,
+                openedAt: nowIstStr,
+                autoExecuted: true,
+                signalKey: sigKey,
+                instrumentType: 'FUTURES',
+              };
             workingGlobal = [newTrade, ...workingGlobal].slice(0, 120);
             seenKeys.add(sigKey);
             addDaemonLog('EXECUTION', `[24/7 AUTO] ${side} ${setup.shortCode} (${setup.pairLabel}) @ ${entry} (SL ${sl}, T1 ${target1}) · ${matchedModel}`);
@@ -3892,6 +4283,7 @@ async function startServer() {
               title: `NEW TRADE: ${side} ${setup.shortCode}`,
               body: `${setup.pairLabel} · ${matchedModel} (Score ${setup.setupScore}/100)\nEntry: ${entry} | SL: ${sl} | T1(2R): ${target1} | T2(3R): ${target2}`,
             });
+          }
           }
         }
 
@@ -3920,10 +4312,11 @@ async function startServer() {
         const klAutoReady = klSignals.filter((k) => k.autoTradeEligible);
         daemonState.globalActiveSetups = confirmedGlobal.length + klAutoReady.length;
 
-        if (daemonState.autoExecute && klAutoReady.length > 0) {
+        if (daemonState.autoExecute && klAutoReady.length > 0 && !computeDaemonRiskStatus().globalLocked) {
           const nowMs = Date.now();
+          const rc = getDaemonRiskConfig();
           for (const kl of klAutoReady) {
-            if (hasRecentSlCooldown(workingGlobal, kl.symbol, nowMs)) continue;
+            if (hasRecentSlCooldown(workingGlobal, kl.symbol, nowMs, rc.slCooldownMinutes * 60_000)) continue;
             const klSigKey = `KL|${kl.symbol}|${kl.timeframe}|${kl.side}|${kl.pullbackCandleTime}`;
             if (seenKeys.has(klSigKey)) continue;
             const corrGroup = getCorrelationGroup(kl.symbol);
@@ -3934,16 +4327,33 @@ async function startServer() {
             ) {
               continue;
             }
+            const openGlobals = workingGlobal.filter((t) => t.status === 'OPEN');
             if (
               isCryptoBetaSymbol(kl.symbol) &&
-              workingGlobal.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
+              openGlobals.filter((t) => isCryptoBetaSymbol(t.symbol)).length >= 2
             ) {
               continue;
             }
-            if (workingGlobal.filter((t) => t.status === 'OPEN').length >= 10) break;
+            if (
+              isUsdForexSymbol(kl.symbol) &&
+              openGlobals.filter((t) => isUsdForexSymbol(t.symbol)).length >= 2
+            ) {
+              continue;
+            }
+            const usdBias = getUsdDirectionalBias(kl.symbol, kl.side);
+            if (
+              usdBias &&
+              openGlobals.some((t) => {
+                const ob = getUsdDirectionalBias(t.symbol, t.side);
+                return ob !== null && ob !== usdBias;
+              })
+            ) {
+              continue;
+            }
+            if (openGlobals.length >= rc.globalMaxOpenPositions) break;
 
             const riskPerUnit = Math.max(kl.tickSize, Math.abs(kl.entryPrice - kl.stopLoss));
-            const qty = Number(Math.max(0.001, 250 / riskPerUnit).toFixed(kl.entryPrice < 10 ? 0 : 4));
+            const qty = Number(Math.max(0.001, rc.globalRiskPerTradeUsd / riskPerUnit).toFixed(kl.entryPrice < 10 ? 0 : 4));
             const mappedPairId =
               kl.timeframe === '1H' ? '1H_5M' : kl.timeframe === '1D' ? 'DAILY_30M' : '4H_5M';
             const klLabel = `Kathy Lien ${kl.timeframe} (20/200 SMA)`;
@@ -3971,6 +4381,7 @@ async function startServer() {
               openedAt: nowIstStr,
               autoExecuted: true,
               signalKey: klSigKey,
+              instrumentType: 'FUTURES',
             };
             workingGlobal = [newKlTrade, ...workingGlobal].slice(0, 120);
             seenKeys.add(klSigKey);
@@ -4020,10 +4431,11 @@ async function startServer() {
         const emaAutoReady = emaGlobalSignals.filter((e) => e.autoTradeEligible);
         daemonState.globalActiveSetups = confirmedGlobal.length + klAutoReady.length + emaAutoReady.length;
 
-        if (daemonState.autoExecute && emaAutoReady.length > 0) {
+        if (daemonState.autoExecute && emaAutoReady.length > 0 && !computeDaemonRiskStatus().globalLocked) {
           const nowMs = Date.now();
+          const rc = getDaemonRiskConfig();
           for (const em of emaAutoReady) {
-            if (hasRecentSlCooldown(workingGlobal, em.symbol, nowMs)) continue;
+            if (hasRecentSlCooldown(workingGlobal, em.symbol, nowMs, rc.slCooldownMinutes * 60_000)) continue;
             const emSigKey = `EMA950|${em.symbol}|${em.timeframe}|${em.setupType}|${em.side}|${em.signalCandleTime}`;
             if (seenKeys.has(emSigKey)) continue;
             const corrGroup = getCorrelationGroup(em.symbol);
@@ -4034,16 +4446,33 @@ async function startServer() {
             ) {
               continue;
             }
+            const openGlobals = workingGlobal.filter((t) => t.status === 'OPEN');
             if (
               isCryptoBetaSymbol(em.symbol) &&
-              workingGlobal.filter((t) => t.status === 'OPEN' && isCryptoBetaSymbol(t.symbol)).length >= 2
+              openGlobals.filter((t) => isCryptoBetaSymbol(t.symbol)).length >= 2
             ) {
               continue;
             }
-            if (workingGlobal.filter((t) => t.status === 'OPEN').length >= 10) break;
+            if (
+              isUsdForexSymbol(em.symbol) &&
+              openGlobals.filter((t) => isUsdForexSymbol(t.symbol)).length >= 2
+            ) {
+              continue;
+            }
+            const usdBias = getUsdDirectionalBias(em.symbol, em.side);
+            if (
+              usdBias &&
+              openGlobals.some((t) => {
+                const ob = getUsdDirectionalBias(t.symbol, t.side);
+                return ob !== null && ob !== usdBias;
+              })
+            ) {
+              continue;
+            }
+            if (openGlobals.length >= rc.globalMaxOpenPositions) break;
 
             const riskPerUnit = Math.max(em.tickSize, Math.abs(em.entryPrice - em.stopLoss));
-            const qty = Number(Math.max(0.001, 250 / riskPerUnit).toFixed(em.entryPrice < 10 ? 0 : 4));
+            const qty = Number(Math.max(0.001, rc.globalRiskPerTradeUsd / riskPerUnit).toFixed(em.entryPrice < 10 ? 0 : 4));
             const mappedPairId =
               em.timeframe === '1H' ? '1H_5M' : em.timeframe === '4H' ? '4H_5M' : 'DAILY_30M';
             const emLabel = `9/50 EMA ${em.timeframe} (${em.setupType === '50_EMA_MAIN' ? '50 EMA' : em.setupType === '9_EMA_MAGNET' ? '9→50 Magnet' : '9×50 Cross'})`;
@@ -4071,6 +4500,7 @@ async function startServer() {
               openedAt: nowIstStr,
               autoExecuted: true,
               signalKey: emSigKey,
+              instrumentType: 'FUTURES',
             };
             workingGlobal = [newEmaTrade, ...workingGlobal].slice(0, 120);
             seenKeys.add(emSigKey);
@@ -4099,23 +4529,23 @@ async function startServer() {
         // Keep existing 24/7 Global trades safe if transient fetch error
       }
 
-      // 2. Outside NSE trading hours (09:15 - 15:15 IST): NEVER open new NSE trades; auto-close open intraday NSE positions at live/last LTP
+      // 2. Outside NSE trading hours (09:15 - 15:15 IST): NEVER open new NSE trades; auto-close open intraday NSE Option positions at live/last Option LTP
       if (!mkt.canTrade) {
         const openPositions = daemonState.positions.filter((p) => p.status === 'OPEN');
         if (openPositions.length > 0) {
-          const exitMap = await resolveNsePositionExitPrices(openPositions);
+          const exitMap = await resolveIndiaPositionMarkPrices(openPositions, true);
           daemonState.positions = daemonState.positions.map((p) => {
             if (p.status !== 'OPEN') return p;
-            const exitPx = exitMap.get(p.symbol) ?? p.entry;
+            const exitPx = exitMap.get(p.id)?.price ?? p.ltp ?? p.entry;
             const dir = p.side === 'SELL' ? -1 : 1;
             const pnl = Number(((exitPx - p.entry) * p.quantity * dir).toFixed(2));
-            return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl };
+            return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl, closedAtMs: Date.now() };
           });
           addDaemonLog(
             'RISK',
             mkt.isSquareOffWindow
-              ? 'NSE 03:15 PM Auto Square-Off: Closed open daemon paper position(s) at market LTP.'
-              : `${mkt.statusText}: Auto-closed open intraday paper position(s) at last LTP.`
+              ? 'NSE 03:15 PM Auto Square-Off: Closed open India Option position(s) at market LTP.'
+              : `${mkt.statusText}: Auto-closed open intraday India Option position(s) at last LTP.`
           );
         } else {
           const closedBanner = `${mkt.statusText}: NSE off-hours (Global 10 24/7 CSIF active).`;
@@ -4211,6 +4641,33 @@ async function startServer() {
         indiaBarMap[k] = map;
       }
 
+      // Fetch live Option Chain OI summaries for the 5 Indian F&O indices (used by CSIF + Option Strike selector)
+      const indiaOcSummaryMap: Record<string, OptionChainSummaryRaw> = {};
+      try {
+        await Promise.allSettled(
+          (['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'] as const).map(async (canon) => {
+            const oc = await loadOptionChainPayload(canon, '', false, '', '');
+            indiaOcSummaryMap[canon] = {
+              source: oc.source,
+              symbol: oc.symbol,
+              spotPrice: oc.spotPrice,
+              activeExpiry: oc.activeExpiry,
+              pcr: oc.pcr,
+              totalCallOi: oc.totalCallOi,
+              totalPutOi: oc.totalPutOi,
+              totalCallOiChange: oc.totalCallOiChange ?? 0,
+              totalPutOiChange: oc.totalPutOiChange ?? 0,
+              maxPain: oc.maxPain,
+              maxCallOiStrike: oc.maxCallOiStrike,
+              maxPutOiStrike: oc.maxPutOiStrike,
+              timestamp: oc.timestamp,
+            };
+          })
+        );
+      } catch {
+        // Non-fatal: scanner continues if OC upstream throttles
+      }
+
       const indiaCsifCfg = {
         universe: 'ALL_INDEX' as const,
         pairIds: indiaCsifPairs.map((p) => p.id),
@@ -4223,7 +4680,7 @@ async function startServer() {
         showOnlyActiveOrConfirmed: false,
         highAccuracyFilter: true,
         moneyFlowFilter: true,
-        nseOptionChainFilter: false,
+        nseOptionChainFilter: true,
         autoScanIntervalSec: 60 as const,
       };
 
@@ -4291,7 +4748,8 @@ async function startServer() {
             pair,
             indiaBarMap[ck]?.[sym] ?? [],
             indiaBarMap[ek]?.[sym] ?? [],
-            indiaCsifCfg
+            indiaCsifCfg,
+            indiaOcSummaryMap
           );
           const curSpot = priceMap.get(sym) ?? res.ltp;
           if (!isAutoTradeQualitySetup(res)) continue;
@@ -4335,13 +4793,22 @@ async function startServer() {
       }
 
       // Naive ALGO-20D-BO / ALGO-MA20 fixed-SL fallback intentionally removed:
-      // India Auto Daemon executes ONLY verified multi-factor strategies (CSIF, Kathy Lien 20/200 SMA, 9 & 50 EMA).
+      // India Auto Daemon executes ONLY verified multi-factor strategies (CSIF, Kathy Lien 20/200 SMA, 9 & 50 EMA)
+      // strictly in ATM/1-ITM NSE/BSE Option Premiums (BUY CE / BUY PE).
 
-      // Evaluate open daemon NSE positions with Smart Trailing SL & Target (BUY & SELL aware)
+      // Evaluate open daemon India Option positions with Smart Trailing SL & Target (priced in Option Premium ₹)
+      const openIndForLoop = daemonState.positions.filter((p) => p.status === 'OPEN');
+      const optMarkMap = await resolveIndiaPositionMarkPrices(openIndForLoop, true);
       for (const pos of daemonState.positions) {
         if (pos.status !== 'OPEN') continue;
-        const ltp = priceMap.get(pos.symbol);
-        if (!ltp) continue;
+        const mark = optMarkMap.get(pos.id);
+        const ltp = mark?.price ?? (pos.instrumentType === 'OPTION' ? pos.ltp : priceMap.get(pos.symbol));
+        if (!ltp || ltp <= 0) continue;
+        if (mark?.fromOc) {
+          pos.lastOcPremium = ltp;
+          if (mark.ocTs) pos.lastOcTs = mark.ocTs;
+          if (mark.spot && mark.spot > 0) pos.spotAtLastOc = mark.spot;
+        }
         const dir = pos.side === 'SELL' ? -1 : 1;
         pos.ltp = ltp;
         pos.realizedPnl = Number(((ltp - pos.entry) * pos.quantity * dir).toFixed(2));
@@ -4361,103 +4828,147 @@ async function startServer() {
         pos.trailingStage = trail.trailingStage;
         pos.trailingSlActive = trail.trailingSlActive;
         if (trail.trailingStage !== prevStage && trail.trailingSlActive) {
-          addDaemonLog('INFO', `[NSE TRAIL SL] ${pos.shortCode} locked ${trail.trailingStage} SL -> ₹${trail.nextSl}`);
+          addDaemonLog('INFO', `[OPTION TRAIL SL] ${pos.optionSymbol || pos.shortCode} locked ${trail.trailingStage} SL -> ₹${trail.nextSl}`);
         }
         const hitTarget = pos.side === 'SELL' ? ltp <= pos.target : ltp >= pos.target;
         const hitStop = pos.side === 'SELL' ? ltp >= pos.stop : ltp <= pos.stop;
         if (hitTarget) {
           pos.status = 'TARGET_HIT';
           pos.exitPrice = pos.target;
+          pos.closedAtMs = Date.now();
           pos.realizedPnl = Number(((pos.target - pos.entry) * pos.quantity * dir).toFixed(2));
-          addDaemonLog('EXIT', `${pos.shortCode} (${pos.side}) TARGET_HIT @ ₹${pos.target} (PnL +₹${pos.realizedPnl})`);
+          addDaemonLog('EXIT', `${pos.optionSymbol || pos.shortCode} TARGET_HIT @ ₹${pos.target} (PnL +₹${pos.realizedPnl})`);
           void dispatchServerTradeAlert({
             kind: 'EXIT',
-            symbol: pos.symbol,
-            shortCode: pos.shortCode,
+            symbol: pos.optionSymbol || pos.symbol,
+            shortCode: pos.optionSymbol || pos.shortCode,
             side: pos.side,
             strategyLabel: pos.strategyCode,
             price: pos.target,
             stopLoss: pos.stop,
             target: pos.target,
             pnlText: `+₹${pos.realizedPnl}`,
-            title: `INDIA TARGET HIT: ${pos.shortCode}`,
-            body: `${pos.side} ${pos.shortCode} (${pos.strategyCode}) closed @ ₹${pos.target}\nPnL: +₹${pos.realizedPnl}`,
+            title: `OPTION TARGET HIT: ${pos.optionSymbol || pos.shortCode}`,
+            body: `${pos.side} ${pos.optionSymbol || pos.shortCode} (${pos.strategyCode}) closed @ ₹${pos.target}\nPnL: +₹${pos.realizedPnl}`,
           });
         } else if (hitStop) {
           const pnl = Number(((pos.stop - pos.entry) * pos.quantity * dir).toFixed(2));
           pos.status = pnl > 0 && pos.trailingSlActive ? 'TRAIL_SL_HIT' : 'SL_HIT';
           pos.exitPrice = pos.stop;
+          pos.closedAtMs = Date.now();
           pos.realizedPnl = pnl;
-          addDaemonLog('EXIT', `${pos.shortCode} (${pos.side}) ${pos.status} @ ₹${pos.stop} (PnL ₹${pos.realizedPnl})`);
+          addDaemonLog('EXIT', `${pos.optionSymbol || pos.shortCode} ${pos.status} @ ₹${pos.stop} (PnL ₹${pos.realizedPnl})`);
           void dispatchServerTradeAlert({
             kind: 'EXIT',
-            symbol: pos.symbol,
-            shortCode: pos.shortCode,
+            symbol: pos.optionSymbol || pos.symbol,
+            shortCode: pos.optionSymbol || pos.shortCode,
             side: pos.side,
             strategyLabel: pos.strategyCode,
             price: pos.stop,
             stopLoss: pos.stop,
             target: pos.target,
             pnlText: `₹${pos.realizedPnl}`,
-            title: `INDIA ${pos.status}: ${pos.shortCode}`,
-            body: `${pos.side} ${pos.shortCode} (${pos.strategyCode}) closed @ ₹${pos.stop}\nPnL: ₹${pos.realizedPnl}`,
+            title: `OPTION ${pos.status}: ${pos.optionSymbol || pos.shortCode}`,
+            body: `${pos.side} ${pos.optionSymbol || pos.shortCode} (${pos.strategyCode}) closed @ ₹${pos.stop}\nPnL: ₹${pos.realizedPnl}`,
           });
         }
       }
 
+      const indRiskStatus = computeDaemonRiskStatus();
+      const rcInd = getDaemonRiskConfig();
       if (mkt.canOpenNewTrades && daemonState.autoExecute && signals.length > 0) {
-        let openCount = daemonState.positions.filter((p) => p.status === 'OPEN').length;
-        const nowMs = Date.now();
-        for (const sig of signals) {
-          if (!DAEMON_INDEX_SET.has(sig.symbol)) continue;
-          if (openCount >= 5) break;
-          if (daemonState.positions.some((p) => p.symbol === sig.symbol && p.status === 'OPEN')) continue;
-          const recentNseSl = daemonState.positions.some((p) => {
-            if (p.symbol !== sig.symbol || p.status !== 'SL_HIT') return false;
-            const m = typeof p.id === 'string' ? p.id.match(/-(1\d{12})-/) : null;
-            return m ? nowMs - Number(m[1]) < 45 * 60_000 : false;
-          });
-          if (recentNseSl) continue;
-          const riskPerShare = Math.max(0.5, Math.abs(sig.close - sig.stop));
-          const qty = Math.max(
-            1,
-            Math.min(25, Math.floor((daemonState.capital * 0.015) / riskPerShare))
+        if (indRiskStatus.indiaLocked) {
+          addDaemonLog(
+            'RISK',
+            `[INDIA DAILY LOSS LOCK] Today PnL ₹${indRiskStatus.indiaDailyPnl} hit limit ₹${indRiskStatus.indiaDailyLossLimit}. New Option buys paused today.`
           );
-          if (qty < 1) continue;
-          daemonState.positions.unshift({
-            id: `DMN-${Date.now()}-${sig.shortCode}`,
-            symbol: sig.symbol,
-            shortCode: sig.shortCode,
-            strategyCode: sig.setup,
-            side: sig.side,
-            entry: sig.close,
-            stop: sig.stop,
-            initialStop: sig.stop,
-            peakPrice: sig.close,
-            trailingStage: 'NONE',
-            trailingSlActive: false,
-            target: sig.target,
-            quantity: qty,
-            ltp: sig.close,
-            status: 'OPEN',
-            realizedPnl: 0,
-            recordedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
-          });
-          openCount += 1;
-          addDaemonLog('EXECUTION', `[AUTO] Auto-opened ${sig.side} ${qty} ${sig.shortCode} @ ₹${sig.close} (${sig.setup})`);
-          void dispatchServerTradeAlert({
-            kind: 'OPEN',
-            symbol: sig.symbol,
-            shortCode: sig.shortCode,
-            side: sig.side,
-            strategyLabel: sig.setup,
-            price: sig.close,
-            stopLoss: sig.stop,
-            target: sig.target,
-            title: `NEW INDIA TRADE: ${sig.side} ${sig.shortCode}`,
-            body: `${sig.setup} · Qty ${qty}\nEntry: ₹${sig.close} | SL: ₹${sig.stop} | Target: ₹${sig.target}`,
-          });
-          break;
+        } else {
+          let openCount = daemonState.positions.filter((p) => p.status === 'OPEN').length;
+          const nowMs = Date.now();
+          const cooldownMs = rcInd.slCooldownMinutes * 60_000;
+          for (const sig of signals) {
+            if (!INDIA_OPTION_META_BY_SYMBOL[sig.symbol]) continue; // Execute India trades strictly on F&O Option Indices
+            if (openCount >= rcInd.indiaMaxOpenPositions) break;
+            if (
+              daemonState.positions.some(
+                (p) => p.status === 'OPEN' && (p.underlyingSymbol || p.symbol) === sig.symbol
+              )
+            ) {
+              continue;
+            }
+            const recentNseSl = daemonState.positions.some((p) => {
+              if ((p.underlyingSymbol || p.symbol) !== sig.symbol || p.status !== 'SL_HIT') return false;
+              if (p.closedAtMs && nowMs - p.closedAtMs < cooldownMs) return true;
+              const m = typeof p.id === 'string' ? p.id.match(/-(\d{13})-/) : null;
+              return m ? nowMs - Number(m[1]) < cooldownMs : false;
+            });
+            if (recentNseSl) continue;
+
+            const optSetup = await resolveOptionPremiumSetup({
+              underlyingSym: sig.symbol,
+              directionSide: sig.side,
+              spotEntry: sig.close,
+              spotStop: sig.stop,
+              riskBudgetRs: (daemonState.capital * rcInd.indiaRiskPerTradePct) / 100,
+            });
+            if (!optSetup.ok || !optSetup.optionSymbol || !optSetup.optEntry || !optSetup.optStop || !optSetup.optTarget || !optSetup.quantity) {
+              addDaemonLog('INFO', `[OPTION SKIP] ${sig.shortCode} ${sig.side}: ${optSetup.reason || 'Risk/OI filter'}`);
+              continue;
+            }
+
+            const stratTag = `${sig.setup} · ${sig.side === 'BUY' ? 'BULL' : 'BEAR'} ${optSetup.optionType} (${optSetup.lots} Lot)`;
+            daemonState.positions.unshift({
+              id: `DMN-${Date.now()}-${optSetup.canonical}-${optSetup.strike}${optSetup.optionType}`,
+              symbol: sig.symbol,
+              underlyingSymbol: sig.symbol,
+              shortCode: optSetup.optionSymbol,
+              optionSymbol: optSetup.optionSymbol,
+              optionType: optSetup.optionType,
+              strike: optSetup.strike,
+              expiry: optSetup.expiry,
+              lotSize: optSetup.lotSize,
+              lots: optSetup.lots,
+              instrumentType: 'OPTION',
+              spotAtEntry: optSetup.ocSpot ?? sig.close,
+              spotAtLastOc: optSetup.ocSpot ?? sig.close,
+              lastOcPremium: optSetup.optEntry,
+              lastOcTs: optSetup.ocTs ?? Date.now(),
+              delta: optSetup.delta,
+              strategyCode: stratTag,
+              side: 'BUY',
+              entry: optSetup.optEntry,
+              stop: optSetup.optStop,
+              initialStop: optSetup.optStop,
+              peakPrice: optSetup.optEntry,
+              trailingStage: 'NONE',
+              trailingSlActive: false,
+              target: optSetup.optTarget,
+              quantity: optSetup.quantity,
+              ltp: optSetup.optEntry,
+              status: 'OPEN',
+              realizedPnl: 0,
+              recordedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }),
+              recordedDateKey: todayIst,
+            });
+            openCount += 1;
+            addDaemonLog(
+              'EXECUTION',
+              `[AUTO OPTION] BUY ${optSetup.quantity} (${optSetup.lots} Lot) ${optSetup.optionSymbol} @ ₹${optSetup.optEntry} (SL ₹${optSetup.optStop}, Tgt ₹${optSetup.optTarget}) · ${sig.setup}`
+            );
+            void dispatchServerTradeAlert({
+              kind: 'OPEN',
+              symbol: optSetup.optionSymbol,
+              shortCode: optSetup.optionSymbol,
+              side: 'BUY',
+              strategyLabel: stratTag,
+              price: optSetup.optEntry,
+              stopLoss: optSetup.optStop,
+              target: optSetup.optTarget,
+              title: `NEW INDIA OPTION: BUY ${optSetup.optionSymbol}`,
+              body: `${sig.setup} · ${optSetup.lots} Lot (${optSetup.quantity} Qty)\nPremium: ₹${optSetup.optEntry} | SL: ₹${optSetup.optStop} | Target: ₹${optSetup.optTarget}`,
+            });
+            break;
+          }
         }
       }
 
@@ -4525,19 +5036,29 @@ async function startServer() {
         // Fallback to cached ltp
       }
     }
-    // Patch live India NSE/BSE MTM & enforce Trailing SL / SL / Target on read (cached 2s)
+    // Patch live India Option / NSE MTM & enforce Trailing SL / SL / Target on read
     const openIndiaPositions = Array.isArray(daemonState.positions)
       ? daemonState.positions.filter((p) => p.status === 'OPEN')
       : [];
     if (openIndiaPositions.length > 0) {
       try {
-        const indiaPrices = await resolveNsePositionLivePrices(openIndiaPositions, false);
+        const indiaMarks = await resolveIndiaPositionMarkPrices(openIndiaPositions, false);
         daemonState.positions = daemonState.positions.map((pos) => {
           if (pos.status !== 'OPEN') return pos;
-          const live = indiaPrices.get(pos.symbol);
+          const mark = indiaMarks.get(pos.id);
+          const live = mark?.price;
           if (!live || live <= 0) return pos;
           const dir = pos.side === 'SELL' ? -1 : 1;
-          const nextPos = { ...pos, ltp: live, realizedPnl: Number(((live - pos.entry) * pos.quantity * dir).toFixed(2)) };
+          const nextPos: DaemonPosition = {
+            ...pos,
+            ltp: live,
+            realizedPnl: Number(((live - pos.entry) * pos.quantity * dir).toFixed(2)),
+          };
+          if (mark?.fromOc) {
+            nextPos.lastOcPremium = live;
+            if (mark.ocTs) nextPos.lastOcTs = mark.ocTs;
+            if (mark.spot && mark.spot > 0) nextPos.spotAtLastOc = mark.spot;
+          }
           const trail = computeSmartTrailingSl({
             side: nextPos.side,
             entry: nextPos.entry,
@@ -4558,12 +5079,14 @@ async function startServer() {
             stateMutatedOnRead = true;
             nextPos.status = 'TARGET_HIT';
             nextPos.exitPrice = nextPos.target;
+            nextPos.closedAtMs = Date.now();
             nextPos.realizedPnl = Number(((nextPos.target - nextPos.entry) * nextPos.quantity * dir).toFixed(2));
           } else if (hitStop) {
             stateMutatedOnRead = true;
             const pnl = Number(((nextPos.stop - nextPos.entry) * nextPos.quantity * dir).toFixed(2));
             nextPos.status = pnl > 0 && nextPos.trailingSlActive ? 'TRAIL_SL_HIT' : 'SL_HIT';
             nextPos.exitPrice = nextPos.stop;
+            nextPos.closedAtMs = Date.now();
             nextPos.realizedPnl = pnl;
           }
           return nextPos;
@@ -4576,6 +5099,7 @@ async function startServer() {
     const { alertConfig: _omitSecrets, ...safeDaemonState } = daemonState;
     res.json({
       ...safeDaemonState,
+      riskStatus: computeDaemonRiskStatus(),
       alertStatus: getPublicAlertStatus(),
     });
   });
@@ -4739,12 +5263,38 @@ async function startServer() {
     if (typeof body.capital === 'number' && body.capital >= 1000) {
       daemonState.capital = body.capital;
     }
+    if (body.riskConfig && typeof body.riskConfig === 'object') {
+      const rc = getDaemonRiskConfig();
+      const upd = body.riskConfig as Partial<DaemonRiskConfig>;
+      if (typeof upd.indiaRiskPerTradePct === 'number' && Number.isFinite(upd.indiaRiskPerTradePct)) {
+        rc.indiaRiskPerTradePct = Math.max(0.5, Math.min(5, upd.indiaRiskPerTradePct));
+      }
+      if (typeof upd.indiaMaxDailyLossPct === 'number' && Number.isFinite(upd.indiaMaxDailyLossPct)) {
+        rc.indiaMaxDailyLossPct = Math.max(1, Math.min(15, upd.indiaMaxDailyLossPct));
+      }
+      if (typeof upd.indiaMaxOpenPositions === 'number' && Number.isFinite(upd.indiaMaxOpenPositions)) {
+        rc.indiaMaxOpenPositions = Math.max(1, Math.min(6, Math.round(upd.indiaMaxOpenPositions)));
+      }
+      if (typeof upd.globalRiskPerTradeUsd === 'number' && Number.isFinite(upd.globalRiskPerTradeUsd)) {
+        rc.globalRiskPerTradeUsd = Math.max(25, Math.min(2500, upd.globalRiskPerTradeUsd));
+      }
+      if (typeof upd.globalMaxDailyLossUsd === 'number' && Number.isFinite(upd.globalMaxDailyLossUsd)) {
+        rc.globalMaxDailyLossUsd = Math.max(100, Math.min(10000, upd.globalMaxDailyLossUsd));
+      }
+      if (typeof upd.globalMaxOpenPositions === 'number' && Number.isFinite(upd.globalMaxOpenPositions)) {
+        rc.globalMaxOpenPositions = Math.max(1, Math.min(10, Math.round(upd.globalMaxOpenPositions)));
+      }
+      if (typeof upd.slCooldownMinutes === 'number' && Number.isFinite(upd.slCooldownMinutes)) {
+        rc.slCooldownMinutes = Math.max(15, Math.min(240, Math.round(upd.slCooldownMinutes)));
+      }
+      addDaemonLog('RISK', `Updated Risk Config: India ${rc.indiaRiskPerTradePct}%/trade (Daily Lock -${rc.indiaMaxDailyLossPct}%), Global $${rc.globalRiskPerTradeUsd}/trade (Daily Lock -$${rc.globalMaxDailyLossUsd}).`);
+    }
     if (typeof body.closeGlobalTradeId === 'string' && body.closeGlobalTradeId.trim()) {
       const targetId = body.closeGlobalTradeId.trim();
       const nowIstStr = new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
       daemonState.globalTrades = (daemonState.globalTrades || []).map((t) =>
         t.id === targetId && t.status === 'OPEN'
-          ? { ...t, status: 'SQUARED_OFF', closedAt: nowIstStr }
+          ? { ...t, status: 'SQUARED_OFF', closedAt: nowIstStr, closedAtMs: Date.now() }
           : t
       );
       addDaemonLog('RISK', `[24/7] Squared off paper trade ${targetId}.`);
@@ -4752,31 +5302,31 @@ async function startServer() {
     if (typeof body.closePositionId === 'string' && body.closePositionId.trim()) {
       const targetId = body.closePositionId.trim();
       const targetPos = daemonState.positions.filter((p) => p.id === targetId && p.status === 'OPEN');
-      const exitMap = await resolveNsePositionExitPrices(targetPos);
+      const exitMap = await resolveIndiaPositionMarkPrices(targetPos, true);
       daemonState.positions = daemonState.positions.map((p) => {
         if (p.id !== targetId || p.status !== 'OPEN') return p;
-        const exitPx = exitMap.get(p.symbol) ?? p.entry;
+        const exitPx = exitMap.get(p.id)?.price ?? p.ltp ?? p.entry;
         const dir = p.side === 'SELL' ? -1 : 1;
         const pnl = Number(((exitPx - p.entry) * p.quantity * dir).toFixed(2));
-        return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl };
+        return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl, closedAtMs: Date.now() };
       });
-      addDaemonLog('RISK', `Squared off server NSE position ${targetId}.`);
+      addDaemonLog('RISK', `Squared off server India position ${targetId}.`);
     }
     if (body.squareOffAll === true) {
       daemonState.enabled = false;
       daemonState.lastPausedDate = todayIst;
       const openNse = daemonState.positions.filter((p) => p.status === 'OPEN');
-      const exitMap = await resolveNsePositionExitPrices(openNse);
+      const exitMap = await resolveIndiaPositionMarkPrices(openNse, true);
       daemonState.positions = daemonState.positions.map((p) => {
         if (p.status !== 'OPEN') return p;
-        const exitPx = exitMap.get(p.symbol) ?? p.entry;
+        const exitPx = exitMap.get(p.id)?.price ?? p.ltp ?? p.entry;
         const dir = p.side === 'SELL' ? -1 : 1;
         const pnl = Number(((exitPx - p.entry) * p.quantity * dir).toFixed(2));
-        return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl };
+        return { ...p, status: 'SQUARED_OFF', exitPrice: exitPx, realizedPnl: pnl, closedAtMs: Date.now() };
       });
       daemonState.globalTrades = (daemonState.globalTrades || []).map((t) =>
         t.status === 'OPEN'
-          ? { ...t, status: 'SQUARED_OFF', closedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }) }
+          ? { ...t, status: 'SQUARED_OFF', closedAt: new Date().toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false }), closedAtMs: Date.now() }
           : t
       );
       addDaemonLog('RISK', 'Server Algo Daemon KILLSWITCH: All daemon positions squared off.');
@@ -4787,7 +5337,12 @@ async function startServer() {
     } else {
       saveDaemonState();
     }
-    res.json(daemonState);
+    const { alertConfig: _omitSecrets, ...safeDaemonState } = daemonState;
+    res.json({
+      ...safeDaemonState,
+      riskStatus: computeDaemonRiskStatus(),
+      alertStatus: getPublicAlertStatus(),
+    });
   });
 
   const alertChartCache = new Map<string, { buffer: Buffer; createdAt: number }>();
