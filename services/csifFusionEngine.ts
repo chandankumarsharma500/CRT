@@ -210,7 +210,7 @@ export function formatAssetPrice(
 export type FusionUniverseKey = 'STOCKS_NSE' | 'STOCKS_BSE' | 'ALL_INDEX' | 'GLOBAL_11';
 export type FusionDirectionFilter = 'BOTH' | 'BULLISH' | 'BEARISH';
 export type FusionEntryModel = 'AUTO' | 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'BOTH_FVG_IFVG';
-export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'SMA20' | 'EMA950' | 'NR4';
+export type CoreEntryZoneModel = 'FVG' | 'IFVG' | 'OB' | 'BOB' | 'SMA20' | 'EMA950' | 'EMA921' | 'NR4';
 export type SetupTier = 'A+ Setup' | 'A Setup' | 'Watchlist' | 'Reject / Wait';
 
 export type FusionSetupStatus =
@@ -475,6 +475,8 @@ export function computeSmartTrailingSl(params: {
   live: number;
   tickSize: number;
   wideTrailForHighRR?: boolean;
+  ema921TrailRoom?: boolean;
+  isOption?: boolean;
 }): {
   initialSl: number;
   peakPrice: number;
@@ -483,31 +485,37 @@ export function computeSmartTrailingSl(params: {
   trailingSlActive: boolean;
   baseRisk: number;
 } {
-  const { side, entry, currentSl, live, tickSize, wideTrailForHighRR } = params;
+  const { side, entry, currentSl, live, tickSize, wideTrailForHighRR, ema921TrailRoom, isOption } = params;
   const initialSl = params.initialSl && params.initialSl > 0 ? params.initialSl : currentSl;
   const baseRisk = Math.max(tickSize, Math.abs(entry - initialSl));
   const prevPeak = params.peakPrice && params.peakPrice > 0 ? params.peakPrice : entry;
   const nextPeak = side === 'BUY' ? Math.max(prevPeak, live) : Math.min(prevPeak, live);
   const peakProfit = side === 'BUY' ? nextPeak - entry : entry - nextPeak;
   const peakR = peakProfit / baseRisk;
+  // Index options (CE/PE) experience higher gamma/IV/spread wicks than spot/futures; grant +0.20R breathing pad
+  const optionPad = isOption ? 0.2 : 0;
 
   let rawCandidate = currentSl;
   if (wideTrailForHighRR) {
-    // High-RR Breakout Trailing (1:3.5R - 1:4R): do not tighten early at 0.75R; let breakouts run
-    if (peakR >= 2.8) {
-      rawCandidate = side === 'BUY' ? entry + baseRisk * 1.8 : entry - baseRisk * 1.8;
-    } else if (peakR >= 2.0) {
-      rawCandidate = side === 'BUY' ? entry + baseRisk * 1.0 : entry - baseRisk * 1.0;
+    // High-RR Breakout Trailing (1:3.5R - 1:4R): allow deep retest room so breakouts reach 3.5R+
+    if (peakR >= 3.25 + optionPad) {
+      rawCandidate = side === 'BUY' ? entry + baseRisk * 2.1 : entry - baseRisk * 2.1;
+    } else if (peakR >= 2.45 + optionPad) {
+      rawCandidate = side === 'BUY' ? entry + baseRisk * 1.05 : entry - baseRisk * 1.05;
+    } else if (peakR >= 1.75 + optionPad) {
+      rawCandidate = side === 'BUY' ? entry + baseRisk * 0.05 : entry - baseRisk * 0.05;
     }
-  } else if (peakR >= 2.2) {
-    // Stage 3: Runner Lock — lock 72% of peak move (>= +1.58R guaranteed) while chasing 3R
-    rawCandidate = side === 'BUY' ? entry + peakProfit * 0.72 : entry - peakProfit * 0.72;
-  } else if (peakR >= 1.35) {
-    // Stage 2: Active Trend Trail — lock 50% of peak move (>= +0.67R guaranteed)
-    rawCandidate = side === 'BUY' ? entry + peakProfit * 0.5 : entry - peakProfit * 0.5;
-  } else if (peakR >= 0.75) {
-    // Stage 1: Breakeven + Cushion — shield trade from -1R reversal once +0.75R reached
-    rawCandidate = side === 'BUY' ? entry + baseRisk * 0.12 : entry - baseRisk * 0.12;
+  } else if (peakR >= 2.55 + optionPad) {
+    // Stage 3: Runner Lock — lock 60% of peak move (>= +1.45R) while leaving ~1.0R room to hit 3R
+    const lockProfit = Math.max(baseRisk * 1.45, peakProfit * 0.6);
+    rawCandidate = side === 'BUY' ? entry + lockProfit : entry - lockProfit;
+  } else if (peakR >= 1.85 + optionPad) {
+    // Stage 2: Active Trend Trail — lock 42% of peak move (>= +0.75R) with >1.0R pullback room
+    const lockProfit = Math.max(baseRisk * 0.75, peakProfit * 0.42);
+    rawCandidate = side === 'BUY' ? entry + lockProfit : entry - lockProfit;
+  } else if (peakR >= (ema921TrailRoom ? 1.35 : 1.25) + optionPad) {
+    // Stage 1: True Breakeven + Brokerage Cushion (only after 1.25R+ Futures / 1.45R+ Options)
+    rawCandidate = side === 'BUY' ? entry + baseRisk * 0.05 : entry - baseRisk * 0.05;
   }
 
   const roundedCandidate = roundToTick(rawCandidate, tickSize);
@@ -520,9 +528,9 @@ export function computeSmartTrailingSl(params: {
   const trailingStage: TrailingStage =
     lockedR >= 1.2
       ? 'RUNNER'
-      : lockedR >= 0.35
+      : lockedR >= 0.4
       ? 'TRAILING'
-      : lockedR >= 0.05
+      : lockedR >= 0.02
       ? 'BREAKEVEN'
       : 'NONE';
 
@@ -545,10 +553,11 @@ export function evaluateFusionTradeTick(
     return { trade: pt, changed: false };
   }
   const isGlob = GLOBAL_11_SYMBOL_SET.has(pt.symbol);
-  const tickSize =
-    pt.instrumentType === 'OPTION'
-      ? 0.05
-      : getInstrumentTickSize(live, isGlob ? 'GLOBAL' : 'NSE');
+  const isOption =
+    pt.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(pt.optionSymbol || pt.shortCode || '');
+  const tickSize = isOption
+    ? 0.05
+    : getInstrumentTickSize(live, isGlob ? 'GLOBAL' : 'NSE');
   const dir = pt.side === 'BUY' ? 1 : -1;
 
   const trail = computeSmartTrailingSl({
@@ -560,6 +569,8 @@ export function evaluateFusionTradeTick(
     live,
     tickSize,
     wideTrailForHighRR: pt.entryModel === 'NR4',
+    ema921TrailRoom: pt.entryModel === 'EMA921',
+    isOption,
   });
 
   const closeTime = nowLabel || new Date().toLocaleTimeString('en-IN', { hour12: false });
@@ -2554,7 +2565,7 @@ export function analyzeSingleSymbolPair(
   return enriched;
 }
 
-const ENTRY_MODELS_FOR_COMPARISON: { id: Exclude<CoreEntryZoneModel, 'SMA20' | 'EMA950' | 'NR4'>; label: string }[] = [
+const ENTRY_MODELS_FOR_COMPARISON: { id: Exclude<CoreEntryZoneModel, 'SMA20' | 'EMA950' | 'EMA921' | 'NR4'>; label: string }[] = [
   { id: 'FVG', label: 'FVG (Primary)' },
   { id: 'IFVG', label: 'IFVG (Inversion FVG)' },
   { id: 'OB', label: 'Order Block (OB)' },

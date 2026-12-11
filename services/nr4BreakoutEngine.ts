@@ -64,25 +64,25 @@ export const NR4_OPTIMAL_TF_BY_SYMBOL: Record<string, Nr4Timeframe[]> = {
   '^CNXMETAL': ['1H'],
 
   // Global Crypto (24/7)
-  BTCUSD: ['1H', '4H'],
-  SOLUSD: ['4H', '1H', '1D'],
-  'ETHUSDT.P': ['1H'],
+  BTCUSD: ['1H'],            // 1H: +10.1R (54.5% WR, H1 +2.3 / H2 +7.8); 4H removed (-3.0R)
+  SOLUSD: ['4H', '1H'],      // 4H +1.5R, 1H +5.3R; 1D removed (-1.0R)
+  'ETHUSDT.P': ['1H'],       // 1H positive in both halves (+0.8R)
 
   // Precious Metals
-  XAGUSD: ['4H', '1D', '1H'],
-  'XAUUSDT.P': ['1D'],
-  'XAUTUSD.P': ['1D', '4H'],
+  XAGUSD: ['1D', '4H', '1H'], // +17.3R (1D), +12.3R (4H), +2.7R (1H) — positive in all halves
+  'XAUUSDT.P': ['1D'],        // +11.1R (56.3% WR, H1 +6.0 / H2 +5.1)
+  'XAUTUSD.P': ['1D', '4H'],  // +26.8R (1D, 68.8% WR) + +1.8R (4H)
 
   // Global Indices & Dollar
-  US30: ['1D'],
-  DXY: ['4H', '1D'],
+  US30: [],                   // Marginal (+0.6R); traded via EMA950 5m (+25R) & CSIF (+9R)
+  DXY: ['4H', '1D'],          // +4.5R (4H) + +2.8R (1D)
 
   // Forex Majors & Crosses
-  EURUSD: ['1H', '1D'],
-  NZDUSD: ['1H', '4H', '1D'],
-  EURAUD: ['4H', '1D'],
-  EURNZD: ['4H'],
-  USDJPY: ['1D'],
+  EURUSD: ['1H', '1D'],       // +18.2R (1H, 50% WR, H1 +11.4 / H2 +6.8) + +1.0R (1D)
+  NZDUSD: ['1H'],             // +1.9R (positive in both halves); 4H/1D pruned
+  EURAUD: ['4H', '1D'],       // +1.4R (4H) + +2.0R (1D)
+  EURNZD: ['4H'],             // +1.3R (4H)
+  USDJPY: ['1D'],             // +3.0R (1D)
 };
 
 export function getNr4OptimalTimeframes(symbol: string): Nr4Timeframe[] {

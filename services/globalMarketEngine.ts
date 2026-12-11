@@ -1,3 +1,5 @@
+import { computeSmartTrailingSl } from './csifFusionEngine.ts';
+
 export type GlobalAssetCategory =
   | 'Cryptocurrency'
   | 'Forex'
@@ -1112,28 +1114,23 @@ export function updatePaperTradesFromPrices(
     const livePrice = w.price;
     const isLong = t.direction === 'LONG';
     const dir = isLong ? 1 : -1;
-    const initialSl = t.initialStopLoss && t.initialStopLoss > 0 ? t.initialStopLoss : t.stopLoss;
     const step = Math.pow(10, -(t.decimals || 2));
-    const baseRisk = Math.max(step, Math.abs(t.entryPrice - initialSl));
-    const prevPeak = t.peakPrice && t.peakPrice > 0 ? t.peakPrice : t.entryPrice;
-    const nextPeak = isLong ? Math.max(prevPeak, livePrice) : Math.min(prevPeak, livePrice);
-    const peakProfit = (nextPeak - t.entryPrice) * dir;
-    const peakR = peakProfit / baseRisk;
-
-    let rawCandidate = t.stopLoss;
-    if (peakR >= 2.2) {
-      rawCandidate = t.entryPrice + dir * peakProfit * 0.72;
-    } else if (peakR >= 1.35) {
-      rawCandidate = t.entryPrice + dir * peakProfit * 0.5;
-    } else if (peakR >= 0.75) {
-      rawCandidate = t.entryPrice + dir * baseRisk * 0.12;
-    }
-    const roundedCand = Number(rawCandidate.toFixed(t.decimals || 2));
-    const nextSl = isLong ? Math.max(t.stopLoss, roundedCand) : Math.min(t.stopLoss, roundedCand);
-    const lockedR = ((nextSl - t.entryPrice) * dir) / baseRisk;
-    const trailingStage: 'NONE' | 'BREAKEVEN' | 'TRAILING' | 'RUNNER' =
-      lockedR >= 1.2 ? 'RUNNER' : lockedR >= 0.35 ? 'TRAILING' : lockedR >= 0.05 ? 'BREAKEVEN' : 'NONE';
-    const trailingSlActive = trailingStage !== 'NONE';
+    const trail = computeSmartTrailingSl({
+      side: isLong ? 'BUY' : 'SELL',
+      entry: t.entryPrice,
+      currentSl: t.stopLoss,
+      initialSl: t.initialStopLoss,
+      peakPrice: t.peakPrice,
+      live: livePrice,
+      tickSize: step,
+      wideTrailForHighRR: /NR4/i.test(t.algorithmName || ''),
+      ema921TrailRoom: /9[-/]?21|EMA921/i.test(t.algorithmName || ''),
+    });
+    const initialSl = trail.initialSl;
+    const nextPeak = trail.peakPrice;
+    const nextSl = Number(trail.nextSl.toFixed(t.decimals || 2));
+    const trailingStage = trail.trailingStage;
+    const trailingSlActive = trail.trailingSlActive;
 
     const pnlPerUnit = (livePrice - t.entryPrice) * dir;
     const mtmUsd = Number((pnlPerUnit * t.units).toFixed(2));

@@ -522,6 +522,8 @@ export const GlobalMarketIntelligence: React.FC<GlobalMarketIntelligenceProps> =
               peakPrice: trade.peakPrice,
               live: livePrice,
               tickSize: step,
+              wideTrailForHighRR: /NR4/i.test(trade.algorithmName || ''),
+              ema921TrailRoom: /9[-/]?21|EMA921/i.test(trade.algorithmName || ''),
             });
             const unreal = Number((((livePrice - trade.entryPrice) * dir) * trade.units).toFixed(2));
             const changed =

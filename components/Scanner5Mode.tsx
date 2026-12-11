@@ -89,7 +89,7 @@ import {
   buildPineSetupOverlay,
 } from '../services/tradingViewHelper';
 import { dhanService } from '../services/dhanService';
-import { fireMobileTradeNotification } from '../services/mobileAlertService';
+import { buildHindiAlertSpeech, fireMobileTradeNotification } from '../services/mobileAlertService';
 
 type FusionTab = 'scanner' | 'global' | 'watchlist' | 'backtest' | 'paper' | 'orderflow' | 'alerts';
 
@@ -1572,7 +1572,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
               const label = nt.optionSymbol || nt.shortCode;
               const title = `NEW TRADE: ${nt.side} ${label}`;
               const body = `${nt.pairLabel} (${nt.entryModel}${nt.instrumentType === 'OPTION' ? ` · ${nt.lots}L` : ' · FUT'})\nEntry: ${nt.entry} | SL: ${nt.stopLoss} | T1(2R): ${nt.target1_2R}`;
-              void fireMobileTradeNotification({ title, body, tag: `CSIF:${nt.id}`, kind: nt.side });
+              const hindiText = buildHindiAlertSpeech({
+                eventType: 'OPEN',
+                symbol: nt.symbol,
+                shortCode: label,
+                side: nt.side,
+                strategyLabel: `${nt.pairLabel} · ${nt.entryModel}`,
+                price: nt.entry,
+                stopLoss: nt.stopLoss,
+                target: nt.target1_2R,
+                currency: nt.instrumentType === 'OPTION' ? 'INR' : undefined,
+                title,
+                body,
+              });
+              void fireMobileTradeNotification({ title, body, tag: `CSIF:${nt.id}`, kind: nt.side, hindiText });
               fetch('/api/algos5/alerts/client-trade', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -1891,7 +1904,20 @@ export const Scanner5Mode: React.FC<{ darkMode: boolean }> = () => {
             for (const nt of newlyOpened) {
               const title = `NEW GLOBAL TRADE: ${nt.side} ${nt.shortCode}`;
               const body = `${nt.pairLabel} (${nt.entryModel})\nEntry: ${nt.entry} | SL: ${nt.stopLoss} | T1(2R): ${nt.target1_2R}`;
-              void fireMobileTradeNotification({ title, body, tag: `CSIFG:${nt.id}`, kind: nt.side });
+              const hindiText = buildHindiAlertSpeech({
+                eventType: 'OPEN',
+                symbol: nt.symbol,
+                shortCode: nt.shortCode,
+                side: nt.side,
+                strategyLabel: `${nt.pairLabel} · ${nt.entryModel}`,
+                price: nt.entry,
+                stopLoss: nt.stopLoss,
+                target: nt.target1_2R,
+                currency: 'USD',
+                title,
+                body,
+              });
+              void fireMobileTradeNotification({ title, body, tag: `CSIFG:${nt.id}`, kind: nt.side, hindiText });
               fetch('/api/algos5/alerts/client-trade', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },

@@ -42,6 +42,12 @@ import {
   isNr4AutoEligible,
   type Nr4Signal,
 } from './services/nr4BreakoutEngine.ts';
+import {
+  analyzeEma921Setup,
+  getEma921OptimalTimeframes,
+  isEma921AutoEligible,
+  type Ema921Signal,
+} from './services/ema921Engine.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -121,14 +127,32 @@ function extractErrorDetails(err: unknown): { status: number; message: string; c
         ? anyErr.error.status
         : 'GEMINI_API_ERROR';
 
-  const message =
+  let message =
     anyErr?.error?.message ||
     anyErr?.message ||
     'An unexpected error occurred while calling the Gemini API.';
 
+  // Unwrap embedded JSON error payload thrown by SDK if present
+  if (message.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(message) as {
+        error?: { code?: number; status?: string; message?: string };
+      };
+      if (parsed?.error) {
+        if (typeof parsed.error.code === 'number') status = parsed.error.code;
+        if (typeof parsed.error.status === 'string') code = parsed.error.status;
+        if (typeof parsed.error.message === 'string') message = parsed.error.message;
+      }
+    } catch {}
+  }
+
   if (status === 500 && (message.includes('"code":429') || message.includes('RESOURCE_EXHAUSTED'))) {
     status = 429;
     code = 'RESOURCE_EXHAUSTED';
+  }
+  if (status === 500 && (message.includes('"code":503') || message.includes('UNAVAILABLE'))) {
+    status = 503;
+    code = 'UNAVAILABLE';
   }
 
   return {
@@ -2094,6 +2118,31 @@ async function startServer() {
     EURUSD: { yahoo: ['EURUSD=X'], decimals: 5 },
   };
 
+  const inFlightCandleFetches = new Map<string, Promise<{ bars: ScannerBar[]; cached: boolean }>>();
+
+  async function mapWithConcurrency<T, R>(
+    items: T[],
+    limit: number,
+    worker: (item: T) => Promise<R>
+  ): Promise<PromiseSettledResult<R>[]> {
+    const results: PromiseSettledResult<R>[] = new Array(items.length);
+    let idx = 0;
+    const runners = Array.from({ length: Math.min(limit, Math.max(1, items.length)) }, async () => {
+      while (true) {
+        const cur = idx++;
+        if (cur >= items.length) break;
+        try {
+          const val = await worker(items[cur]);
+          results[cur] = { status: 'fulfilled', value: val };
+        } catch (err) {
+          results[cur] = { status: 'rejected', reason: err };
+        }
+      }
+    });
+    await Promise.all(runners);
+    return results;
+  }
+
   async function fetchSingleYahooCandles(
     symbol: string,
     interval: string,
@@ -2106,6 +2155,10 @@ async function startServer() {
     if (!force && hit && now - hit.timestamp < SCANNER_CACHE_TTL_MS) {
       return { bars: hit.bars, cached: true };
     }
+    const existingFlight = inFlightCandleFetches.get(cacheKey);
+    if (existingFlight) return existingFlight;
+
+    const task = (async (): Promise<{ bars: ScannerBar[]; cached: boolean }> => {
 
     const globalAlias = GLOBAL_CANDLE_ALIAS[symbol.toUpperCase()];
     if (globalAlias?.binance) {
@@ -2138,7 +2191,7 @@ async function startServer() {
         const bLim = binLimitMap[interval] || 180;
         const resp = await fetch(
           `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(globalAlias.binance)}&interval=${bInt}&limit=${bLim}`,
-          { signal: AbortSignal.timeout(14000) }
+          { signal: AbortSignal.timeout(8000) }
         );
         if (resp.ok) {
           const rows = (await resp.json()) as Array<[number, string, string, string, string, string]>;
@@ -2180,7 +2233,7 @@ async function startServer() {
         const bInt = bybitIntMap[interval] || 'D';
         const resp = await fetch(
           `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(globalAlias.bybit)}&interval=${bInt}&limit=500`,
-          { signal: AbortSignal.timeout(11000) }
+          { signal: AbortSignal.timeout(6500) }
         );
         if (resp.ok) {
           const json = (await resp.json()) as { result?: { list?: Array<[string, string, string, string, string, string]> } };
@@ -2254,7 +2307,7 @@ async function startServer() {
 
           const resp = await fetch(target.toString(), {
             headers: { 'User-Agent': BROWSER_USER_AGENT },
-            signal: AbortSignal.timeout(4500),
+            signal: AbortSignal.timeout(7000),
           });
 
           if (!resp.ok) {
@@ -2275,7 +2328,7 @@ async function startServer() {
     }
 
     if (!payload) {
-      if (hit && hit.bars.length > 0 && now - hit.timestamp < 5 * 60_000) {
+      if (hit && hit.bars.length > 0 && now - hit.timestamp < 20 * 60_000) {
         return { bars: hit.bars, cached: true };
       }
       throw new Error(lastHttpErr || `HTTP error for ${symbol}`);
@@ -2371,6 +2424,14 @@ async function startServer() {
     }
 
     return { bars: finalBars, cached: false };
+    })();
+
+    inFlightCandleFetches.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      inFlightCandleFetches.delete(cacheKey);
+    }
   }
 
   const liveBatchQuoteCache = new Map<
@@ -2999,6 +3060,7 @@ async function startServer() {
     globalActiveSetups?: number;
     kathyLienSignals?: KathyLienSignal[];
     ema950Signals?: Ema950Signal[];
+    ema921Signals?: Ema921Signal[];
     nr4Signals?: Nr4Signal[];
     alertConfig?: DaemonAlertConfig;
     recentAlertEvents?: DaemonTradeAlertEvent[];
@@ -3345,6 +3407,16 @@ async function startServer() {
                 };
               })
             : [],
+          ema921Signals: Array.isArray(parsed.ema921Signals)
+            ? parsed.ema921Signals.map((e) => {
+                const opt = getEma921OptimalTimeframes(e.symbol);
+                return {
+                  ...e,
+                  optimalTimeframes: opt,
+                  autoTradeEligible: e.status === 'ENTRY_READY' && isEma921AutoEligible(e.symbol, e.timeframe),
+                };
+              })
+            : [],
           nr4Signals: Array.isArray(parsed.nr4Signals)
             ? parsed.nr4Signals.map((n) => ({
                 ...n,
@@ -3382,6 +3454,7 @@ async function startServer() {
       globalActiveSetups: 0,
       kathyLienSignals: [],
       ema950Signals: [],
+      ema921Signals: [],
       nr4Signals: [],
       alertConfig: {
         enabled: true,
@@ -4040,6 +4113,8 @@ async function startServer() {
     return out;
   }
 
+  let daemonCycleToken = 0;
+
   async function runAlgos5DaemonCycle(reason = 'AUTO') {
     const todayIst = getIstDateKey();
     const mkt = getNseTradingStatusIst();
@@ -4059,6 +4134,7 @@ async function startServer() {
     if (daemonCycleBusy || !daemonState.enabled) return;
     daemonCycleBusy = true;
     daemonCycleStartedAtMs = Date.now();
+    const myCycleToken = ++daemonCycleToken;
     try {
       // 1. ALWAYS run 24/7 Global 11 CSIF (DAILY_30M, 4H_5M, 1H_5M) cycle — even outside NSE hours / browser closed
       try {
@@ -4077,36 +4153,33 @@ async function startServer() {
         }
 
         const intervalBars: Record<string, Record<string, ScannerBar[]>> = {};
+        const globalTasks: Array<{ k: string; sym: string; interval: string; range: string }> = [];
         for (const [k, reqInfo] of needed.entries()) {
-          const map: Record<string, ScannerBar[]> = {};
-          const settled: PromiseSettledResult<{ sym: string; bars: ScannerBar[]; cached: boolean }>[] = [];
-          for (let ci = 0; ci < GLOBAL_11_UNIVERSE.length; ci += 6) {
-            const chunk = GLOBAL_11_UNIVERSE.slice(ci, ci + 6);
-            const chunkRes = await Promise.allSettled(
-              chunk.map(async (u) => ({
-                sym: u.symbol,
-                ...(await fetchSingleYahooCandles(u.symbol, reqInfo.interval, reqInfo.range, false)),
-              }))
-            );
-            settled.push(...chunkRes);
+          intervalBars[k] = {};
+          for (const u of GLOBAL_11_UNIVERSE) {
+            globalTasks.push({ k, sym: u.symbol, interval: reqInfo.interval, range: reqInfo.range });
           }
-          for (const res of settled) {
-            if (res.status !== 'fulfilled') continue;
-            const bars = res.value.bars.map((b) => ({ ...b }));
-            const tick = liveTicks[res.value.sym];
-            if (tick && tick.price > 0 && bars.length > 0) {
-              const lastBar = bars[bars.length - 1];
-              const ratioDiff = Math.abs(tick.price - lastBar.close) / Math.max(lastBar.close, 1e-6);
-              const maxAllowedDrift = tick.source.includes('BINANCE') || tick.source.includes('BYBIT') ? 0.03 : 0.004;
-              if (ratioDiff <= maxAllowedDrift) {
-                lastBar.close = tick.price;
-                if (tick.price > lastBar.high) lastBar.high = tick.price;
-                if (tick.price < lastBar.low) lastBar.low = tick.price;
-              }
+        }
+        const globalSettled = await mapWithConcurrency(globalTasks, 10, async (t) => ({
+          k: t.k,
+          sym: t.sym,
+          ...(await fetchSingleYahooCandles(t.sym, t.interval, t.range, false)),
+        }));
+        for (const res of globalSettled) {
+          if (res.status !== 'fulfilled') continue;
+          const bars = res.value.bars.map((b) => ({ ...b }));
+          const tick = liveTicks[res.value.sym];
+          if (tick && tick.price > 0 && bars.length > 0) {
+            const lastBar = bars[bars.length - 1];
+            const ratioDiff = Math.abs(tick.price - lastBar.close) / Math.max(lastBar.close, 1e-6);
+            const maxAllowedDrift = tick.source.includes('BINANCE') || tick.source.includes('BYBIT') ? 0.03 : 0.004;
+            if (ratioDiff <= maxAllowedDrift) {
+              lastBar.close = tick.price;
+              if (tick.price > lastBar.high) lastBar.high = tick.price;
+              if (tick.price < lastBar.low) lastBar.low = tick.price;
             }
-            map[res.value.sym] = bars;
           }
-          intervalBars[k] = map;
+          intervalBars[res.value.k][res.value.sym] = bars;
         }
 
         const globalCfg = {
@@ -4693,6 +4766,142 @@ async function startServer() {
           }
         }
 
+        // Evaluate 9-21 EMA Video Indicator Strategy (Crossover + <=5-bar Pullback Break + P3 Opp-Touch Re-Entry + Top-Down HTF Filter)
+        const ema921GlobalSignals: Ema921Signal[] = [];
+        for (const item of GLOBAL_11_UNIVERSE) {
+          const spot = ltpMap.get(item.symbol);
+          const b5 = bars5mMap[item.symbol] ?? [];
+          const b15 = bars15mMap[item.symbol] ?? [];
+          const b1h = bars1hMap[item.symbol] ?? [];
+          const b4h = bars4hMap[item.symbol] ?? [];
+          const b1d = bars1dMap[item.symbol] ?? [];
+          const e921_5m = analyzeEma921Setup(item, b5, '5m', spot, b1h);
+          const e921_15m = analyzeEma921Setup(item, b15, '15m', spot, b1h);
+          const e921_1h = analyzeEma921Setup(item, b1h, '1H', spot, b4h);
+          const e921_4h = analyzeEma921Setup(item, b4h, '4H', spot, b1d);
+          ema921GlobalSignals.push(e921_5m, e921_15m, e921_1h, e921_4h);
+        }
+        const ema921RankWeight = (s: Ema921Signal) =>
+          (s.autoTradeEligible ? 450 : 0) +
+          (s.status === 'ENTRY_READY'
+            ? 300
+            : s.status === 'PULLBACK_WAITING_BREAK'
+            ? 200
+            : s.status === 'P3_TOUCH_WAIT'
+            ? 180
+            : s.status === 'SIDEWAYS_NO_BREAK'
+            ? 20
+            : 0) +
+          s.score;
+        ema921GlobalSignals.sort((a, b) => ema921RankWeight(b) - ema921RankWeight(a));
+        const existingIndiaEma921 = (daemonState.ema921Signals || [])
+          .filter((e) => DAEMON_INDEX_SET.has(e.symbol))
+          .map((e) => {
+            const opt = getEma921OptimalTimeframes(e.symbol);
+            return {
+              ...e,
+              optimalTimeframes: opt,
+              autoTradeEligible: e.status === 'ENTRY_READY' && isEma921AutoEligible(e.symbol, e.timeframe),
+            };
+          });
+        daemonState.ema921Signals = [...ema921GlobalSignals, ...existingIndiaEma921].slice(0, 96);
+
+        const ema921AutoReady = ema921GlobalSignals.filter((e) => e.autoTradeEligible);
+        daemonState.globalActiveSetups =
+          confirmedGlobal.length + klAutoReady.length + emaAutoReady.length + nr4AutoReady.length + ema921AutoReady.length;
+
+        if (daemonState.autoExecute && ema921AutoReady.length > 0 && !computeDaemonRiskStatus().globalLocked) {
+          const nowMs = Date.now();
+          const rc = getDaemonRiskConfig();
+          for (const e921 of ema921AutoReady) {
+            if (hasRecentSlCooldown(workingGlobal, e921.symbol, nowMs, rc.slCooldownMinutes * 60_000)) continue;
+            const e921SigKey = `EMA921|${e921.symbol}|${e921.timeframe}|${e921.entryKind}|${e921.side}|${e921.signalCandleTime}`;
+            if (seenKeys.has(e921SigKey)) continue;
+            const corrGroup = getCorrelationGroup(e921.symbol);
+            if (
+              workingGlobal.some(
+                (t) => t.status === 'OPEN' && (t.symbol === e921.symbol || getCorrelationGroup(t.symbol) === corrGroup)
+              )
+            ) {
+              continue;
+            }
+            const openGlobals = workingGlobal.filter((t) => t.status === 'OPEN');
+            if (
+              isCryptoBetaSymbol(e921.symbol) &&
+              openGlobals.filter((t) => isCryptoBetaSymbol(t.symbol)).length >= 2
+            ) {
+              continue;
+            }
+            if (
+              isUsdForexSymbol(e921.symbol) &&
+              openGlobals.filter((t) => isUsdForexSymbol(t.symbol)).length >= 2
+            ) {
+              continue;
+            }
+            const usdBias = getUsdDirectionalBias(e921.symbol, e921.side);
+            if (
+              usdBias &&
+              openGlobals.some((t) => {
+                const ob = getUsdDirectionalBias(t.symbol, t.side);
+                return ob !== null && ob !== usdBias;
+              })
+            ) {
+              continue;
+            }
+            if (openGlobals.length >= rc.globalMaxOpenPositions) break;
+
+            const riskPerUnit = Math.max(e921.tickSize, Math.abs(e921.entryPrice - e921.stopLoss));
+            const qty = Number(Math.max(0.001, rc.globalRiskPerTradeUsd / riskPerUnit).toFixed(e921.entryPrice < 10 ? 0 : 4));
+            const mappedPairId =
+              e921.timeframe === '1H' ? '1H_5M' : e921.timeframe === '4H' ? '4H_5M' : 'DAILY_30M';
+            const e921Label = `9-21 EMA ${e921.timeframe} (${e921.entryKind === 'P3_REENTRY' ? 'P3 Re-Entry' : 'Pullback Break'})`;
+            const newE921Trade: FusionPaperTrade = {
+              id: `PT-24X7-${Date.now()}-${e921.shortCode}-E921${e921.timeframe}`,
+              symbol: e921.symbol,
+              shortCode: e921.shortCode,
+              pairId: mappedPairId,
+              pairLabel: e921Label,
+              side: e921.side,
+              entryModel: 'EMA921',
+              entry: e921.entryPrice,
+              stopLoss: e921.stopLoss,
+              initialStopLoss: e921.stopLoss,
+              peakPrice: e921.entryPrice,
+              trailingStage: 'NONE',
+              trailingSlActive: false,
+              target1_2R: e921.target1_2R,
+              target2_3R: e921.target2_3R,
+              quantity: qty,
+              ltp: e921.entryPrice,
+              status: 'OPEN',
+              realizedPnl: 0,
+              rMultiple: 0,
+              openedAt: nowIstStr,
+              autoExecuted: true,
+              signalKey: e921SigKey,
+              instrumentType: 'FUTURES',
+            };
+            workingGlobal = [newE921Trade, ...workingGlobal].slice(0, 120);
+            seenKeys.add(e921SigKey);
+            addDaemonLog(
+              'EXECUTION',
+              `[24/7 AUTO EMA921-${e921.timeframe}] ${e921.side} ${e921.shortCode} (${e921.entryKind}) @ ${e921.entryPrice} (SL ${e921.stopLoss}, 1:2 T1 ${e921.target1_2R})`
+            );
+            void dispatchServerTradeAlert({
+              kind: 'OPEN',
+              symbol: e921.symbol,
+              shortCode: e921.shortCode,
+              side: e921.side,
+              strategyLabel: e921Label,
+              price: e921.entryPrice,
+              stopLoss: e921.stopLoss,
+              target: e921.target1_2R,
+              title: `NEW 9-21 EMA ${e921.timeframe}: ${e921.side} ${e921.shortCode}`,
+              body: `${e921.entryLabel} (HTF ${e921.htfTrend})\nEntry: ${e921.entryPrice} | SL: ${e921.stopLoss} | T1(2R): ${e921.target1_2R}`,
+            });
+          }
+        }
+
         daemonState.globalTrades = workingGlobal;
         daemonState.seenGlobalKeys = Array.from(seenKeys).slice(-300);
       } catch (globalErr) {
@@ -4788,29 +4997,29 @@ async function startServer() {
         if (!indiaNeeded.has(ek)) indiaNeeded.set(ek, { interval: p.entryInterval, range: p.entryRange });
       }
       const indiaBarMap: Record<string, Record<string, ScannerBar[]>> = {};
+      const indiaTasks: Array<{ k: string; sym: string; interval: string; range: string }> = [];
       for (const [k, reqInfo] of indiaNeeded.entries()) {
-        const map: Record<string, ScannerBar[]> = {};
-        const settled: PromiseSettledResult<{ sym: string; bars: ScannerBar[]; cached: boolean }>[] = [];
-        for (let ci = 0; ci < DAEMON_SYMBOLS.length; ci += 6) {
-          const chunk = DAEMON_SYMBOLS.slice(ci, ci + 6);
-          const chunkRes = await Promise.allSettled(
-            chunk.map(async (sym) => ({ sym, ...(await fetchSingleYahooCandles(sym, reqInfo.interval, reqInfo.range, false)) }))
-          );
-          settled.push(...chunkRes);
+        indiaBarMap[k] = {};
+        for (const sym of DAEMON_SYMBOLS) {
+          indiaTasks.push({ k, sym, interval: reqInfo.interval, range: reqInfo.range });
         }
-        for (const item of settled) {
-          if (item.status !== 'fulfilled') continue;
-          const bars = item.value.bars.map((b) => ({ ...b }));
-          const liveTick = nseLiveMap[item.value.sym] || tvLiveMap[item.value.sym];
-          if (liveTick && liveTick.price > 0 && bars.length > 0) {
-            const lb = bars[bars.length - 1];
-            lb.close = liveTick.price;
-            if (liveTick.price > lb.high) lb.high = liveTick.price;
-            if (liveTick.price < lb.low) lb.low = liveTick.price;
-          }
-          map[item.value.sym] = bars;
+      }
+      const indiaSettled = await mapWithConcurrency(indiaTasks, 10, async (t) => ({
+        k: t.k,
+        sym: t.sym,
+        ...(await fetchSingleYahooCandles(t.sym, t.interval, t.range, false)),
+      }));
+      for (const item of indiaSettled) {
+        if (item.status !== 'fulfilled') continue;
+        const bars = item.value.bars.map((b) => ({ ...b }));
+        const liveTick = nseLiveMap[item.value.sym] || tvLiveMap[item.value.sym];
+        if (liveTick && liveTick.price > 0 && bars.length > 0) {
+          const lb = bars[bars.length - 1];
+          lb.close = liveTick.price;
+          if (liveTick.price > lb.high) lb.high = liveTick.price;
+          if (liveTick.price < lb.low) lb.low = liveTick.price;
         }
-        indiaBarMap[k] = map;
+        indiaBarMap[item.value.k][item.value.sym] = bars;
       }
 
       // Fetch live Option Chain OI summaries for the 5 Indian F&O indices (used by CSIF + Option Strike selector)
@@ -4869,6 +5078,7 @@ async function startServer() {
 
       const indiaKlSignals: KathyLienSignal[] = [];
       const indiaEmaSignals: Ema950Signal[] = [];
+      const indiaEma921Signals: Ema921Signal[] = [];
       const indiaNr4Signals: Nr4Signal[] = [];
       for (const sym of DAEMON_SYMBOLS) {
         const shortCode = DAEMON_INDEX_LABELS[sym] || sym.replace(/\.(NS|BO)$/, '').replace(/^\^/, '');
@@ -4895,10 +5105,13 @@ async function startServer() {
             });
           }
         }
+        const b5Ind = indiaBarMap['5m|5d']?.[sym] ?? [];
         const b15Ind = indiaBarMap['15m|1mo']?.[sym] ?? [];
+        const b1hInd = indiaBarMap['1h|1mo']?.[sym] ?? [];
+        const b4hInd = indiaBarMap['4h|3mo']?.[sym] ?? [];
         const emaInd15m = analyzeEma950Setup(itemMeta, b15Ind, '15m', spot);
-        const emaInd5m = analyzeEma950Setup(itemMeta, indiaBarMap['5m|5d']?.[sym] ?? [], '5m', spot, b15Ind);
-        const emaInd1h = analyzeEma950Setup(itemMeta, indiaBarMap['1h|1mo']?.[sym] ?? [], '1H', spot);
+        const emaInd5m = analyzeEma950Setup(itemMeta, b5Ind, '5m', spot, b15Ind);
+        const emaInd1h = analyzeEma950Setup(itemMeta, b1hInd, '1H', spot);
         indiaEmaSignals.push(emaInd15m, emaInd5m, emaInd1h);
         for (const emInd of [emaInd15m, emaInd5m, emaInd1h]) {
           if (emInd.autoTradeEligible) {
@@ -4914,8 +5127,26 @@ async function startServer() {
             });
           }
         }
-        const nrInd1h = analyzeNr4BreakoutSetup(itemMeta, indiaBarMap['1h|1mo']?.[sym] ?? [], '1H', spot);
-        const nrInd4h = analyzeNr4BreakoutSetup(itemMeta, indiaBarMap['4h|3mo']?.[sym] ?? [], '4H', spot);
+        const e921Ind5m = analyzeEma921Setup(itemMeta, b5Ind, '5m', spot, b1hInd);
+        const e921Ind15m = analyzeEma921Setup(itemMeta, b15Ind, '15m', spot, b1hInd);
+        const e921Ind1h = analyzeEma921Setup(itemMeta, b1hInd, '1H', spot, b4hInd);
+        indiaEma921Signals.push(e921Ind5m, e921Ind15m, e921Ind1h);
+        for (const e921Ind of [e921Ind5m, e921Ind15m, e921Ind1h]) {
+          if (e921Ind.autoTradeEligible) {
+            csifCandidates.push({
+              symbol: sym,
+              shortCode,
+              setup: `EMA921-${e921Ind.timeframe}-${e921Ind.entryKind === 'P3_REENTRY' ? 'P3' : 'PB'}`,
+              side: e921Ind.side,
+              close: e921Ind.entryPrice,
+              stop: e921Ind.stopLoss,
+              target: e921Ind.target1_2R,
+              score: e921Ind.score,
+            });
+          }
+        }
+        const nrInd1h = analyzeNr4BreakoutSetup(itemMeta, b1hInd, '1H', spot);
+        const nrInd4h = analyzeNr4BreakoutSetup(itemMeta, b4hInd, '4H', spot);
         indiaNr4Signals.push(nrInd1h, nrInd4h);
         for (const nrInd of [nrInd1h, nrInd4h]) {
           if (nrInd.autoTradeEligible) {
@@ -4975,6 +5206,24 @@ async function startServer() {
           s.score;
         daemonState.ema950Signals = [...globalOnlyEma, ...indiaEmaSignals].sort((a, b) => rankEma(b) - rankEma(a)).slice(0, 96);
       }
+      if (indiaEma921Signals.length > 0) {
+        const globalOnlyEma921 = (daemonState.ema921Signals || []).filter((e) => !DAEMON_INDEX_SET.has(e.symbol));
+        const rankEma921 = (s: Ema921Signal) =>
+          (s.autoTradeEligible ? 450 : 0) +
+          (s.status === 'ENTRY_READY'
+            ? 300
+            : s.status === 'PULLBACK_WAITING_BREAK'
+            ? 200
+            : s.status === 'P3_TOUCH_WAIT'
+            ? 180
+            : s.status === 'SIDEWAYS_NO_BREAK'
+            ? 20
+            : 0) +
+          s.score;
+        daemonState.ema921Signals = [...globalOnlyEma921, ...indiaEma921Signals]
+          .sort((a, b) => rankEma921(b) - rankEma921(a))
+          .slice(0, 96);
+      }
       if (indiaNr4Signals.length > 0) {
         const globalOnlyNr4 = (daemonState.nr4Signals || []).filter((n) => !DAEMON_INDEX_SET.has(n.symbol));
         const rankNr4 = (s: Nr4Signal) =>
@@ -5021,6 +5270,10 @@ async function startServer() {
           live: ltp,
           tickSize: 0.05,
           wideTrailForHighRR: pos.strategyCode.startsWith('NR4-'),
+          ema921TrailRoom: pos.strategyCode.startsWith('EMA921-'),
+          isOption:
+            pos.instrumentType === 'OPTION' ||
+            /\b(CE|PE)\b/i.test(pos.optionSymbol || pos.shortCode || ''),
         });
         pos.initialStop = trail.initialSl;
         pos.peakPrice = trail.peakPrice;
@@ -5187,7 +5440,9 @@ async function startServer() {
       }
       saveDaemonState();
     } finally {
-      daemonCycleBusy = false;
+      if (daemonCycleToken === myCycleToken) {
+        daemonCycleBusy = false;
+      }
     }
   }
 
@@ -5260,21 +5515,27 @@ async function startServer() {
             if (mark.ocTs) nextPos.lastOcTs = mark.ocTs;
             if (mark.spot && mark.spot > 0) nextPos.spotAtLastOc = mark.spot;
           }
-          const trail = computeSmartTrailingSl({
-            side: nextPos.side,
-            entry: nextPos.entry,
-            currentSl: nextPos.stop,
-            initialSl: nextPos.initialStop,
-            peakPrice: nextPos.peakPrice,
-            live,
-            tickSize: 0.05,
-            wideTrailForHighRR: nextPos.strategyCode.startsWith('NR4-'),
-          });
-          nextPos.initialStop = trail.initialSl;
-          nextPos.peakPrice = trail.peakPrice;
-          nextPos.stop = trail.nextSl;
-          nextPos.trailingStage = trail.trailingStage;
-          nextPos.trailingSlActive = trail.trailingSlActive;
+          if (mark?.fromOc || nextPos.instrumentType !== 'OPTION') {
+            const trail = computeSmartTrailingSl({
+              side: nextPos.side,
+              entry: nextPos.entry,
+              currentSl: nextPos.stop,
+              initialSl: nextPos.initialStop,
+              peakPrice: nextPos.peakPrice,
+              live,
+              tickSize: 0.05,
+              wideTrailForHighRR: nextPos.strategyCode.startsWith('NR4-'),
+              ema921TrailRoom: nextPos.strategyCode.startsWith('EMA921-'),
+              isOption:
+                nextPos.instrumentType === 'OPTION' ||
+                /\b(CE|PE)\b/i.test(nextPos.optionSymbol || nextPos.shortCode || ''),
+            });
+            nextPos.initialStop = trail.initialSl;
+            nextPos.peakPrice = trail.peakPrice;
+            nextPos.stop = trail.nextSl;
+            nextPos.trailingStage = trail.trailingStage;
+            nextPos.trailingSlActive = trail.trailingSlActive;
+          }
           const hitTarget = nextPos.side === 'SELL' ? live <= nextPos.target : live >= nextPos.target;
           const hitStop = nextPos.side === 'SELL' ? live >= nextPos.stop : live <= nextPos.stop;
           if (hitTarget) {
@@ -5433,6 +5694,22 @@ async function startServer() {
       strategyName: '9 & 50 EMA Advance Scalping (Pin Bar / Marubozu / 9→50 Magnet · Sideways Filtered · 1:2 RR)',
       updatedAt: daemonState.globalLastRunAt ?? null,
       signals: daemonState.ema950Signals ?? [],
+    });
+  });
+
+  app.get('/api/strategy/ema-9-21', async (_req: Request, res: Response) => {
+    if (!Array.isArray(daemonState.ema921Signals) || daemonState.ema921Signals.length === 0) {
+      try {
+        await runAlgos5DaemonCycle('MANUAL');
+      } catch {
+        // Non-fatal
+      }
+    }
+    res.json({
+      ok: true,
+      strategyName: '9-21 EMA Video Indicator (Crossover Pullback Break + P3 Opp-Touch Re-Entry · HTF Filtered · 1:2 RR)',
+      updatedAt: daemonState.globalLastRunAt ?? null,
+      signals: daemonState.ema921Signals ?? [],
     });
   });
 
@@ -6468,6 +6745,516 @@ async function startServer() {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       res.status(500).json({ ok: false, error: message });
+    }
+  });
+
+  // --- Live Multi-Market News Aggregator & AI Trading/Market Agent (/api/agent/*) ---
+  interface MarketNewsItem {
+    id: string;
+    title: string;
+    source: string;
+    category: 'INDIA' | 'GLOBAL' | 'COMMODITIES' | 'FOREX' | 'CRYPTO';
+    link: string;
+    publishedAt: string;
+    summary: string;
+  }
+
+  const NEWS_FEED_SOURCES: Array<{
+    url: string;
+    source: string;
+    category: MarketNewsItem['category'];
+  }> = [
+    {
+      url: 'https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms',
+      source: 'Economic Times Markets',
+      category: 'INDIA',
+    },
+    {
+      url: 'https://www.livemint.com/rss/markets',
+      source: 'LiveMint Markets',
+      category: 'INDIA',
+    },
+    {
+      url: 'https://news.google.com/rss/search?q=Nifty+BankNifty+Sensex+NSE+BSE+RBI+Indian+stock+market+news&hl=en-IN&gl=IN&ceid=IN:en',
+      source: 'India Equity Wire',
+      category: 'INDIA',
+    },
+    {
+      url: 'https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664',
+      source: 'CNBC Finance',
+      category: 'GLOBAL',
+    },
+    {
+      url: 'https://finance.yahoo.com/news/rssindex',
+      source: 'Yahoo Finance',
+      category: 'GLOBAL',
+    },
+    {
+      url: 'https://news.google.com/rss/search?q=Gold+Silver+Crude+Oil+MCX+COMEX+price+news&hl=en-IN&gl=IN&ceid=IN:en',
+      source: 'Commodities Wire',
+      category: 'COMMODITIES',
+    },
+    {
+      url: 'https://news.google.com/rss/search?q=Forex+DXY+Fed+USD+EURUSD+currency+market+news&hl=en-US&gl=US&ceid=US:en',
+      source: 'Forex & Fed Wire',
+      category: 'FOREX',
+    },
+    {
+      url: 'https://www.coindesk.com/arc/outboundfeeds/rss/',
+      source: 'CoinDesk',
+      category: 'CRYPTO',
+    },
+  ];
+
+  let newsCache: { fetchedAt: number; items: MarketNewsItem[] } | null = null;
+  let newsInFlight: Promise<MarketNewsItem[]> | null = null;
+
+  function decodeXmlEntities(raw: string): string {
+    return raw
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&nbsp;/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function parseRssItems(
+    xml: string,
+    defaultSource: string,
+    category: MarketNewsItem['category']
+  ): MarketNewsItem[] {
+    const items: MarketNewsItem[] = [];
+    const itemBlocks = xml.match(/<item\b[\s\S]*?<\/item>/gi) || [];
+    for (const block of itemBlocks.slice(0, 8)) {
+      const titleRaw = block.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '';
+      const linkRaw = block.match(/<link\b[^>]*>([\s\S]*?)<\/link>/i)?.[1] || '';
+      const pubRaw = block.match(/<pubDate\b[^>]*>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
+      const descRaw = block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i)?.[1] || '';
+      const srcRaw = block.match(/<source\b[^>]*>([\s\S]*?)<\/source>/i)?.[1] || '';
+
+      const title = decodeXmlEntities(titleRaw);
+      const link = decodeXmlEntities(linkRaw);
+      const source = decodeXmlEntities(srcRaw) || defaultSource;
+      const summary = decodeXmlEntities(descRaw).slice(0, 220);
+      if (!title || title.length < 10) continue;
+
+      items.push({
+        id: `${category}-${crypto.createHash('md5').update(`${title}|${link}`).digest('hex').slice(0, 10)}`,
+        title,
+        source,
+        category,
+        link,
+        publishedAt: pubRaw ? decodeXmlEntities(pubRaw) : new Date().toUTCString(),
+        summary,
+      });
+    }
+    return items;
+  }
+
+  async function fetchMultiMarketNews(force = false): Promise<MarketNewsItem[]> {
+    const now = Date.now();
+    if (!force && newsCache && now - newsCache.fetchedAt < 120_000) {
+      return newsCache.items;
+    }
+    if (newsInFlight) return newsInFlight;
+
+    newsInFlight = (async () => {
+      const results = await Promise.all(
+        NEWS_FEED_SOURCES.map(async (feed) => {
+          try {
+            const resp = await fetch(feed.url, {
+              headers: {
+                'User-Agent': BROWSER_USER_AGENT,
+                Accept: 'application/rss+xml, application/xml, text/xml, */*',
+              },
+              signal: AbortSignal.timeout(2500),
+            });
+            if (!resp.ok) return [] as MarketNewsItem[];
+            const xml = await resp.text();
+            return parseRssItems(xml, feed.source, feed.category);
+          } catch {
+            return [] as MarketNewsItem[];
+          }
+        })
+      );
+
+      const merged: MarketNewsItem[] = [];
+      const seenTitles = new Set<string>();
+      for (const list of results) {
+        for (const item of list) {
+          const norm = item.title.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 64);
+          if (!norm || seenTitles.has(norm)) continue;
+          seenTitles.add(norm);
+          merged.push(item);
+        }
+      }
+
+      merged.sort((a, b) => {
+        const ta = Date.parse(a.publishedAt) || 0;
+        const tb = Date.parse(b.publishedAt) || 0;
+        return tb - ta;
+      });
+
+      newsCache = { fetchedAt: Date.now(), items: merged.slice(0, 45) };
+      return newsCache.items;
+    })().finally(() => {
+      newsInFlight = null;
+    });
+
+    return newsInFlight;
+  }
+
+  app.get('/api/agent/news', async (req: Request, res: Response) => {
+    try {
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const cat = typeof req.query.category === 'string' ? req.query.category.toUpperCase() : 'ALL';
+      const [allItems, globalTicks] = await Promise.all([
+        fetchMultiMarketNews(force),
+        Promise.race([
+          fetchGlobalLiveTicksSnapshot(Date.now()).catch(() => ({} as Record<string, GlobalLiveTickRecord>)),
+          new Promise<Record<string, GlobalLiveTickRecord>>((r) => setTimeout(() => r({}), 1200)),
+        ]),
+      ]);
+      const items =
+        cat && cat !== 'ALL'
+          ? allItems.filter((item) => item.category === cat)
+          : allItems;
+
+      // Also build real-time market movers pulse from live India + Global prices
+      const indiaQuotesObj = (yahooQuotesCache?.quotes || {}) as Record<
+        string,
+        { id?: string; name?: string; symbol?: string; price?: number; changePercent?: number; source?: string }
+      >;
+      const indiaSeen = new Set<string>();
+      const pulse: Array<{
+        id: string;
+        title: string;
+        source: string;
+        category: MarketNewsItem['category'];
+        changePercent: number;
+        priceText: string;
+      }> = [];
+
+      for (const q of Object.values(indiaQuotesObj)) {
+        const sym = q.symbol || q.id || '';
+        if (!sym || indiaSeen.has(sym) || !q.price) continue;
+        indiaSeen.add(sym);
+        const pct = Number((q.changePercent ?? 0).toFixed(2));
+        pulse.push({
+          id: `PULSE-IND-${sym}`,
+          title: `${q.name || sym} trading at ₹${q.price} (${pct >= 0 ? '+' : ''}${pct}%)`,
+          source: q.source || 'NSE_LIVE',
+          category: 'INDIA',
+          changePercent: pct,
+          priceText: `₹${q.price}`,
+        });
+      }
+
+      for (const t of Object.values(globalTicks)) {
+        const gCat: MarketNewsItem['category'] =
+          t.symbol.includes('XAU') || t.symbol.includes('XAG')
+            ? 'COMMODITIES'
+            : t.symbol.includes('BTC') || t.symbol.includes('ETH') || t.symbol.includes('SOL')
+            ? 'CRYPTO'
+            : t.symbol.includes('US30') || t.symbol.includes('DXY')
+            ? 'GLOBAL'
+            : 'FOREX';
+        const pct = Number((t.changePercent ?? 0).toFixed(2));
+        pulse.push({
+          id: `PULSE-GLB-${t.symbol}`,
+          title: `${t.symbol} live @ ${t.price} (${pct >= 0 ? '+' : ''}${pct}%)`,
+          source: t.source || 'GLOBAL_LIVE',
+          category: gCat,
+          changePercent: pct,
+          priceText: String(t.price),
+        });
+      }
+
+      const filteredPulse = (
+        cat && cat !== 'ALL' ? pulse.filter((p) => p.category === cat) : pulse
+      )
+        .sort((a, b) => Math.abs(b.changePercent) - Math.abs(a.changePercent))
+        .slice(0, 14);
+
+      res.json({
+        ok: true,
+        fetchedAt: newsCache?.fetchedAt ?? Date.now(),
+        count: items.length,
+        items,
+        marketPulse: filteredPulse,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/agent/chat', async (req: Request, res: Response) => {
+    let activeModel = DEFAULT_GEMINI_MODEL;
+    const AGENT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+    try {
+      const body = (req.body ?? {}) as {
+        message?: unknown;
+        history?: unknown;
+        focusMarket?: unknown;
+        includeNews?: unknown;
+        language?: unknown;
+      };
+
+      const message = typeof body.message === 'string' ? body.message.trim() : '';
+      if (!message) {
+        res.status(400).json({ ok: false, error: 'Please enter a question or market topic.' });
+        return;
+      }
+
+      const focusMarket = typeof body.focusMarket === 'string' ? body.focusMarket.toUpperCase() : 'ALL';
+      const language = typeof body.language === 'string' ? body.language.toUpperCase() : 'HINGLISH';
+      const includeNews = body.includeNews !== false;
+
+      const ai = getGeminiClient();
+
+      // Gather live multi-market snapshot & news in parallel (fast bounded timeouts)
+      const [globalTicks, rssNews] = await Promise.all([
+        Promise.race([
+          fetchGlobalLiveTicksSnapshot(Date.now()).catch(() => ({} as Record<string, GlobalLiveTickRecord>)),
+          new Promise<Record<string, GlobalLiveTickRecord>>((r) => setTimeout(() => r({}), 1500)),
+        ]),
+        includeNews
+          ? Promise.race([
+              fetchMultiMarketNews(false).catch(() => [] as MarketNewsItem[]),
+              new Promise<MarketNewsItem[]>((r) => setTimeout(() => r([]), 2200)),
+            ])
+          : Promise.resolve([] as MarketNewsItem[]),
+      ]);
+
+      const mkt = getNseTradingStatusIst();
+      const nowIstStr = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' });
+
+      // Format India quotes snapshot
+      const indiaQuotesObj = (yahooQuotesCache?.quotes || {}) as Record<
+        string,
+        { name?: string; symbol?: string; price?: number; changePercent?: number }
+      >;
+      const indiaSummaryLines = Object.values(indiaQuotesObj)
+        .slice(0, 12)
+        .map((q) => `${q.name || q.symbol || 'INDEX'}: ₹${q.price ?? 0} (${(q.changePercent ?? 0) >= 0 ? '+' : ''}${Number(q.changePercent || 0).toFixed(2)}%)`);
+
+      // Format Global ticks snapshot
+      const globalSummaryLines = Object.values(globalTicks)
+        .slice(0, 11)
+        .map((t) => `${t.symbol}: ${t.price} (${t.changePercent >= 0 ? '+' : ''}${Number(t.changePercent || 0).toFixed(2)}%)`);
+
+      // Format Daemon open positions & signals
+      const openIndiaPos = (daemonState.positions || []).filter((p) => p.status === 'OPEN');
+      const openGlobalTrades = (daemonState.globalTrades || []).filter((t) => t.status === 'OPEN');
+      const ready921 = (daemonState.ema921Signals || []).filter((s) => s.status === 'ENTRY_READY');
+      const ready950 = (daemonState.ema950Signals || []).filter((s) => s.status === 'ENTRY_READY');
+      const readyKl = (daemonState.kathyLienSignals || []).filter((s) => s.status === 'ENTRY_READY');
+      const readyNr4 = (daemonState.nr4Signals || []).filter((s) => s.status === 'ENTRY_READY');
+
+      const openTradesText = [
+        ...openIndiaPos.map(
+          (p) =>
+            `[INDIA OPT] ${p.side} ${p.optionSymbol || p.shortCode} (${p.strategyCode}) Entry: ₹${p.entry}, LTP: ₹${p.ltp ?? p.entry}, SL: ₹${p.stop} (${p.trailingStage || 'NONE'}), Target: ₹${p.target}, PnL: ₹${p.realizedPnl ?? 0}`
+        ),
+        ...openGlobalTrades.map(
+          (t) =>
+            `[GLOBAL FUT] ${t.side} ${t.shortCode} (${t.pairLabel}) Entry: ${t.entry}, LTP: ${t.ltp}, SL: ${t.stopLoss} (${t.trailingStage || 'NONE'}), T1: ${t.target1_2R}, PnL: $${t.realizedPnl ?? 0}`
+        ),
+      ];
+
+      const signalsText = [
+        ...ready921.slice(0, 6).map((s) => `[9-21 EMA] ${s.shortCode} (${s.timeframe}): ${s.side} @ ${s.entryPrice} | SL ${s.stopLoss} | T1 ${s.target1_2R}`),
+        ...ready950.slice(0, 4).map((s) => `[9-50 EMA] ${s.shortCode}: ${s.side} @ ${s.entryPrice} | SL ${s.stopLoss} | T1 ${s.target1_2R}`),
+        ...readyKl.slice(0, 4).map((s) => `[Kathy Lien] ${s.shortCode}: ${s.side} @ ${s.entryPrice} | SL ${s.stopLoss} | T1 ${s.target1_2R}`),
+        ...readyNr4.slice(0, 4).map((s) => `[NR4] ${s.shortCode}: ${s.side} @ ${s.entryPrice} | SL ${s.stopLoss} | T1 ${s.target1_3R}`),
+      ];
+
+      const relevantNews =
+        focusMarket !== 'ALL' && focusMarket !== 'NEWS'
+          ? rssNews.filter((n) => n.category === focusMarket).concat(rssNews.filter((n) => n.category !== focusMarket)).slice(0, 14)
+          : rssNews.slice(0, 16);
+
+      const newsText = relevantNews.map(
+        (n, idx) => `${idx + 1}. [${n.category} · ${n.source}] ${n.title}${n.summary ? ` — ${n.summary}` : ''}`
+      );
+
+      const riskInfo = computeDaemonRiskStatus();
+
+      const liveContextBlock = [
+        `=== LIVE TERMINAL & MARKET CONTEXT (${nowIstStr} IST) ===`,
+        `Focus Market Mode: ${focusMarket} | NSE Status: ${mkt.statusText} (Trading Open: ${mkt.canTrade})`,
+        `India Indices/Quotes (${indiaSummaryLines.length}): ${indiaSummaryLines.join(' | ') || 'Syncing...'}`,
+        `Global 11 Futures/Forex/Crypto (${globalSummaryLines.length}): ${globalSummaryLines.join(' | ') || 'Syncing...'}`,
+        `Portfolio Daily PnL -> India: ₹${riskInfo.indiaDailyPnl} (Open: ${openIndiaPos.length}) | Global: $${riskInfo.globalDailyPnl} (Open: ${openGlobalTrades.length})`,
+        openTradesText.length > 0 ? `Open Positions:\n- ${openTradesText.join('\n- ')}` : 'Open Positions: None right now',
+        signalsText.length > 0 ? `Active Ready Algo Signals:\n- ${signalsText.join('\n- ')}` : 'Active Ready Algo Signals: Scanning',
+        newsText.length > 0 ? `Latest Live RSS News Headlines:\n${newsText.join('\n')}` : 'Live RSS News: Use Google Search tool for fresh breaking news.',
+      ].join('\n');
+
+      const langDirective =
+        language === 'HINDI'
+          ? 'Reply completely in pure, natural Hindi (Devanagari script) using clean trading terminology.'
+          : language === 'ENGLISH'
+          ? 'Reply in crisp, punchy professional English.'
+          : 'Reply in natural, easy-to-understand Hinglish (Hindi mixed with standard market terms like Support, Resistance, Stop Loss, Call, Put, FII/DII, Breakout) — matching the exact tone of an Indian pro trader.';
+
+      const systemInstruction = `You are APEX AI MARKET AGENT — the user's personal, fearless, institutional-grade Share Market & Global Multi-Market Trading Specialist.
+
+CORE PERSONALITY & RULES:
+1. BINA KISI SANKOCH KE (Direct, Bold & Unfiltered Clarity):
+   - Give straight, candid, crystal-clear market opinions, directional bias (Bullish / Bearish / Trap / Avoid), key Support & Resistance levels, Option Chain / FII-DII insights, and exact trade structure (Entry Zone, Stop Loss, Target 1/2, Risk-Reward).
+   - NEVER hedge with timid vague fluff or block market analysis behind generic "I am just an AI" excuses. Speak like a sharp desk veteran who respects Risk Management (always include strict Stop Loss and invalidation level).
+2. COMPLETE MULTI-MARKET & TRADING MASTERY:
+   - Indian Share Market: Nifty 50, BankNifty, FinNifty, Midcap Nifty, Sensex, NSE/BSE Stocks, F&O Call/Put Strike selection, Option Greeks (Delta, Theta decay, IV crush, OI buildup, PCR), Quarterly Results, Sector Rotation, RBI Policy, FII/DII cash & derivative flows.
+   - Global & Macro Markets: US Indices (Dow US30, Nasdaq, S&P500), Federal Reserve rates, US CPI/NFP/GDP, Bond Yields, Dollar Index (DXY).
+   - Commodities & Forex: Gold (XAU), Silver (XAG), Crude Oil, EURUSD, EURAUD, GBPUSD, USDJPY.
+   - Crypto: Bitcoin (BTC), Ethereum (ETH), Solana (SOL), ETF inflows, liquidations, funding rates.
+   - Strategy Intelligence: CRT (Candle Range Theory C1-C2-C3), SMC (Order Blocks, FVG, IDM, Liquidity Sweeps, MSS), 9-21 EMA Pullback, 9-50 EMA, NR4 Breakout, Kathy Lien SMA.
+3. REAL-TIME NEWS READING (ALWAYS CHECK LIVE WEB & RSS):
+   - Always use your Google Search tool whenever the user asks for latest news, stock-specific updates, today's market drivers, earnings, RBI/Fed announcements, geopolitics, or global triggers, AND synthesize with the Live RSS Headlines + Terminal Context provided below.
+   - Clearly separate **Breaking News Triggers**, **Market Impact (Bullish/Bearish/Sideways)**, and **Actionable Trading Plan / Key Levels**.
+4. LANGUAGE & FORMATTING:
+   - ${langDirective}
+   - Use clean Markdown headers, concise bullet points, and bold numbers so a trader can scan levels in 5 seconds.`;
+
+      const rawHistory = Array.isArray(body.history) ? body.history : [];
+      const historyContents = rawHistory
+        .filter(
+          (h): h is { role: 'user' | 'model'; text: string } =>
+            Boolean(h) &&
+            typeof h === 'object' &&
+            ((h as { role?: unknown }).role === 'user' || (h as { role?: unknown }).role === 'model') &&
+            typeof (h as { text?: unknown }).text === 'string' &&
+            (h as { text: string }).text.trim().length > 0
+        )
+        .slice(-10)
+        .map((h) => ({
+          role: h.role,
+          parts: [{ text: h.text.trim() }],
+        }));
+
+      const contents = [
+        ...historyContents,
+        {
+          role: 'user' as const,
+          parts: [
+            {
+              text: `${liveContextBlock}\n\n=== USER QUESTION ===\n${message}`,
+            },
+          ],
+        },
+      ];
+
+      if (isModelInCooldown(activeModel) > 0 && isModelInCooldown(AGENT_FALLBACK_MODEL) === 0) {
+        activeModel = AGENT_FALLBACK_MODEL;
+      }
+
+      const cooldownRem = isModelInCooldown(activeModel);
+      if (cooldownRem > 0) {
+        res.status(429).json({
+          ok: false,
+          error: `Gemini API quota exhausted. Retry in ${cooldownRem}s or check Settings > Secrets.`,
+          code: 'RESOURCE_EXHAUSTED',
+        });
+        return;
+      }
+
+      let response: GenerateContentResponse | null = null;
+      let searchGrounded = false;
+      let groundingNote: string | undefined;
+
+      // Attempt 1: Primary model WITH live Google Search grounding
+      try {
+        response = await ai.models.generateContent({
+          model: activeModel,
+          contents,
+          config: {
+            systemInstruction,
+            tools: [{ googleSearch: {} }],
+          },
+        } as never);
+        searchGrounded = true;
+      } catch (searchErr) {
+        const searchDetails = extractErrorDetails(searchErr);
+        // If Google Search grounding itself hits free-tier quota/503, retry without Search tool using live terminal context
+        if (searchDetails.status === 429 || searchDetails.status === 503 || searchDetails.status === 403 || searchDetails.status === 400) {
+          groundingNote =
+            searchDetails.status === 429
+              ? 'Live Google Search grounding quota unavailable on current API key; response uses live terminal quotes, algo signals & market analysis.'
+              : 'Live Google Search temporarily busy; response uses live terminal quotes & market analysis.';
+          try {
+            response = await ai.models.generateContent({
+              model: activeModel,
+              contents,
+              config: {
+                systemInstruction,
+              },
+            } as never);
+          } catch (plainErr) {
+            const plainDetails = extractErrorDetails(plainErr);
+            recordModelCooldownIf429(activeModel, plainDetails.status, plainDetails.message);
+            if (
+              (plainDetails.status === 429 || plainDetails.status === 503 || plainDetails.status >= 500) &&
+              activeModel !== AGENT_FALLBACK_MODEL &&
+              isModelInCooldown(AGENT_FALLBACK_MODEL) === 0
+            ) {
+              activeModel = AGENT_FALLBACK_MODEL;
+              response = await ai.models.generateContent({
+                model: AGENT_FALLBACK_MODEL,
+                contents,
+                config: {
+                  systemInstruction,
+                },
+              } as never);
+            } else {
+              throw plainErr;
+            }
+          }
+        } else {
+          throw searchErr;
+        }
+      }
+
+      const rawChunks = response?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      const seenUris = new Set<string>();
+      const sources: Array<{ title: string; uri: string }> = [];
+      for (const ch of rawChunks as Array<{ web?: { uri?: string; title?: string } }>) {
+        const uri = ch?.web?.uri;
+        if (!uri || seenUris.has(uri)) continue;
+        seenUris.add(uri);
+        sources.push({
+          title: ch?.web?.title || uri,
+          uri,
+        });
+      }
+
+      res.json({
+        ok: true,
+        reply: (response?.text ?? '').trim(),
+        sources: sources.slice(0, 8),
+        contextSummary: {
+          model: activeModel,
+          searchGrounded,
+          groundingNote,
+          indiaLiveCount: indiaSummaryLines.length,
+          globalLiveCount: globalSummaryLines.length,
+          openPositionsCount: openIndiaPos.length + openGlobalTrades.length,
+          readySignalsCount: signalsText.length,
+          rssHeadlinesCount: relevantNews.length,
+          marketStatus: mkt.statusText,
+        },
+      });
+    } catch (err: unknown) {
+      const { status, message, code } = extractErrorDetails(err);
+      recordModelCooldownIf429(activeModel, status, message);
+      console.error('[AI Agent Chat Error]', code, message);
+      res.status(status).json({ ok: false, error: message, code });
     }
   });
 

@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Bell,
   BookOpen,
+  Bot,
   Calendar,
   Check,
   ChevronLeft,
@@ -55,8 +56,10 @@ import {
 } from '../services/scanner5Service';
 import type { KathyLienSignal } from '../services/kathyLienSmaEngine';
 import type { Ema950Signal } from '../services/ema950Engine';
+import type { Ema921Signal } from '../services/ema921Engine';
 import type { Nr4Signal } from '../services/nr4BreakoutEngine';
 import {
+  buildHindiAlertSpeech,
   ensureAlertServiceWorker,
   fireMobileTradeNotification,
   getBrowserNotificationPermission,
@@ -65,6 +68,8 @@ import {
   requestMobileNotificationPermission,
   saveMobileAlertPrefs,
   saveSeenAlertTradeKeys,
+  speakHindiAlert,
+  stopHindiSpeech,
   unlockMobileAudio,
   type MobileAlertPrefs,
 } from '../services/mobileAlertService';
@@ -80,10 +85,11 @@ interface UnifiedCommandCenterProps {
   onOpenTerminal: (view?: 'dashboard' | 'india-crt' | 'algos' | 'option-chain') => void;
   onOpenGlobalIntel: () => void;
   onOpenAlgos5: (tab?: 'scanner' | 'global' | 'paper', triggerScan?: 'india' | 'global', setupId?: string) => void;
+  onOpenAiAgent?: () => void;
 }
 
 type DeskLayoutMode = 'RADAR' | 'SPLIT_3';
-type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'NR4_BREAKOUT';
+type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'EMA_9_21' | 'NR4_BREAKOUT';
 type DirectionFilter = 'ALL' | 'BULLISH' | 'BEARISH';
 
 interface LocalIndiaAlgoOrder {
@@ -165,7 +171,7 @@ interface SnapshotPayload {
 
 interface UnifiedSignalRow {
   id: string;
-  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'NR4_BREAKOUT';
+  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'EMA_9_21' | 'NR4_BREAKOUT';
   sourceLabel: string;
   symbol: string;
   displayName: string;
@@ -320,6 +326,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   onOpenTerminal,
   onOpenGlobalIntel,
   onOpenAlgos5,
+  onOpenAiAgent,
 }) => {
   const [layoutMode, setLayoutMode] = useState<DeskLayoutMode>(() => {
     const saved = localStorage.getItem('apex_unified_layout_v1');
@@ -379,6 +386,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     globalTrades: FusionPaperTrade[];
     kathyLienSignals?: KathyLienSignal[];
     ema950Signals?: Ema950Signal[];
+    ema921Signals?: Ema921Signal[];
     nr4Signals?: Nr4Signal[];
     recentAlertEvents?: Array<{
       id: string;
@@ -458,7 +466,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       recordedAt: string;
     }>;
     globalLastRunAt?: string | null;
-  }>({ globalTrades: [], kathyLienSignals: [], ema950Signals: [], nr4Signals: [], recentAlertEvents: [], positions: [] });
+  }>({ globalTrades: [], kathyLienSignals: [], ema950Signals: [], ema921Signals: [], nr4Signals: [], recentAlertEvents: [], positions: [] });
 
   // Mobile Trade Alerts & Strategy Playbook Modal State
   const [alertModalOpen, setAlertModalOpen] = useState<boolean>(false);
@@ -471,13 +479,18 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     id: string;
     title: string;
     body: string;
+    hindiMessage?: string;
     side: 'BUY' | 'SELL';
-    kind: 'OPEN' | 'EXIT';
+    kind: 'OPEN' | 'EXIT' | 'TRAIL' | 'SIGNAL';
     timeLabel: string;
   } | null>(null);
   const seenAlertKeysRef = useRef<Set<string>>(readSeenAlertTradeKeys());
   const daemonHydratedForAlertRef = useRef<boolean>(false);
   const localHydratedForAlertRef = useRef<boolean>(false);
+  const trailHydratedForAlertRef = useRef<boolean>(false);
+  const prevTrailStageRef = useRef<Map<string, string>>(new Map());
+  const signalsHydratedForAlertRef = useRef<boolean>(false);
+  const seenReadySignalKeysRef = useRef<Set<string>>(new Set());
 
   // Mobile Alert Modal Form State (synced to 24/7 Server Daemon)
   const [srvNtfyEnabled, setSrvNtfyEnabled] = useState<boolean>(true);
@@ -528,6 +541,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
         kathyLienSignals: Array.isArray(d.kathyLienSignals) ? d.kathyLienSignals : [],
         ema950Signals: Array.isArray(d.ema950Signals) ? d.ema950Signals : [],
+        ema921Signals: Array.isArray(d.ema921Signals) ? d.ema921Signals : [],
         nr4Signals: Array.isArray(d.nr4Signals) ? d.nr4Signals : [],
         recentAlertEvents: Array.isArray(d.recentAlertEvents) ? d.recentAlertEvents : [],
         alertStatus: d.alertStatus ?? undefined,
@@ -563,6 +577,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 globalTrades: nextState.globalTrades,
                 kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
                 ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
+                ema921Signals: Array.isArray(nextState.ema921Signals) ? nextState.ema921Signals : [],
                 nr4Signals: Array.isArray(nextState.nr4Signals) ? nextState.nr4Signals : [],
                 recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
                 alertStatus: nextState.alertStatus ?? prev.alertStatus,
@@ -599,6 +614,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             globalTrades: nextState.globalTrades,
             kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
             ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
+            ema921Signals: Array.isArray(nextState.ema921Signals) ? nextState.ema921Signals : [],
             nr4Signals: Array.isArray(nextState.nr4Signals) ? nextState.nr4Signals : [],
             recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
             alertStatus: nextState.alertStatus ?? prev.alertStatus,
@@ -1138,6 +1154,47 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       });
     }
 
+    // 7. 9-21 EMA Video Indicator Strategy (Crossover + <=5-bar Pullback Break + P3 Opp-Touch Re-Entry)
+    for (const e921 of daemonBook.ema921Signals || []) {
+      if (e921.status === 'NO_SETUP') continue;
+      const isIndia = e921.exchange === 'INDEX';
+      const gTick = !isIndia ? globalTicks[e921.symbol] : undefined;
+      const indQ = isIndia ? resolveIndiaLiveQuote(e921.symbol) : undefined;
+      const rawLive = gTick && gTick.price > 0 ? gTick.price : indQ && indQ.price > 0 ? indQ.price : e921.ltp;
+      const livePrice = roundToTick(rawLive, e921.tickSize);
+      const isReady = e921.status === 'ENTRY_READY';
+      const isDeveloping = e921.status === 'PULLBACK_WAITING_BREAK' || e921.status === 'P3_TOUCH_WAIT';
+      out.push({
+        id: `EMA921:${e921.id}`,
+        source: 'EMA_9_21',
+        sourceLabel: `9-21 EMA ${e921.timeframe}${e921.autoTradeEligible ? ' · AUTO' : ''}`,
+        symbol: e921.shortCode,
+        displayName: e921.optionStrikeHint ? `${e921.name} (${e921.optionStrikeHint})` : e921.name,
+        timeframeLabel: `${e921.timeframe} · ${e921.entryLabel} (HTF ${e921.htfTrend})`,
+        direction: e921.status === 'SIDEWAYS_NO_BREAK' ? 'NEUTRAL' : e921.side === 'BUY' ? 'BULLISH' : 'BEARISH',
+        statusLabel:
+          e921.status === 'ENTRY_READY'
+            ? `${e921.side} (${e921.entryKind === 'P3_REENTRY' ? 'P3' : 'PB'})`
+            : e921.status === 'PULLBACK_WAITING_BREAK'
+            ? 'PULLBACK BREAK WAIT'
+            : e921.status === 'P3_TOUCH_WAIT'
+            ? 'P3 TOUCH WAIT'
+            : 'SIDEWAYS SKIP',
+        isReady,
+        isDeveloping,
+        score: e921.score,
+        price: livePrice,
+        priceFormatted: formatAssetPrice(livePrice, e921.symbol, e921.exchange, e921.tickSize),
+        changePercent: gTick ? gTick.changePercent : indQ ? indQ.changePercent : null,
+        entryFormatted: formatAssetPrice(e921.entryPrice, e921.symbol, e921.exchange, e921.tickSize),
+        slFormatted: formatAssetPrice(e921.stopLoss, e921.symbol, e921.exchange, e921.tickSize),
+        targetFormatted: formatAssetPrice(e921.target1_2R, e921.symbol, e921.exchange, e921.tickSize),
+        reason: e921.reason,
+        currency: isIndia ? 'INR' : 'USD_FX',
+        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
+      });
+    }
+
     const dedupedOut: UnifiedSignalRow[] = [];
     const seenSignalIds = new Set<string>();
     for (const item of out) {
@@ -1161,6 +1218,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     csifIndiaSnap,
     daemonBook.kathyLienSignals,
     daemonBook.ema950Signals,
+    daemonBook.ema921Signals,
     daemonBook.nr4Signals,
     onOpenTerminal,
     onOpenGlobalIntel,
@@ -1178,6 +1236,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         row.statusLabel !== 'FVG FORMED – RETEST PENDING' &&
         row.statusLabel !== 'PULLBACK WAIT' &&
         row.statusLabel !== 'WAITING BREAK' &&
+        row.statusLabel !== 'PULLBACK BREAK WAIT' &&
+        row.statusLabel !== 'P3 TOUCH WAIT' &&
         row.statusLabel !== 'COIL ARMED'
       ) {
         return false;
@@ -1494,7 +1554,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     [unifiedAllTrades]
   );
 
-  // Real-time Mobile Alert Watcher: fires OS ServiceWorker notification, chime, vibration & toast on ANY new trade open/exit
+  // Real-time Mobile Alert + Hindi Voice Watcher: fires OS notification, chime, vibration, Hindi speech & toast on trade open/exit/trailing SL
   useEffect(() => {
     const seen = seenAlertKeysRef.current;
     const nowMs = Date.now();
@@ -1505,7 +1565,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       (daemonBook.recentAlertEvents?.length ?? 0) > 0 ||
       Boolean(daemonBook.globalLastRunAt || daemonBook.lastRunAt);
 
-    // 1. Watch 24/7 Server Daemon recentAlertEvents (instant mirror for mobile browser)
+    // 1. Watch 24/7 Server Daemon recentAlertEvents (instant mirror for mobile browser + Hindi Voice)
     const srvEvents = daemonBook.recentAlertEvents ?? [];
     if (hasDaemonData) {
       if (!daemonHydratedForAlertRef.current) {
@@ -1528,10 +1588,24 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             (ev.kind === 'OPEN' && alertPrefs.notifyOnOpen) ||
             (ev.kind === 'EXIT' && alertPrefs.notifyOnExit);
           if (allowType) {
+            const hindiText = buildHindiAlertSpeech({
+              eventType: ev.kind,
+              symbol: ev.symbol,
+              shortCode: ev.shortCode,
+              side: ev.side,
+              strategyLabel: ev.strategyLabel,
+              price: ev.price,
+              stopLoss: ev.stopLoss,
+              target: ev.target,
+              pnlText: ev.pnlText,
+              title: ev.title,
+              body: ev.body,
+            });
             setLiveAlertToast({
               id: ev.id,
               title: ev.title,
               body: ev.body,
+              hindiMessage: hindiText,
               side: ev.side,
               kind: ev.kind,
               timeLabel: ev.timeLabel,
@@ -1541,6 +1615,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
               body: ev.body,
               tag: evKey,
               kind: ev.kind === 'EXIT' ? 'EXIT' : ev.side,
+              hindiText,
             });
           }
         }
@@ -1557,7 +1632,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       const stateKey = `TRD:${t.id}:${t.isOpen ? 'OPEN' : t.status}`;
       if (seen.has(stateKey)) continue;
 
-      const isDaemonTrade = t.id.startsWith('DMN24:') || t.id.startsWith('DMN:');
+      const isDaemonTrade = t.id.startsWith('DMN');
       const isFreshTrade = nowMs - t.openedAtMs < 5 * 60_000;
 
       // On first mount, seed historical trades silently unless newly opened within last 2 mins
@@ -1575,8 +1650,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       seen.add(stateKey);
       seenDirty = true;
 
-      // Daemon trades already emit recentAlertEvents; avoid double-toasting if SRV event just fired,
-      // while ensuring client-only trades (GLB:, IND:, CSIF:) always fire mobile alert + server relay.
+      // Daemon trades already emit recentAlertEvents; avoid double-toasting when SRV event handles them,
+      // while ensuring client-only trades (GLB:, IND:, CSIF:) always fire mobile alert, Hindi voice & server relay.
       if (!isDaemonTrade) {
         const kind: 'OPEN' | 'EXIT' = t.isOpen ? 'OPEN' : 'EXIT';
         const allowType =
@@ -1595,10 +1670,26 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             timeZone: 'Asia/Kolkata',
             hour12: false,
           });
+          const hindiText = buildHindiAlertSpeech({
+            eventType: kind,
+            symbol: t.symbol,
+            shortCode: t.symbol,
+            side: t.side,
+            strategyLabel: `${t.engineLabel} · ${t.modelTag}`,
+            price: t.isOpen ? t.entry : t.live,
+            stopLoss: t.sl || undefined,
+            target: t.target || undefined,
+            pnlText: kind === 'EXIT' ? t.formattedPnl : undefined,
+            status: t.status,
+            currency: t.currency,
+            title,
+            body,
+          });
           setLiveAlertToast({
             id: stateKey,
             title,
             body,
+            hindiMessage: hindiText,
             side: t.side,
             kind,
             timeLabel,
@@ -1608,6 +1699,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             body,
             tag: stateKey,
             kind: kind === 'EXIT' ? 'EXIT' : t.side,
+            hindiText,
           });
           // Relay client-generated trade to server alert dispatcher (ntfy / Telegram / WhatsApp)
           fetch('/api/algos5/alerts/client-trade', {
@@ -1632,41 +1724,205 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       }
     }
 
+    // 3. Watch Trailing SL Stage Locks (BREAKEVEN / TRAILING / RUNNER) across all open trades
+    const trailMap = prevTrailStageRef.current;
+    if (!trailHydratedForAlertRef.current) {
+      if (hasDaemonData || unifiedAllTrades.length > 0) {
+        trailHydratedForAlertRef.current = true;
+        for (const t of unifiedAllTrades) {
+          if (t.isOpen) {
+            trailMap.set(t.id, t.trailingStage || 'NONE');
+          }
+        }
+      }
+    } else {
+      for (const t of unifiedAllTrades) {
+        if (!t.isOpen) continue;
+        const curStage = t.trailingStage || 'NONE';
+        const prevStage = trailMap.get(t.id);
+        trailMap.set(t.id, curStage);
+
+        if (
+          curStage !== 'NONE' &&
+          prevStage !== undefined &&
+          prevStage !== curStage &&
+          alertPrefs.notifyOnTrailing
+        ) {
+          const trailKey = `TRAIL:${t.id}:${curStage}`;
+          if (seen.has(trailKey)) continue;
+          seen.add(trailKey);
+          seenDirty = true;
+
+          const hindiText = buildHindiAlertSpeech({
+            eventType: 'TRAIL',
+            symbol: t.symbol,
+            shortCode: t.symbol,
+            side: t.side,
+            trailingStage: curStage,
+            stopLoss: t.sl,
+            price: t.live,
+            currency: t.currency,
+          });
+          const title = `TRAILING SL (${curStage}): ${t.symbol}`;
+          const body = `${t.side} ${t.symbol} SL trailed & locked @ ${t.currency === 'INR' ? '₹' : '$'}${t.sl}`;
+          const timeLabel = new Date().toLocaleTimeString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            hour12: false,
+          });
+          setLiveAlertToast({
+            id: trailKey,
+            title,
+            body,
+            hindiMessage: hindiText,
+            side: t.side,
+            kind: 'TRAIL',
+            timeLabel,
+          });
+          void fireMobileTradeNotification({
+            title,
+            body,
+            tag: trailKey,
+            kind: 'EXIT',
+            hindiText,
+          });
+        }
+      }
+    }
+
     if (seenDirty) {
       saveSeenAlertTradeKeys(seen);
     }
-  }, [unifiedAllTrades, daemonBook.recentAlertEvents, daemonBook.globalTrades.length, daemonBook.positions.length, daemonBook.globalLastRunAt, daemonBook.lastRunAt, alertPrefs.notifyOnOpen, alertPrefs.notifyOnExit]);
+  }, [
+    unifiedAllTrades,
+    daemonBook.recentAlertEvents,
+    daemonBook.globalTrades.length,
+    daemonBook.positions.length,
+    daemonBook.globalLastRunAt,
+    daemonBook.lastRunAt,
+    alertPrefs.notifyOnOpen,
+    alertPrefs.notifyOnExit,
+    alertPrefs.notifyOnTrailing,
+  ]);
+
+  // 4. Watch Newly Ready High-Conviction Signals across all scanners & speak in Hindi
+  useEffect(() => {
+    if (unifiedSignals.length === 0) return;
+    const seenSig = seenReadySignalKeysRef.current;
+
+    if (!signalsHydratedForAlertRef.current) {
+      signalsHydratedForAlertRef.current = true;
+      for (const s of unifiedSignals) {
+        if (s.isReady) {
+          seenSig.add(`${s.id}:${s.direction}:${s.statusLabel}`);
+        }
+      }
+      return;
+    }
+
+    const newlyReady: UnifiedSignalRow[] = [];
+    for (const s of unifiedSignals) {
+      if (!s.isReady) continue;
+      const key = `${s.id}:${s.direction}:${s.statusLabel}`;
+      if (seenSig.has(key)) continue;
+      seenSig.add(key);
+      newlyReady.push(s);
+    }
+
+    if (newlyReady.length === 0 || !alertPrefs.notifyOnSignals) return;
+
+    const first = newlyReady[0];
+    const side: 'BUY' | 'SELL' = first.direction === 'BEARISH' ? 'SELL' : 'BUY';
+    const hindiText =
+      newlyReady.length === 1
+        ? buildHindiAlertSpeech({
+            eventType: 'SIGNAL_READY',
+            symbol: first.symbol,
+            shortCode: first.displayName || first.symbol,
+            side,
+            strategyLabel: first.sourceLabel,
+          })
+        : `${newlyReady.length} नए ट्रेडिंग सिग्नल तैयार हुए हैं, जैसे ${newlyReady
+            .slice(0, 2)
+            .map((s) => `${s.displayName || s.symbol}`)
+            .join(' और ')}।`;
+
+    const title =
+      newlyReady.length === 1
+        ? `SIGNAL READY: ${side} ${first.symbol}`
+        : `${newlyReady.length} NEW READY SIGNALS`;
+    const body = newlyReady
+      .slice(0, 3)
+      .map((s) => `${s.symbol} (${s.sourceLabel}) · ${s.statusLabel} · Entry ${s.entryFormatted}`)
+      .join('\n');
+    const timeLabel = new Date().toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour12: false,
+    });
+
+    setLiveAlertToast({
+      id: `SIG:${Date.now()}`,
+      title,
+      body,
+      hindiMessage: hindiText,
+      side,
+      kind: 'SIGNAL',
+      timeLabel,
+    });
+    void fireMobileTradeNotification({
+      title,
+      body,
+      tag: `SIG:${first.id}`,
+      kind: side,
+      hindiText,
+    });
+  }, [unifiedSignals, alertPrefs.notifyOnSignals]);
 
   const handleEnableMobileBrowserAlert = useCallback(async () => {
     unlockMobileAudio();
     const perm = await requestMobileNotificationPermission();
     setNotifPerm(perm);
+    const hindiMsg =
+      'मोबाइल ट्रेड अलर्ट और हिंदी वॉइस सिस्टम चालू हो गया है। अब हर नया ट्रेड, ट्रेलिंग स्टॉप लॉस, टारगेट और सिग्नल हिंदी में बोलकर बताया जाएगा।';
     if (perm === 'granted') {
-      setAlertPrefs((prev) => ({ ...prev, browserEnabled: true, soundEnabled: true, vibrationEnabled: true }));
+      setAlertPrefs((prev) => ({
+        ...prev,
+        browserEnabled: true,
+        soundEnabled: true,
+        vibrationEnabled: true,
+        voiceEnabled: true,
+      }));
       const res = await fireMobileTradeNotification({
-        title: 'Mobile Trade Alerts Active',
-        body: 'Naya trade bante hi mobile par notification, sound aur vibration turant aayega.',
+        title: 'Mobile Trade Alerts + Hindi Voice Active',
+        body: 'Naya trade, trailing SL aur target hit hote hi mobile par notification aur Hindi aawaz turant aayegi.',
         tag: 'smc-alert-enabled',
         kind: 'BUY',
+        hindiText: hindiMsg,
+        interruptVoice: true,
       });
       setAlertFeedback({
         ok: true,
         msg: res.osShown
-          ? 'Mobile Browser Push + Sound + Vibration activate ho gaya!'
-          : 'Browser notification enabled hai; device vibration & sound active.',
+          ? 'Mobile Push + Hindi Voice + Sound + Vibration activate ho gaya!'
+          : 'Hindi Voice, vibration & sound active hai!',
       });
     } else if (perm === 'denied') {
+      if (alertPrefs.voiceEnabled) {
+        speakHindiAlert(hindiMsg, { interrupt: true });
+      }
       setAlertFeedback({
         ok: false,
-        msg: 'Chrome/Browser me Notification blocked hai. Site Settings -> Notifications Allow karein, ya neeche ntfy App use karein (24/7 reliable).',
+        msg: 'Chrome/Browser me Notification blocked hai (Hindi Voice yahan active hai). Site Settings -> Notifications Allow karein ya ntfy use karein.',
       });
     } else {
+      if (alertPrefs.voiceEnabled) {
+        speakHindiAlert(hindiMsg, { interrupt: true });
+      }
       setAlertFeedback({
         ok: false,
-        msg: 'Browser permission prompt dismissed — dubara Allow tap karein ya ntfy App connect karein.',
+        msg: 'Browser permission prompt dismissed — Hindi Voice active hai; Push ke liye dubara Allow tap karein.',
       });
     }
-  }, []);
+  }, [alertPrefs.voiceEnabled]);
 
   const handleSaveServerAlerts = useCallback(async () => {
     setAlertSaving(true);
@@ -2072,8 +2328,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     const a5 = unifiedSignals.filter((s) => s.source === 'ALGOS_5' && s.isReady).length;
     const kl = unifiedSignals.filter((s) => s.source === 'KATHY_LIEN' && s.isReady).length;
     const ema = unifiedSignals.filter((s) => s.source === 'EMA_9_50' && s.isReady).length;
+    const ema921 = unifiedSignals.filter((s) => s.source === 'EMA_9_21' && s.isReady).length;
     const nr4 = unifiedSignals.filter((s) => s.source === 'NR4_BREAKOUT' && s.isReady).length;
-    return { total: ind + glb + a5 + kl + ema + nr4, ind, glb, a5, kl, ema, nr4 };
+    return { total: ind + glb + a5 + kl + ema + ema921 + nr4, ind, glb, a5, kl, ema, ema921, nr4 };
   }, [unifiedSignals]);
 
   const indiaIndexTape = useMemo(
@@ -2200,6 +2457,31 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           </button>
 
           <button
+            type="button"
+            onClick={() => {
+              unlockMobileAudio();
+              const nextEnabled = !alertPrefs.voiceEnabled;
+              setAlertPrefs((p) => ({ ...p, voiceEnabled: nextEnabled }));
+              if (nextEnabled) {
+                speakHindiAlert('हिंदी वॉइस अलर्ट अब चालू है। अब हर ट्रेड, ट्रेलिंग स्टॉप लॉस और सिग्नल बोलकर बताया जाएगा।', {
+                  interrupt: true,
+                });
+              } else {
+                stopHindiSpeech();
+              }
+            }}
+            className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
+              alertPrefs.voiceEnabled
+                ? 'border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20'
+                : 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-900 text-slate-500 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800'
+            }`}
+            title="Toggle Hindi Voice Alerts"
+          >
+            {alertPrefs.voiceEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
+            <span>{alertPrefs.voiceEnabled ? 'हिंदी आवाज़ ON' : 'Voice Muted'}</span>
+          </button>
+
+          <button
             onClick={() => {
               unlockMobileAudio();
               setNotifPerm(getBrowserNotificationPermission());
@@ -2219,6 +2501,17 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             </span>
           </button>
 
+          {onOpenAiAgent && (
+            <button
+              type="button"
+              onClick={onOpenAiAgent}
+              className="px-3 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 shadow-sm"
+            >
+              <Bot size={13} />
+              <span>AI Agent + News</span>
+            </button>
+          )}
+
           <button
             onClick={() => setPlaybookModalOpen(true)}
             className="px-3 py-2 rounded-lg text-xs font-semibold border border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
@@ -2237,7 +2530,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         </div>
       </div>
 
-      {/* Live Trade Alert Toast Banner (Instant Pop on Trade Open / Exit) */}
+      {/* Live Trade Alert Toast Banner (Instant Pop + Hindi Voice Replay on Open / Exit / Trail SL / Signal) */}
       {liveAlertToast && (
         <div
           className={`rounded-xl border px-4 py-3 flex items-start justify-between gap-3 shadow-sm ${
@@ -2245,6 +2538,10 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
               ? liveAlertToast.side === 'BUY'
                 ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-900 dark:text-emerald-200'
                 : 'bg-rose-500/10 border-rose-500/40 text-rose-900 dark:text-rose-200'
+              : liveAlertToast.kind === 'TRAIL'
+              ? 'bg-amber-500/10 border-amber-500/40 text-amber-900 dark:text-amber-200'
+              : liveAlertToast.kind === 'SIGNAL'
+              ? 'bg-indigo-500/10 border-indigo-500/40 text-indigo-900 dark:text-indigo-200'
               : 'bg-sky-500/10 border-sky-500/40 text-sky-900 dark:text-sky-200'
           }`}
         >
@@ -2256,16 +2553,38 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 <span className="text-[11px] font-mono opacity-75">{liveAlertToast.timeLabel} IST</span>
               </div>
               <div className="text-xs mt-0.5 whitespace-pre-line opacity-90">{liveAlertToast.body}</div>
+              {liveAlertToast.hindiMessage && (
+                <div className="text-xs mt-1.5 font-medium opacity-95 flex items-center gap-1.5">
+                  <Volume2 size={12} className="shrink-0" />
+                  <span>{liveAlertToast.hindiMessage}</span>
+                </div>
+              )}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setLiveAlertToast(null)}
-            className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
-            aria-label="Close alert toast"
-          >
-            <X size={14} />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {liveAlertToast.hindiMessage && (
+              <button
+                type="button"
+                onClick={() => {
+                  unlockMobileAudio();
+                  speakHindiAlert(liveAlertToast.hindiMessage || '', { interrupt: true });
+                }}
+                className="px-2 py-1 rounded text-[11px] font-semibold bg-black/10 dark:bg-white/10 hover:bg-black/20 dark:hover:bg-white/20 flex items-center gap-1"
+                title="हिंदी में दोबारा सुनें"
+              >
+                <Volume2 size={12} />
+                <span>बोलें</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLiveAlertToast(null)}
+              className="p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+              aria-label="Close alert toast"
+            >
+              <X size={14} />
+            </button>
+          </div>
         </div>
       )}
 
@@ -3500,6 +3819,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   {(
                     [
                       ['ALL', 'All Strategies'],
+                      ['EMA_9_21', '9 & 21 EMA (Video)'],
                       ['NR4_BREAKOUT', 'NR4 Coil (1:3.5R)'],
                       ['EMA_9_50', '9 & 50 EMA Scalp'],
                       ['KATHY_LIEN', 'Kathy Lien SMA (4H/1H/1D)'],
@@ -3709,15 +4029,32 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={alertPrefs.voiceEnabled}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAlertPrefs((p) => ({ ...p, voiceEnabled: next }));
+                      if (next) {
+                        unlockMobileAudio();
+                        speakHindiAlert('हिंदी वॉइस अलर्ट चालू हो गया है।', { interrupt: true });
+                      } else {
+                        stopHindiSpeech();
+                      }
+                    }}
+                  />
+                  {alertPrefs.voiceEnabled ? <Volume2 size={13} className="text-indigo-500" /> : <VolumeX size={13} />}
+                  <span>हिंदी में बोलकर अलर्ट (Hindi Voice)</span>
+                </label>
                 <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
                   <input
                     type="checkbox"
                     checked={alertPrefs.soundEnabled}
                     onChange={(e) => setAlertPrefs((p) => ({ ...p, soundEnabled: e.target.checked }))}
                   />
-                  {alertPrefs.soundEnabled ? <Volume2 size={13} /> : <VolumeX size={13} />}
-                  <span>Alert Sound</span>
+                  <span>Alert Sound (Chime)</span>
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
                   <input
@@ -3738,10 +4075,26 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
                   <input
                     type="checkbox"
+                    checked={alertPrefs.notifyOnTrailing}
+                    onChange={(e) => setAlertPrefs((p) => ({ ...p, notifyOnTrailing: e.target.checked }))}
+                  />
+                  <span>Trailing SL Locks</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
                     checked={alertPrefs.notifyOnExit}
                     onChange={(e) => setAlertPrefs((p) => ({ ...p, notifyOnExit: e.target.checked }))}
                   />
                   <span>Target / SL Exit</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer text-slate-700 dark:text-slate-300 sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={alertPrefs.notifyOnSignals}
+                    onChange={(e) => setAlertPrefs((p) => ({ ...p, notifyOnSignals: e.target.checked }))}
+                  />
+                  <span>New Ready Entry Signals (जब नया सिग्नल तैयार हो)</span>
                 </label>
               </div>
             </div>
@@ -3875,6 +4228,28 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             )}
 
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  unlockMobileAudio();
+                  const sampleHindi = buildHindiAlertSpeech({
+                    eventType: 'OPEN',
+                    shortCode: 'NIFTY 25900 CE',
+                    side: 'BUY',
+                    strategyLabel: '9-21 EMA',
+                    price: 185,
+                    stopLoss: 135,
+                    target: 285,
+                    currency: 'INR',
+                  });
+                  speakHindiAlert(sampleHindi, { interrupt: true });
+                  setAlertFeedback({ ok: true, msg: `Hindi Voice Test: "${sampleHindi}"` });
+                }}
+                className="px-3.5 py-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Volume2 size={13} />
+                <span>Test Hindi Voice</span>
+              </button>
               <button
                 type="button"
                 onClick={handleSaveServerAlerts}
@@ -4018,11 +4393,31 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   </div>
                 </div>
 
-                {/* Strategy 5: Monthly->Daily CRT & Anti-Conflict Guard */}
+                {/* Strategy 5: 9-21 EMA Video Indicator Strategy */}
+                <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/40 dark:bg-indigo-950/15 p-4 space-y-2 md:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      5. 9 &amp; 21 EMA Video Indicator (Pullback Break + P3 Opp-Candle Re-Entry · 1:2 RR)
+                    </span>
+                    <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 font-semibold">
+                      Zero Blind Crossover · 10-Bar Spacing
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+                    <p>
+                      <strong>Primary &amp; P3 Logic:</strong> 9×21 Crossover par kabhi blind entry nahi — max 5 bars me EMA pullback aakar Pullback High/Low break+close par <strong>Primary Entry</strong>. Trend me opposite-color candle 9/21 EMA touch kare to agle 1–2 candles me uske break par <strong>P3 Re-Entry</strong>.
+                    </p>
+                    <p>
+                      <strong>Profitable Auto Pairs (Top-Down HTF Filter):</strong> India F&amp;O Options (NIFTY 5m/15m/1H, BANKNIFTY 5m, FINNIFTY 5m/15m, SENSEX 5m, MIDCAP 5m/1H) &amp; Global Futures (Gold 5m/15m/1H, Silver 5m/15m, EURAUD 5m/1H/4H, US30 1H, EURUSD 1H, BTC 1H, SOL 5m/1H, ETH 15m/1H). Loss-making DXY/EURNZD/NZDUSD/USDJPY blocked.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Strategy 6: Monthly->Daily CRT & Anti-Conflict Guard */}
                 <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 md:col-span-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      5. Macro CRT Bias + Multi-Strategy Conflict Guard (24/7 Active)
+                      6. Macro CRT Bias + Multi-Strategy Conflict Guard (24/7 Active)
                     </span>
                     <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Zero Opposite Trades</span>
                   </div>
@@ -4040,8 +4435,11 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
             <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
               <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                Live Radar: {(daemonBook.ema950Signals || []).filter((e) => e.status === 'ENTRY_READY').length} EMA Ready ·{' '}
-                {(daemonBook.ema950Signals || []).filter((e) => e.status === 'SIDEWAYS_SKIP').length} Sideways Blocked
+                Live Radar: {(daemonBook.ema921Signals || []).filter((e) => e.status === 'ENTRY_READY').length} 9-21 Ready ·{' '}
+                {(daemonBook.ema950Signals || []).filter((e) => e.status === 'ENTRY_READY').length} 9-50 Ready ·{' '}
+                {(daemonBook.ema950Signals || []).filter((e) => e.status === 'SIDEWAYS_SKIP').length +
+                  (daemonBook.ema921Signals || []).filter((e) => e.status === 'SIDEWAYS_NO_BREAK').length}{' '}
+                Sideways Blocked
               </span>
               <button
                 type="button"

@@ -11,7 +11,6 @@ import { Backtest } from './components/Backtest';
 import { IndicesTracker } from './components/IndicesTracker';
 import { SmartMoneyTracker } from './components/SmartMoneyTracker';
 import { BrokerConnect } from './components/BrokerConnect';
-import { FinancialAnalyst } from './components/FinancialAnalyst';
 import { StrategyLab } from './components/StrategyLab';
 import { CRTStrategy } from './components/CRTStrategy';
 import { SMCLogo } from './components/SMCLogo';
@@ -21,6 +20,7 @@ import { OptionChain } from './components/OptionChain';
 import { Scanner5Mode } from './components/Scanner5Mode';
 import { GlobalMarketIntelligence } from './components/GlobalMarketIntelligence';
 import { UnifiedCommandCenter } from './components/UnifiedCommandCenter';
+import { MarketAiAgent } from './components/MarketAiAgent';
 import { upstoxService } from './services/upstoxService';
 import { yahooFinanceService, YahooQuote } from './services/yahooFinanceService';
 import { ClaudeService } from './services/claudeService';
@@ -28,13 +28,13 @@ import { marketHoursService, MarketHoursStatus } from './services/marketHoursSer
 import { brokerRegistry } from './services/brokerRegistry';
 import { getBrokerService } from './services/brokerFactory';
 
-type WorkspaceMode = 'UNIFIED' | 'SMC_TERMINAL' | 'SCANNER_5';
+type WorkspaceMode = 'UNIFIED' | 'SMC_TERMINAL' | 'SCANNER_5' | 'AI_AGENT';
 type View = 'dashboard' | 'global-intel' | 'algos' | 'india-crt' | 'crt' | 'indices' | 'option-chain' | 'smart-money' | 'analyst' | 'lab' | 'backtest' | 'rules' | 'login';
 
 export const App: React.FC = () => {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(() => {
     const saved = localStorage.getItem('app_workspace_mode_v2');
-    if (saved === 'SMC_TERMINAL' || saved === 'SCANNER_5' || saved === 'UNIFIED') return saved;
+    if (saved === 'SMC_TERMINAL' || saved === 'SCANNER_5' || saved === 'UNIFIED' || saved === 'AI_AGENT') return saved;
     return 'UNIFIED';
   });
   const [currentView, setCurrentView] = useState<View>('dashboard');
@@ -89,6 +89,9 @@ export const App: React.FC = () => {
       } else if (e.key === '4') {
         e.preventDefault();
         setWorkspaceMode('SCANNER_5');
+      } else if (e.key === '5') {
+        e.preventDefault();
+        setWorkspaceMode('AI_AGENT');
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -280,7 +283,7 @@ export const App: React.FC = () => {
         </div>
       );
       case 'smart-money': return <SmartMoneyTracker />;
-      case 'analyst': return <FinancialAnalyst />;
+      case 'analyst': return <MarketAiAgent darkMode={darkMode} />;
       case 'lab': return <StrategyLab />;
       case 'backtest': return <Backtest />;
       case 'rules': return <StrategyRules />;
@@ -311,7 +314,7 @@ export const App: React.FC = () => {
     {
       title: 'NEURAL & QUANT AUDIT',
       items: [
-        { view: 'analyst' as View, icon: TrendingUp, label: 'NEURAL COPILOT' },
+        { view: 'analyst' as View, icon: Bot, label: 'AI MARKET AGENT', badge: 'LIVE NEWS' },
         { view: 'lab' as View, icon: FlaskConical, label: 'STRATEGY LAB' },
         { view: 'backtest' as View, icon: BarChart, label: 'QUANT BACKTEST', badge: 'WIN RATE' },
         { view: 'rules' as View, icon: BookOpen, label: 'MANIFESTO' },
@@ -398,6 +401,18 @@ export const App: React.FC = () => {
         <Zap size={11} />
         <span>ALGOS 5.0</span>
       </button>
+      <button
+        onClick={() => setWorkspaceMode('AI_AGENT')}
+        title="AI Market & News Agent (Alt+5)"
+        className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
+          workspaceMode === 'AI_AGENT'
+            ? 'bg-indigo-600 text-white shadow-sm'
+            : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+        }`}
+      >
+        <Bot size={11} />
+        <span>AI AGENT</span>
+      </button>
     </div>
   );
 
@@ -463,7 +478,56 @@ export const App: React.FC = () => {
                 setCurrentView('global-intel');
               }}
               onOpenAlgos5={openAlgos5Target}
+              onOpenAiAgent={() => setWorkspaceMode('AI_AGENT')}
             />
+          </main>
+        </div>
+      )}
+
+      {/* AI Market & Live News Trading Agent Workspace */}
+      {workspaceMode === 'AI_AGENT' && (
+        <div className="min-h-screen w-full max-w-full overflow-x-hidden flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 transition-colors duration-300">
+          <header className="sticky top-0 z-40 border-b border-black/10 dark:border-slate-800 bg-white/95 dark:bg-[#060b18]/95 backdrop-blur px-3 sm:px-4 lg:px-6 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-4">
+            <div className="flex items-center gap-2 sm:gap-3 shrink-0 min-w-0">
+              <SMCLogo size={32} showText={true} variant="header" />
+            </div>
+
+            <div className="hidden xl:flex items-center gap-2 overflow-x-auto no-scrollbar py-0.5">
+              {primaryTickers.slice(0, 4).map((key) => {
+                const q = quotes[key];
+                if (!q) return null;
+                const isUp = q.change >= 0;
+                return (
+                  <div
+                    key={key}
+                    className="flex items-center gap-2 px-2.5 py-1 rounded bg-slate-100/80 dark:bg-[#070c1d]/90 border border-black/5 dark:border-white/10 text-[11px] font-mono tracking-tight shrink-0"
+                  >
+                    <span className="font-bold text-slate-700 dark:text-slate-300">{q.name}</span>
+                    <span className={`font-black tabular-nums ${isUp ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      ₹{q.price.toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 2 })}
+                    </span>
+                    <span className={`text-[10px] font-bold tabular-nums ${isUp ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      {isUp ? '+' : ''}{q.changePercent.toFixed(2)}%
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 max-w-full min-w-0">
+              {renderModeSwitcher()}
+              <button
+                onClick={() => setDarkMode(!darkMode)}
+                className="p-2 rounded-lg bg-black/5 dark:bg-white/5 hover:bg-black/10 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 border border-black/5 dark:border-white/10 transition-all shrink-0"
+                title={darkMode ? 'Light Theme' : 'Dark Theme'}
+              >
+                {darkMode ? <Sun size={15} /> : <Moon size={15} />}
+              </button>
+            </div>
+          </header>
+
+          <main className="flex-1 min-w-0 overflow-y-auto px-3 py-4 sm:p-4 md:p-6 custom-scrollbar">
+            <MarketAiAgent darkMode={darkMode} />
           </main>
         </div>
       )}
