@@ -15,6 +15,16 @@ import {
   Volume2,
   VolumeX,
   AlertCircle,
+  ImagePlus,
+  Film,
+  X,
+  ShieldCheck,
+  ShieldAlert,
+  Wrench,
+  Ban,
+  ChevronDown,
+  ChevronUp,
+  Calculator,
 } from 'lucide-react';
 import { marked } from 'marked';
 import { speakHindiAlert, stopHindiSpeech, unlockMobileAudio } from '../services/mobileAlertService';
@@ -27,11 +37,105 @@ interface GroundingSource {
   uri: string;
 }
 
+interface AgentMediaAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  kind: 'image' | 'video';
+  previewUrl: string;
+  localObjectUrl?: string;
+}
+
+interface StrategyHealthStat {
+  strategyId: 'EMA921' | 'NR4';
+  strategyName: string;
+  totalClosed: number;
+  openCount: number;
+  wins: number;
+  slHits: number;
+  trailHits: number;
+  winRatePct: number;
+  slRatePct: number;
+  netPnlInr: number;
+  netPnlUsd: number;
+  avgR: number;
+  status: 'HEALTHY' | 'NEEDS_TUNING' | 'WEAK';
+  diagnosis: string;
+}
+
+interface SignalGuardVerdict {
+  id: string;
+  strategy: string;
+  symbol: string;
+  shortCode: string;
+  timeframe: string;
+  side: 'BUY' | 'SELL';
+  entry: number;
+  stopLoss: number;
+  target: number;
+  grossRR: number;
+  netRR: number;
+  verdict: 'PASS' | 'BLOCK';
+  reasons: string[];
+}
+
+interface StrategyAutoFix {
+  id: string;
+  title: string;
+  severity: 'HIGH' | 'MEDIUM' | 'LOW';
+  description: string;
+  alreadyApplied: boolean;
+}
+
+interface BlockedTradeRecord {
+  id: string;
+  time: string;
+  symbol: string;
+  shortCode: string;
+  strategy: string;
+  side: 'BUY' | 'SELL';
+  reasons: string[];
+  netRR?: number;
+}
+
+interface StrategyAuditReport {
+  generatedAtIst: string;
+  istPhase: string;
+  canOpenIndiaIntraday: boolean;
+  strictSkillGuardActive: boolean;
+  skillSource: string;
+  overallVerdict: 'STRONG' | 'CAUTION' | 'ACTION_NEEDED';
+  summaryBullets: string[];
+  strategyStats: StrategyHealthStat[];
+  signalVerdicts: SignalGuardVerdict[];
+  blockedHistory: BlockedTradeRecord[];
+  proposedFixes: StrategyAutoFix[];
+}
+
+interface IndianRiskGateResult {
+  verdict: 'PASS' | 'BLOCK';
+  segment: string;
+  side: 'BUY' | 'SELL';
+  entry: number;
+  stopLoss: number;
+  target: number;
+  quantity: number;
+  grossRR: number;
+  netRR: number;
+  taxBreakevenPrice: number;
+  chargesAtTarget: { totalCharges: number; stt: number; brokerage: number; gst: number };
+  istPhase: string;
+  blocks: string[];
+  warnings: string[];
+}
+
 interface AgentMessage {
   id: string;
   role: 'user' | 'model';
   text: string;
   timestamp: string;
+  attachments?: AgentMediaAttachment[];
   sources?: GroundingSource[];
   contextSummary?: {
     model?: string;
@@ -40,6 +144,9 @@ interface AgentMessage {
     openPositionsCount?: number;
     readySignalsCount?: number;
     rssHeadlinesCount?: number;
+    fiiDiiSynced?: boolean;
+    mediaAnalyzedCount?: number;
+    blockedCount?: number;
     marketStatus?: string;
     searchGrounded?: boolean;
     groundingNote?: string;
@@ -65,6 +172,59 @@ interface MarketPulseItem {
   priceText: string;
 }
 
+interface InstitutionalParticipantFno {
+  participant: 'FII' | 'DII' | 'Pro' | 'Client';
+  futIdxLong: number;
+  futIdxShort: number;
+  futIdxNet: number;
+  futIdxLongPct: number;
+  futIdxNetChange1D: number | null;
+  futStkNet: number;
+  futStkNetChange1D: number | null;
+  optIdxCallNet: number;
+  optIdxCallNetChange1D: number | null;
+  optIdxPutNet: number;
+  optIdxPutNetChange1D: number | null;
+}
+
+interface MoneycontrolIndexPulse {
+  name: string;
+  symbol: string;
+  price: number;
+  change: number;
+  changePercent: number;
+  high: number;
+  low: number;
+  wk52High: number;
+  wk52Low: number;
+  advances: number;
+  declines: number;
+  sma30: number;
+  sma50: number;
+  sma200: number;
+  m1ChangePct: number;
+  ytdPct: number;
+}
+
+interface InstitutionalDeskData {
+  fetchedAt: number;
+  cashDate: string | null;
+  cash: {
+    fii: { buyCr: number; sellCr: number; netCr: number } | null;
+    dii: { buyCr: number; sellCr: number; netCr: number } | null;
+  };
+  fnoDate: string | null;
+  fnoPrevDate: string | null;
+  fnoBias: 'BULLISH' | 'MILD_BULLISH' | 'HEDGED_NEUTRAL' | 'MILD_BEARISH' | 'BEARISH';
+  fnoSummaryText: string;
+  participants: InstitutionalParticipantFno[];
+  moneycontrol: {
+    nifty50: MoneycontrolIndexPulse | null;
+    bankNifty: MoneycontrolIndexPulse | null;
+  };
+  sourcesUsed: string[];
+}
+
 const AGENT_HISTORY_KEY = 'apex_market_ai_agent_history_v1';
 
 const MARKET_TABS: Array<{ id: FocusMarket; label: string }> = [
@@ -77,6 +237,18 @@ const MARKET_TABS: Array<{ id: FocusMarket; label: string }> = [
 ];
 
 const QUICK_PROMPTS: Array<{ label: string; focus?: FocusMarket; prompt: string }> = [
+  {
+    label: 'Strategy Audit & Fix Kamiyaan',
+    focus: 'ALL',
+    prompt:
+      'Meri sabhi running strategies (9-21 EMA Pullback/P3 aur NR4 Coil Breakout) ka win rate, SL hit rate aur kamiyaan read karke batao, kaunse galat signals/trades block hue hain, aur risk/cooldown ko thik karne ka exact action plan do.',
+  },
+  {
+    label: 'Galat Trades Block Check',
+    focus: 'INDIA',
+    prompt:
+      'Indian Day Trader Skill (2026 STT/GST Net R:R >= 1.5, 09:30-14:30 IST window, FII/DII Smart Money, Option Trap Check) ke hisab se abhi kaunse signals PASS aur kaunse BLOCK ho rahe hain? Seedha list batao.',
+  },
   {
     label: 'Aaj Ka Share Market + Nifty / BankNifty',
     focus: 'INDIA',
@@ -101,13 +273,13 @@ const QUICK_PROMPTS: Array<{ label: string; focus?: FocusMarket; prompt: string 
     prompt:
       'Gold (XAU), Silver (XAG), Bitcoin aur Solana ka latest news + chart structure dekhkar exact Entry Zone, Stop Loss aur Target levels batao.',
   },
-  {
-    label: 'High-Conviction Setup Finder',
-    focus: 'ALL',
-    prompt:
-      'Abhi ke live market price aur news ke hisab se Indian Share Market ya Global Futures me sabse clean high-probability setup kis me ban raha hai? Seedha Bias, Entry, SL aur Target 1:3 RR ke sath batao.',
-  },
 ];
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 function stripMarkdownForSpeech(raw: string): string {
   return raw
@@ -162,21 +334,193 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
 
   const [newsItems, setNewsItems] = useState<MarketNewsItem[]>([]);
   const [marketPulse, setMarketPulse] = useState<MarketPulseItem[]>([]);
+  const [institutionalDesk, setInstitutionalDesk] = useState<InstitutionalDeskData | null>(null);
   const [newsLoading, setNewsLoading] = useState<boolean>(false);
   const [newsCategory, setNewsCategory] = useState<FocusMarket>('ALL');
   const [mobileNewsOpen, setMobileNewsOpen] = useState<boolean>(false);
 
+  const [auditReport, setAuditReport] = useState<StrategyAuditReport | null>(null);
+  const [auditExpanded, setAuditExpanded] = useState<boolean>(true);
+  const [applyingFixId, setApplyingFixId] = useState<string | null>(null);
+  const [riskGateOpen, setRiskGateOpen] = useState<boolean>(false);
+  const [rgSymbol, setRgSymbol] = useState('NIFTY');
+  const [rgSegment, setRgSegment] = useState<'FNO_OPT' | 'FNO_FUT' | 'EQ_INTRADAY' | 'EQ_DELIVERY'>('FNO_OPT');
+  const [rgSide, setRgSide] = useState<'BUY' | 'SELL'>('BUY');
+  const [rgEntry, setRgEntry] = useState('150');
+  const [rgSl, setRgSl] = useState('130');
+  const [rgTarget, setRgTarget] = useState('195');
+  const [rgQty, setRgQty] = useState('75');
+  const [rgFnoBan, setRgFnoBan] = useState(false);
+  const [rgLoading, setRgLoading] = useState(false);
+  const [rgResult, setRgResult] = useState<IndianRiskGateResult | null>(null);
+
+  const [pendingMedia, setPendingMedia] = useState<AgentMediaAttachment[]>([]);
+  const [uploadingMedia, setUploadingMedia] = useState<boolean>(false);
+  const [isDraggingMedia, setIsDraggingMedia] = useState<boolean>(false);
+
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     try {
-      localStorage.setItem(AGENT_HISTORY_KEY, JSON.stringify(messages.slice(-30)));
+      const compact = messages.slice(-30).map((m) => ({
+        ...m,
+        attachments: m.attachments?.map((a) => ({
+          ...a,
+          localObjectUrl: undefined,
+        })),
+      }));
+      localStorage.setItem(AGENT_HISTORY_KEY, JSON.stringify(compact));
     } catch {}
   }, [messages]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isSending]);
+
+  const fetchAudit = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/agent/audit');
+      const json = await resp.json().catch(() => ({}));
+      if (resp.ok && json?.ok && json.audit) {
+        setAuditReport(json.audit as StrategyAuditReport);
+      }
+    } catch {}
+  }, []);
+
+  const applyStrategyFix = useCallback(async (fixId: string | 'ALL') => {
+    setApplyingFixId(fixId);
+    setErrorMsg(null);
+    try {
+      const resp = await fetch('/api/agent/apply-fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fixId === 'ALL' ? { applyAll: true } : { fixId }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || !json?.ok) {
+        throw new Error(json?.error || 'Could not apply strategy fix.');
+      }
+      if (json.audit) {
+        setAuditReport(json.audit as StrategyAuditReport);
+      } else {
+        await fetchAudit();
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Strategy fix failed.');
+    } finally {
+      setApplyingFixId(null);
+    }
+  }, [fetchAudit]);
+
+  const toggleStrictGuard = useCallback(async () => {
+    if (!auditReport) return;
+    setApplyingFixId('TOGGLE_GUARD');
+    try {
+      const resp = await fetch('/api/agent/apply-fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          patch: { strictSkillGuard: !auditReport.strictSkillGuardActive },
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (resp.ok && json?.ok && json.audit) {
+        setAuditReport(json.audit as StrategyAuditReport);
+      }
+    } catch {} finally {
+      setApplyingFixId(null);
+    }
+  }, [auditReport]);
+
+  const runRiskGateCheck = useCallback(async () => {
+    setRgLoading(true);
+    setErrorMsg(null);
+    try {
+      const resp = await fetch('/api/agent/risk-gate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: rgSymbol.trim().toUpperCase() || 'NIFTY',
+          segment: rgSegment,
+          side: rgSide,
+          entry: Number(rgEntry),
+          stopLoss: Number(rgSl),
+          target: Number(rgTarget),
+          quantity: Number(rgQty) || 75,
+          fnoBan: rgFnoBan,
+          enforceIstWindow: false,
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok || !json?.ok || !json.gate) {
+        throw new Error(json?.error || 'Risk Gate check failed.');
+      }
+      setRgResult(json.gate as IndianRiskGateResult);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Risk Gate validation failed.');
+    } finally {
+      setRgLoading(false);
+    }
+  }, [rgEntry, rgFnoBan, rgQty, rgSegment, rgSide, rgSl, rgSymbol, rgTarget]);
+
+  const speakAuditInHindi = useCallback(() => {
+    if (!auditReport) return;
+    unlockMobileAudio();
+    const passCount = auditReport.signalVerdicts.filter((v) => v.verdict === 'PASS').length;
+    const blkCount = auditReport.signalVerdicts.filter((v) => v.verdict === 'BLOCK').length;
+    const weakNames = auditReport.strategyStats
+      .filter((s) => s.status !== 'HEALTHY')
+      .map((s) => s.strategyName);
+    const msg =
+      `एआई स्ट्रेटजी ऑडिट रिपोर्ट। अभी स्ट्रेटजी स्टेटस ${auditReport.overallVerdict} है, ` +
+      `और स्किल गार्ड ${auditReport.strictSkillGuardActive ? 'चालू' : 'बंद'} है। ` +
+      `मौजूदा सिग्नल में ${passCount} पास और ${blkCount} गलत सिग्नल ब्लॉक किए गए हैं। ` +
+      (weakNames.length > 0
+        ? `सुधार के लिए ${weakNames.join(' और ')} पर ध्यान देने की जरूरत है।`
+        : 'सभी तीन मुख्य स्ट्रेटजी स्वस्थ और संतुलित हैं।');
+    speakHindiAlert(msg, { interrupt: true });
+  }, [auditReport]);
+
+  const uploadFilesToAgent = useCallback(async (files: FileList | File[]) => {
+    const arr = Array.from(files || []).slice(0, 4);
+    if (arr.length === 0) return;
+    setErrorMsg(null);
+    setUploadingMedia(true);
+    try {
+      for (const file of arr) {
+        if (file.size > 60 * 1024 * 1024) {
+          throw new Error(`"${file.name}" is larger than 60 MB upload limit.`);
+        }
+        const isImg = file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file.name);
+        const isVid = file.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|avi|m4v|3gp)$/i.test(file.name);
+        if (!isImg && !isVid) {
+          throw new Error(`"${file.name}" is not a supported image or video format.`);
+        }
+        const localObjectUrl = URL.createObjectURL(file);
+        const resp = await fetch('/api/agent/upload', {
+          method: 'POST',
+          headers: {
+            'Content-Type': file.type || (isVid ? 'video/mp4' : 'image/png'),
+            'X-Mime-Type': file.type || '',
+            'X-File-Name': encodeURIComponent(file.name),
+          },
+          body: file,
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok || !json?.ok || !json.attachment) {
+          URL.revokeObjectURL(localObjectUrl);
+          throw new Error(json?.error || `Upload failed for ${file.name} (${resp.status})`);
+        }
+        const att = json.attachment as AgentMediaAttachment;
+        setPendingMedia((prev) => [...prev.slice(-3), { ...att, localObjectUrl }]);
+      }
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Image/Video upload failed.');
+    } finally {
+      setUploadingMedia(false);
+    }
+  }, []);
 
   const fetchNews = useCallback(async (force = false, category: FocusMarket = newsCategory) => {
     setNewsLoading(true);
@@ -189,6 +533,16 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
       if (resp.ok && json?.ok) {
         if (Array.isArray(json.items)) setNewsItems(json.items);
         if (Array.isArray(json.marketPulse)) setMarketPulse(json.marketPulse);
+        if (json.institutionalDesk) {
+          setInstitutionalDesk(json.institutionalDesk as InstitutionalDeskData);
+        } else {
+          fetch(`/api/agent/fii-dii${force ? '?force=1' : ''}`)
+            .then((r) => r.json())
+            .then((d) => {
+              if (d?.ok) setInstitutionalDesk(d as InstitutionalDeskData);
+            })
+            .catch(() => {});
+        }
       }
     } catch {
       // Silently tolerate transient RSS failure; live market pulse & AI analysis remain available
@@ -199,12 +553,18 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
 
   useEffect(() => {
     void fetchNews(false, newsCategory);
-  }, [fetchNews, newsCategory]);
+    void fetchAudit();
+  }, [fetchNews, fetchAudit, newsCategory]);
 
   const sendMessage = useCallback(
     async (rawText: string, overrideFocus?: FocusMarket) => {
-      const text = rawText.trim();
-      if (!text || isSending) return;
+      const attachmentsToSend = [...pendingMedia];
+      const text =
+        rawText.trim() ||
+        (attachmentsToSend.length > 0
+          ? 'Is uploaded chart screenshot / trading video ko Indian Day Trader Skill ke hisab se check karo — Bias, Galtiyan, Entry, Stop Loss aur Target batao.'
+          : '');
+      if (!text || isSending || uploadingMedia) return;
 
       const activeFocus = overrideFocus ?? focusMarket;
       if (overrideFocus) setFocusMarket(overrideFocus);
@@ -215,6 +575,7 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
         role: 'user',
         text,
         timestamp: formatTimeIst(),
+        attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       };
 
       const historyPayload = messages
@@ -224,23 +585,76 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
 
       setMessages((prev) => [...prev, userMsg]);
       setInput('');
+      setPendingMedia([]);
       setIsSending(true);
 
       try {
-        const resp = await fetch('/api/agent/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: text,
-            history: historyPayload,
-            focusMarket: activeFocus,
-            includeNews: true,
-            language,
-          }),
-        });
-        const json = await resp.json().catch(() => ({}));
-        if (!resp.ok || !json?.ok) {
-          throw new Error(json?.error || `AI Agent request failed (${resp.status})`);
+        const callAgent = async () => {
+          const resp = await fetch('/api/agent/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              message: text,
+              history: historyPayload,
+              focusMarket: activeFocus,
+              includeNews: true,
+              language,
+              attachments: attachmentsToSend.map((a) => ({
+                id: a.id,
+                name: a.name,
+                mimeType: a.mimeType,
+              })),
+            }),
+          });
+          const rawBody = await resp.text();
+          let parsed: Record<string, unknown> = {};
+          let isJson = false;
+          if (rawBody.trim()) {
+            try {
+              parsed = JSON.parse(rawBody) as Record<string, unknown>;
+              isJson = true;
+            } catch {
+              isJson = false;
+            }
+          }
+          return { resp, rawBody, parsed, isJson };
+        };
+
+        let result = await callAgent();
+        if (
+          result.resp.status === 503 ||
+          (!result.isJson && result.resp.status === 200)
+        ) {
+          await new Promise((r) => setTimeout(r, 1100));
+          result = await callAgent();
+        }
+
+        if (!result.isJson) {
+          const looksHtml = /<!doctype|<html/i.test(result.rawBody);
+          throw new Error(
+            looksHtml
+              ? `Server returned an HTML page instead of JSON (HTTP ${result.resp.status}). Please refresh or re-open the live dev URL.`
+              : `Unexpected non-JSON response from AI Agent (HTTP ${result.resp.status}).`
+          );
+        }
+
+        const json = result.parsed as {
+          ok?: boolean;
+          error?: string;
+          reply?: string;
+          sources?: GroundingSource[];
+          audit?: StrategyAuditReport;
+          contextSummary?: AgentMessage['contextSummary'];
+        };
+
+        if (!result.resp.ok || !json?.ok) {
+          throw new Error(json?.error || `AI Agent request failed (${result.resp.status})`);
+        }
+
+        if (json.audit) {
+          setAuditReport(json.audit);
+        } else {
+          void fetchAudit();
         }
 
         const replyText = String(json.reply || '').trim() || 'No response received from agent.';
@@ -265,7 +679,7 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
         setIsSending(false);
       }
     },
-    [autoSpeak, focusMarket, isSending, language, messages]
+    [autoSpeak, fetchAudit, focusMarket, isSending, language, messages, pendingMedia, uploadingMedia]
   );
 
   const handleCopy = (id: string, text: string) => {
@@ -280,7 +694,11 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
     setMessages([buildWelcomeMessage()]);
   };
 
-  const renderedNews = useMemo(() => newsItems.slice(0, 24), [newsItems]);
+  const renderedNews = useMemo(() => newsItems.slice(0, 32), [newsItems]);
+  const fiiFno = useMemo(
+    () => institutionalDesk?.participants?.find((p) => p.participant === 'FII') ?? null,
+    [institutionalDesk]
+  );
 
   return (
     <div className="max-w-[1680px] mx-auto space-y-4">
@@ -293,14 +711,14 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white tracking-tight">
-                AI Market &amp; Trading Analyst Agent
+                AI Market, Strategy Auditor &amp; Media Analyst
               </h1>
               <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30">
-                LIVE NEWS + WEB SEARCH
+                INDIAN DAY TRADER SKILL + VISION/VIDEO
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Indian Share Market (NSE/BSE &amp; F&amp;O), Global Futures, Commodities, Forex &amp; Crypto — seedha, bebaak aur real-time news-based trading analysis.
+              Strategy Audit + Bad-Trade Blocker, 2026 Tax Net-RR Gate, FII/DII + Moneycontrol/Yahoo Data &amp; Chart Image/Video Analyzer.
             </p>
           </div>
         </div>
@@ -397,10 +815,356 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
         ))}
       </div>
 
+      {/* Strategy Guardian & Indian Day Trader Skill Deck */}
+      {auditReport && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 shadow-sm overflow-hidden">
+          <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-slate-50/80 dark:bg-slate-900/50 border-b border-slate-200 dark:border-slate-800">
+            <div className="flex flex-wrap items-center gap-2">
+              {auditReport.strictSkillGuardActive ? (
+                <ShieldCheck size={16} className="text-emerald-500" />
+              ) : (
+                <ShieldAlert size={16} className="text-amber-500" />
+              )}
+              <span className="text-xs font-bold text-slate-900 dark:text-white">
+                AI Strategy Guardian &amp; Trade Blocker
+              </span>
+              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30">
+                {auditReport.istPhase}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${
+                  auditReport.overallVerdict === 'STRONG'
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : auditReport.overallVerdict === 'CAUTION'
+                    ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                    : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {auditReport.overallVerdict} · {auditReport.signalVerdicts.filter((v) => v.verdict === 'PASS').length} PASS / {auditReport.signalVerdicts.filter((v) => v.verdict === 'BLOCK').length} BLOCKED
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {auditReport.proposedFixes.some((f) => !f.alreadyApplied) && (
+                <button
+                  type="button"
+                  disabled={applyingFixId !== null}
+                  onClick={() => void applyStrategyFix('ALL')}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center gap-1 disabled:opacity-50"
+                >
+                  <Wrench size={12} />
+                  <span>{applyingFixId === 'ALL' ? 'Applying...' : 'Auto-Fix All Weaknesses'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={applyingFixId !== null}
+                onClick={() => void toggleStrictGuard()}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                  auditReport.strictSkillGuardActive
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                }`}
+                title="Toggle Indian Day Trader Bad-Trade Blocker"
+              >
+                {auditReport.strictSkillGuardActive ? 'Skill Guard ON' : 'Skill Guard OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRiskGateOpen((v) => !v)}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border flex items-center gap-1 transition-colors ${
+                  riskGateOpen
+                    ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <Calculator size={12} />
+                <span>2026 Tax Gate</span>
+              </button>
+              <button
+                type="button"
+                onClick={speakAuditInHindi}
+                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 flex items-center gap-1"
+                title="हिंदी में स्ट्रेटजी ऑडिट सुनें"
+              >
+                <Volume2 size={12} />
+                <span>सुनें</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void fetchAudit()}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white"
+                title="Refresh Strategy Audit"
+              >
+                <RefreshCw size={12} />
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuditExpanded((v) => !v)}
+                className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1"
+              >
+                <span>{auditExpanded ? 'Hide' : 'Details'}</span>
+                {auditExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              </button>
+            </div>
+          </div>
+
+          {riskGateOpen && (
+            <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 bg-indigo-50/40 dark:bg-indigo-950/15 space-y-2.5">
+              <div className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 flex items-center justify-between gap-2">
+                <span>2026 Indian Risk Gate &amp; Tax-Adjusted Net R:R Checker (NSE / BSE)</span>
+                <span className="font-mono text-[10px] text-slate-500">Min Net R:R &ge; 1.50</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
+                <input
+                  value={rgSymbol}
+                  onChange={(e) => setRgSymbol(e.target.value)}
+                  placeholder="Symbol"
+                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+                <select
+                  value={rgSegment}
+                  onChange={(e) => setRgSegment(e.target.value as typeof rgSegment)}
+                  className="px-2 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                >
+                  <option value="FNO_OPT">F&amp;O Option</option>
+                  <option value="FNO_FUT">F&amp;O Futures</option>
+                  <option value="EQ_INTRADAY">Eq Intraday</option>
+                  <option value="EQ_DELIVERY">Eq Delivery</option>
+                </select>
+                <select
+                  value={rgSide}
+                  onChange={(e) => setRgSide(e.target.value as 'BUY' | 'SELL')}
+                  className="px-2 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                >
+                  <option value="BUY">BUY</option>
+                  <option value="SELL">SELL</option>
+                </select>
+                <input
+                  type="number"
+                  step="0.05"
+                  value={rgEntry}
+                  onChange={(e) => setRgEntry(e.target.value)}
+                  placeholder="Entry"
+                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+                <input
+                  type="number"
+                  step="0.05"
+                  value={rgSl}
+                  onChange={(e) => setRgSl(e.target.value)}
+                  placeholder="Stop Loss"
+                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+                <input
+                  type="number"
+                  step="0.05"
+                  value={rgTarget}
+                  onChange={(e) => setRgTarget(e.target.value)}
+                  placeholder="Target"
+                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+                <input
+                  type="number"
+                  value={rgQty}
+                  onChange={(e) => setRgQty(e.target.value)}
+                  placeholder="Qty"
+                  className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={rgLoading}
+                  onClick={() => void runRiskGateCheck()}
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold disabled:opacity-50"
+                >
+                  {rgLoading ? '...' : 'Check Gate'}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rgFnoBan}
+                    onChange={(e) => setRgFnoBan(e.target.checked)}
+                    className="rounded"
+                  />
+                  <span>In F&amp;O Ban List (&gt;95% MWPL)</span>
+                </label>
+                {rgResult && (
+                  <div className="flex flex-wrap items-center gap-3 font-mono">
+                    <span
+                      className={`px-2 py-0.5 rounded font-bold ${
+                        rgResult.verdict === 'PASS'
+                          ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                          : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                      }`}
+                    >
+                      {rgResult.verdict}
+                    </span>
+                    <span>Gross RR: {rgResult.grossRR}</span>
+                    <span>Net RR: {rgResult.netRR}</span>
+                    <span>Breakeven: ₹{rgResult.taxBreakevenPrice}</span>
+                    <span>Charges: ₹{rgResult.chargesAtTarget.totalCharges} (STT ₹{rgResult.chargesAtTarget.stt})</span>
+                    {rgResult.blocks.length > 0 && (
+                      <span className="text-rose-600 dark:text-rose-400 font-sans font-semibold">
+                        Block: {rgResult.blocks.join(' · ')}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {auditExpanded && (
+            <div className="p-3.5 space-y-3">
+              {/* 2 Lean Strategy Health Cards */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {auditReport.strategyStats.map((st) => (
+                  <div
+                    key={st.strategyId}
+                    className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {st.strategyName}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold shrink-0 ${
+                          st.status === 'HEALTHY'
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                            : st.status === 'NEEDS_TUNING'
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                            : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {st.status}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span>Win: {st.winRatePct}%</span>
+                      <span>SL: {st.slRatePct}%</span>
+                      <span>AvgR: {st.avgR}R</span>
+                      <span>Open: {st.openCount}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                      {st.diagnosis}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Pending Fixes + Recently Blocked Bad Trades */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                {auditReport.proposedFixes.some((f) => !f.alreadyApplied) && (
+                  <div className="p-2.5 rounded-lg border border-amber-500/30 bg-amber-500/5 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                      <Wrench size={11} />
+                      <span>Recommended Strategy Fixes (1-Click Apply)</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {auditReport.proposedFixes
+                        .filter((f) => !f.alreadyApplied)
+                        .map((f) => (
+                          <div key={f.id} className="flex items-start justify-between gap-2 text-[11px]">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-800 dark:text-slate-100">{f.title}</div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400">{f.description}</div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={applyingFixId !== null}
+                              onClick={() => void applyStrategyFix(f.id)}
+                              className="px-2 py-1 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-semibold shrink-0 disabled:opacity-50"
+                            >
+                              {applyingFixId === f.id ? '...' : 'Apply'}
+                            </button>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                )}
+
+                {auditReport.blockedHistory.length > 0 && (
+                  <div className="p-2.5 rounded-lg border border-rose-500/30 bg-rose-500/5 space-y-1.5">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-rose-600 dark:text-rose-400 flex items-center gap-1">
+                      <Ban size={11} />
+                      <span>Wrong Trades Automatically Blocked ({auditReport.blockedHistory.length})</span>
+                    </div>
+                    <div className="space-y-1 max-h-24 overflow-y-auto custom-scrollbar">
+                      {auditReport.blockedHistory.slice(0, 6).map((b) => (
+                        <div key={b.id} className="text-[10px] font-mono text-slate-700 dark:text-slate-300">
+                          <span className="text-rose-500 font-bold">[{b.time}] {b.side} {b.shortCode}</span>{' '}
+                          <span className="text-slate-500">({b.strategy})</span>: {b.reasons.join(' · ')}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Active Signal PASS / BLOCK Verdicts */}
+              {auditReport.signalVerdicts.length > 0 && (
+                <div className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-900/30 space-y-1.5">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Active Signal Guard Verdicts (PASS vs BLOCKED by Skill Rules)
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-32 overflow-y-auto custom-scrollbar">
+                    {auditReport.signalVerdicts.slice(0, 10).map((sv) => (
+                      <div
+                        key={sv.id}
+                        className="px-2.5 py-1.5 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex items-start justify-between gap-2 text-[10px] font-mono"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {sv.side} {sv.shortCode} ({sv.timeframe}) · {sv.strategy}
+                          </div>
+                          <div className="text-slate-500 truncate">
+                            Entry {sv.entry} | SL {sv.stopLoss} | NetRR {sv.netRR}
+                            {sv.reasons.length > 0 ? ` · ${sv.reasons[0]}` : ''}
+                          </div>
+                        </div>
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-bold shrink-0 ${
+                            sv.verdict === 'PASS'
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              : 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {sv.verdict}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Two-Column Arena: AI Chat Left + Live Multi-Market News Wire Right */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
         {/* Chat Column */}
-        <section className="xl:col-span-8 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex flex-col h-[calc(100vh-290px)] min-h-[540px] shadow-sm overflow-hidden">
+        <section
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingMedia(true);
+          }}
+          onDragLeave={() => setIsDraggingMedia(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingMedia(false);
+            if (e.dataTransfer?.files?.length) {
+              void uploadFilesToAgent(e.dataTransfer.files);
+            }
+          }}
+          className={`xl:col-span-8 rounded-xl border bg-white dark:bg-slate-950 flex flex-col h-[calc(100vh-290px)] min-h-[540px] shadow-sm overflow-hidden transition-colors ${
+            isDraggingMedia
+              ? 'border-indigo-500 ring-2 ring-indigo-500/30'
+              : 'border-slate-200 dark:border-slate-800'
+          }`}
+        >
           {/* Quick One-Tap Prompts */}
           <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 flex items-center gap-2 overflow-x-auto no-scrollbar">
             {QUICK_PROMPTS.map((qp) => (
@@ -472,7 +1236,30 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
                     )}
 
                     {isUser ? (
-                      <div className="whitespace-pre-wrap font-medium">{msg.text}</div>
+                      <div className="space-y-2">
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {msg.attachments.map((att) =>
+                              att.kind === 'video' ? (
+                                <video
+                                  key={att.id}
+                                  src={att.localObjectUrl || att.previewUrl}
+                                  controls
+                                  className="max-w-[260px] max-h-[160px] rounded-lg border border-white/25 bg-black"
+                                />
+                              ) : (
+                                <img
+                                  key={att.id}
+                                  src={att.localObjectUrl || att.previewUrl}
+                                  alt={att.name}
+                                  className="max-w-[240px] max-h-[170px] rounded-lg border border-white/25 object-cover bg-slate-900"
+                                />
+                              )
+                            )}
+                          </div>
+                        )}
+                        <div className="whitespace-pre-wrap font-medium">{msg.text}</div>
+                      </div>
                     ) : (
                       <div
                         className="prose prose-sm dark:prose-invert max-w-none leading-relaxed prose-headings:mt-2 prose-headings:mb-1 prose-p:my-1.5 prose-ul:my-1.5 prose-li:my-0.5 prose-table:text-xs"
@@ -510,8 +1297,10 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
                           Live Synced: {msg.contextSummary.indiaLiveCount ?? 0} India ·{' '}
                           {msg.contextSummary.globalLiveCount ?? 0} Global ·{' '}
                           {msg.contextSummary.openPositionsCount ?? 0} Open Trades ·{' '}
-                          {msg.contextSummary.rssHeadlinesCount ?? 0} RSS Headlines
-                          {msg.contextSummary.searchGrounded ? ' · Web Search Grounded' : ''}
+                          {msg.contextSummary.rssHeadlinesCount ?? 0} Headlines
+                          {msg.contextSummary.fiiDiiSynced ? ' · FII/DII F&O' : ''}
+                          {msg.contextSummary.mediaAnalyzedCount ? ` · ${msg.contextSummary.mediaAnalyzedCount} Media` : ''}
+                          {msg.contextSummary.searchGrounded ? ' · Web Search' : ''}
                         </div>
                         {msg.contextSummary.groundingNote && (
                           <div className="text-amber-500/80">{msg.contextSummary.groundingNote}</div>
@@ -526,7 +1315,7 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
             {isSending && (
               <div className="flex items-center gap-2.5 px-3 py-2 text-xs text-indigo-600 dark:text-indigo-400 font-medium">
                 <Loader2 size={16} className="animate-spin" />
-                <span>Live Market Data, Open Positions aur Breaking News scan ho rahi hai...</span>
+                <span>Live Market Data, Strategy Audit, Uploaded Media aur Breaking News scan ho rahi hai...</span>
               </div>
             )}
 
@@ -540,6 +1329,58 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
             <div ref={chatEndRef} />
           </div>
 
+          {/* Pending Image / Video Preview Bar */}
+          {(pendingMedia.length > 0 || uploadingMedia) && (
+            <div className="px-3 sm:px-4 pt-2.5 pb-1 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 flex flex-wrap items-center gap-2.5">
+              {pendingMedia.map((att) => (
+                <div
+                  key={att.id}
+                  className="relative group rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 p-1 flex items-center gap-2 pr-7"
+                >
+                  {att.kind === 'video' ? (
+                    <video
+                      src={att.localObjectUrl || att.previewUrl}
+                      muted
+                      className="w-12 h-10 rounded object-cover bg-black shrink-0"
+                    />
+                  ) : (
+                    <img
+                      src={att.localObjectUrl || att.previewUrl}
+                      alt={att.name}
+                      className="w-12 h-10 rounded object-cover bg-slate-900 shrink-0"
+                    />
+                  )}
+                  <div className="min-w-0 max-w-[140px]">
+                    <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-100 truncate flex items-center gap-1">
+                      {att.kind === 'video' && <Film size={11} className="text-indigo-500 shrink-0" />}
+                      <span className="truncate">{att.name}</span>
+                    </div>
+                    <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                      {formatBytes(att.sizeBytes)} · Uploaded
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (att.localObjectUrl) URL.revokeObjectURL(att.localObjectUrl);
+                      setPendingMedia((prev) => prev.filter((x) => x.id !== att.id));
+                    }}
+                    className="absolute top-1 right-1 p-0.5 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-rose-500 hover:text-white transition-colors"
+                    title="Remove file"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ))}
+              {uploadingMedia && (
+                <div className="flex items-center gap-1.5 text-xs text-indigo-600 dark:text-indigo-400 font-medium px-2 py-1">
+                  <Loader2 size={14} className="animate-spin" />
+                  <span>Uploading image/video to AI...</span>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Input Composer */}
           <form
             onSubmit={(e) => {
@@ -548,17 +1389,47 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
             }}
             className="p-3 sm:p-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50"
           >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*,video/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  void uploadFilesToAgent(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={isSending || uploadingMedia}
+                onClick={() => fileInputRef.current?.click()}
+                className="px-3 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-400 text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 transition-colors shrink-0"
+                title="Upload Chart Images or Trading Videos (Max 60 MB)"
+              >
+                <ImagePlus size={16} />
+                <span className="hidden md:inline">Image / Video</span>
+              </button>
               <input
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Share market, Nifty/BankNifty, koi stock, Gold/Crypto ya latest news ke baare me kuch bhi puchiye..."
+                onPaste={(e) => {
+                  const files = e.clipboardData?.files;
+                  if (files && files.length > 0) {
+                    e.preventDefault();
+                    void uploadFilesToAgent(files);
+                  }
+                }}
+                placeholder="Strategy check, trade block reason, news puchiye ya chart image/video upload karein..."
                 className="flex-1 px-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-indigo-500"
               />
               <button
                 type="submit"
-                disabled={!input.trim() || isSending}
+                disabled={(!input.trim() && pendingMedia.length === 0) || isSending || uploadingMedia}
                 className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold flex items-center gap-1.5 disabled:opacity-40 transition-colors shrink-0"
               >
                 <Send size={15} />
@@ -598,6 +1469,125 @@ export const MarketAiAgent: React.FC<{ darkMode?: boolean }> = () => {
           </div>
 
           <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70 custom-scrollbar">
+            {/* Institutional FII/DII Cash & F&O (NSE/Sensibull) + Moneycontrol Nifty Breadth */}
+            {institutionalDesk && (institutionalDesk.cash?.fii || fiiFno || institutionalDesk.moneycontrol?.nifty50) && (
+              <div className="p-3.5 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                    FII/DII Cash &amp; F&amp;O OI (NSE / Sensibull)
+                  </div>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold ${
+                      institutionalDesk.fnoBias.includes('BULLISH')
+                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                        : institutionalDesk.fnoBias.includes('BEARISH')
+                        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {institutionalDesk.fnoBias.replace('_', ' ')}
+                  </span>
+                </div>
+
+                {(institutionalDesk.cash?.fii || institutionalDesk.cash?.dii) && (
+                  <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                    <div className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                      <div className="text-[10px] text-slate-400 font-mono">
+                        FII Cash ({institutionalDesk.cashDate || 'Latest'})
+                      </div>
+                      <div
+                        className={`font-mono font-bold ${
+                          (institutionalDesk.cash.fii?.netCr ?? 0) >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {(institutionalDesk.cash.fii?.netCr ?? 0) >= 0 ? '+' : ''}
+                        ₹{institutionalDesk.cash.fii?.netCr ?? 0} Cr
+                      </div>
+                    </div>
+                    <div className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                      <div className="text-[10px] text-slate-400 font-mono">
+                        DII Cash ({institutionalDesk.cashDate || 'Latest'})
+                      </div>
+                      <div
+                        className={`font-mono font-bold ${
+                          (institutionalDesk.cash.dii?.netCr ?? 0) >= 0
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {(institutionalDesk.cash.dii?.netCr ?? 0) >= 0 ? '+' : ''}
+                        ₹{institutionalDesk.cash.dii?.netCr ?? 0} Cr
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {fiiFno && (
+                  <div className="px-2.5 py-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1 text-[11px]">
+                    <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
+                      <span>FII F&amp;O ({institutionalDesk.fnoDate || 'Latest'})</span>
+                      <span className="font-bold text-slate-700 dark:text-slate-200">
+                        {fiiFno.futIdxLongPct}% Long
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 font-mono text-[10px]">
+                      <div>
+                        <div className="text-slate-400">Idx Fut</div>
+                        <div className={fiiFno.futIdxNet >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-rose-600 dark:text-rose-400 font-bold'}>
+                          {fiiFno.futIdxNet >= 0 ? '+' : ''}{fiiFno.futIdxNet.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-400">Call Net</div>
+                        <div className={fiiFno.optIdxCallNet >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-rose-600 dark:text-rose-400 font-bold'}>
+                          {fiiFno.optIdxCallNet >= 0 ? '+' : ''}{fiiFno.optIdxCallNet.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-400">Put Net</div>
+                        <div className={fiiFno.optIdxPutNet >= 0 ? 'text-emerald-600 dark:text-emerald-400 font-bold' : 'text-rose-600 dark:text-rose-400 font-bold'}>
+                          {fiiFno.optIdxPutNet >= 0 ? '+' : ''}{fiiFno.optIdxPutNet.toLocaleString('en-IN')}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {institutionalDesk.moneycontrol?.nifty50 && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[10px] font-mono">
+                    <div>
+                      <span className="font-bold text-slate-800 dark:text-slate-100">
+                        Nifty {institutionalDesk.moneycontrol.nifty50.price}
+                      </span>{' '}
+                      <span className={institutionalDesk.moneycontrol.nifty50.changePercent >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+                        ({institutionalDesk.moneycontrol.nifty50.changePercent >= 0 ? '+' : ''}{institutionalDesk.moneycontrol.nifty50.changePercent}%)
+                      </span>
+                    </div>
+                    <div className="text-slate-500 dark:text-slate-400">
+                      MC Breadth: <span className="text-emerald-600 dark:text-emerald-400 font-bold">{institutionalDesk.moneycontrol.nifty50.advances}A</span> / <span className="text-rose-600 dark:text-rose-400 font-bold">{institutionalDesk.moneycontrol.nifty50.declines}D</span>
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={isSending}
+                  onClick={() =>
+                    sendMessage(
+                      'FII/DII Cash + F&O Participant OI (Sensibull/NSE data), Nifty/BankNifty Moneycontrol breadth, aur Moneycontrol/Investing.com/Yahoo Finance ki latest news padhkar kal/aaj ke liye exact Nifty & BankNifty Call/Put plan batao.',
+                      'INDIA'
+                    )
+                  }
+                  className="w-full py-1.5 px-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40 transition-colors"
+                >
+                  <Sparkles size={12} />
+                  <span>Decode Smart Money &amp; Nifty Plan</span>
+                </button>
+              </div>
+            )}
+
             {/* Live Market Movers Pulse (Real-Time India + Global Ticks) */}
             {marketPulse.length > 0 && (
               <div className="p-3.5 bg-slate-50/60 dark:bg-slate-900/30 space-y-2">

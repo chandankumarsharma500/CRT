@@ -41,9 +41,7 @@ import {
 import {
   formatAssetPrice,
   FusionPaperTrade,
-  FusionScannerResult,
   getCorrelationGroup,
-  GLOBAL_11_SYMBOL_SET,
   isCryptoBetaSymbol,
   roundToTick,
   TrailingStage,
@@ -54,8 +52,6 @@ import {
   INDIA_CRT_CORE_UNIVERSE,
   MonthlyDailyCRTResult,
 } from '../services/scanner5Service';
-import type { KathyLienSignal } from '../services/kathyLienSmaEngine';
-import type { Ema950Signal } from '../services/ema950Engine';
 import type { Ema921Signal } from '../services/ema921Engine';
 import type { Nr4Signal } from '../services/nr4BreakoutEngine';
 import {
@@ -89,7 +85,7 @@ interface UnifiedCommandCenterProps {
 }
 
 type DeskLayoutMode = 'RADAR' | 'SPLIT_3';
-type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'EMA_9_21' | 'NR4_BREAKOUT';
+type TerminalSourceFilter = 'ALL' | 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'EMA_9_21' | 'NR4_BREAKOUT';
 type DirectionFilter = 'ALL' | 'BULLISH' | 'BEARISH';
 
 interface LocalIndiaAlgoOrder {
@@ -163,15 +159,9 @@ function readCleanIndiaAlgoOrders(): LocalIndiaAlgoOrder[] {
   });
 }
 
-interface SnapshotPayload {
-  updatedAt: number;
-  scannedAt: string;
-  rows: FusionScannerResult[];
-}
-
 interface UnifiedSignalRow {
   id: string;
-  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'ALGOS_5' | 'KATHY_LIEN' | 'EMA_9_50' | 'EMA_9_21' | 'NR4_BREAKOUT';
+  source: 'INDIA_TERMINAL' | 'GLOBAL_INTEL' | 'EMA_9_21' | 'NR4_BREAKOUT';
   sourceLabel: string;
   symbol: string;
   displayName: string;
@@ -332,7 +322,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     const saved = localStorage.getItem('apex_unified_layout_v1');
     return saved === 'SPLIT_3' ? 'SPLIT_3' : 'RADAR';
   });
-  const [focusedPane, setFocusedPane] = useState<'NONE' | 'INDIA' | 'GLOBAL' | 'ALGOS5'>('NONE');
+  const [focusedPane, setFocusedPane] = useState<'NONE' | 'INDIA' | 'GLOBAL'>('NONE');
   const [sourceFilter, setSourceFilter] = useState<TerminalSourceFilter>('ALL');
   const [dirFilter, setDirFilter] = useState<DirectionFilter>('ALL');
   const [readyOnly, setReadyOnly] = useState<boolean>(false);
@@ -356,23 +346,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   const [indiaCrtLoading, setIndiaCrtLoading] = useState<boolean>(false);
   const [indiaCrtSyncedAt, setIndiaCrtSyncedAt] = useState<string>('--');
 
-  // Algos 5.0 Live Snapshots (both India & Global 11)
-  const [csifIndiaSnap, setCsifIndiaSnap] = useState<SnapshotPayload | null>(() =>
-    readJsonStorage<SnapshotPayload | null>('csif_fusion_india_snapshot_v1', null)
-  );
-  const [csifGlobalSnap, setCsifGlobalSnap] = useState<SnapshotPayload | null>(() =>
-    readJsonStorage<SnapshotPayload | null>('csif_fusion_global_snapshot_v1', null)
-  );
-
-  // Paper & Live Trade Books from all 3 engines
+  // Paper & Live Trade Books (India Algo Bots, Global Intel, 24/7 Server Daemon)
   const [indiaOrders, setIndiaOrders] = useState<LocalIndiaAlgoOrder[]>(() =>
     readCleanIndiaAlgoOrders()
   );
   const [globalPaperTrades, setGlobalPaperTrades] = useState<GlobalPaperTrade[]>(() =>
     readJsonStorage<GlobalPaperTrade[]>('apex_global_paper_trades_v1', [])
-  );
-  const [csifPaperTrades, setCsifPaperTrades] = useState<FusionPaperTrade[]>(() =>
-    readJsonStorage<FusionPaperTrade[]>('csif_fusion_paper_v1', [])
   );
   const [globalAlerts, setGlobalAlerts] = useState<GlobalAlertEvent[]>(() =>
     readJsonStorage<GlobalAlertEvent[]>('apex_global_alerts_log_v1', [])
@@ -384,8 +363,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     globalActiveSetups?: number;
     cycleCount?: number;
     globalTrades: FusionPaperTrade[];
-    kathyLienSignals?: KathyLienSignal[];
-    ema950Signals?: Ema950Signal[];
     ema921Signals?: Ema921Signal[];
     nr4Signals?: Nr4Signal[];
     recentAlertEvents?: Array<{
@@ -466,7 +443,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       recordedAt: string;
     }>;
     globalLastRunAt?: string | null;
-  }>({ globalTrades: [], kathyLienSignals: [], ema950Signals: [], ema921Signals: [], nr4Signals: [], recentAlertEvents: [], positions: [] });
+  }>({ globalTrades: [], ema921Signals: [], nr4Signals: [], recentAlertEvents: [], positions: [] });
 
   // Mobile Trade Alerts & Strategy Playbook Modal State
   const [alertModalOpen, setAlertModalOpen] = useState<boolean>(false);
@@ -539,8 +516,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         globalActiveSetups: Number(d.globalActiveSetups ?? 0),
         cycleCount: Number(d.cycleCount ?? 0),
         globalTrades: Array.isArray(d.globalTrades) ? d.globalTrades : [],
-        kathyLienSignals: Array.isArray(d.kathyLienSignals) ? d.kathyLienSignals : [],
-        ema950Signals: Array.isArray(d.ema950Signals) ? d.ema950Signals : [],
         ema921Signals: Array.isArray(d.ema921Signals) ? d.ema921Signals : [],
         nr4Signals: Array.isArray(d.nr4Signals) ? d.nr4Signals : [],
         recentAlertEvents: Array.isArray(d.recentAlertEvents) ? d.recentAlertEvents : [],
@@ -575,8 +550,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                 globalActiveSetups: Number(nextState.globalActiveSetups ?? 0),
                 cycleCount: Number(nextState.cycleCount ?? 0),
                 globalTrades: nextState.globalTrades,
-                kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
-                ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
                 ema921Signals: Array.isArray(nextState.ema921Signals) ? nextState.ema921Signals : [],
                 nr4Signals: Array.isArray(nextState.nr4Signals) ? nextState.nr4Signals : [],
                 recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
@@ -612,8 +585,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             globalActiveSetups: Number(nextState.globalActiveSetups ?? 0),
             cycleCount: Number(nextState.cycleCount ?? 0),
             globalTrades: nextState.globalTrades,
-            kathyLienSignals: Array.isArray(nextState.kathyLienSignals) ? nextState.kathyLienSignals : [],
-            ema950Signals: Array.isArray(nextState.ema950Signals) ? nextState.ema950Signals : [],
             ema921Signals: Array.isArray(nextState.ema921Signals) ? nextState.ema921Signals : [],
             nr4Signals: Array.isArray(nextState.nr4Signals) ? nextState.nr4Signals : [],
             recentAlertEvents: Array.isArray(nextState.recentAlertEvents) ? nextState.recentAlertEvents : prev.recentAlertEvents,
@@ -630,11 +601,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   }, [daemonScanning]);
 
   const syncLocalSnapshots = useCallback(() => {
-    setCsifIndiaSnap(readJsonStorage<SnapshotPayload | null>('csif_fusion_india_snapshot_v1', null));
-    setCsifGlobalSnap(readJsonStorage<SnapshotPayload | null>('csif_fusion_global_snapshot_v1', null));
     setIndiaOrders(readCleanIndiaAlgoOrders());
     setGlobalPaperTrades(readJsonStorage<GlobalPaperTrade[]>('apex_global_paper_trades_v1', []));
-    setCsifPaperTrades(readJsonStorage<FusionPaperTrade[]>('csif_fusion_paper_v1', []));
     setGlobalAlerts(readJsonStorage<GlobalAlertEvent[]>('apex_global_alerts_log_v1', []));
   }, []);
 
@@ -642,8 +610,12 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     fetchDaemonState();
     window.addEventListener('csif-fusion-snapshot-updated', syncLocalSnapshots);
     window.addEventListener('storage', syncLocalSnapshots);
-    const localTimer = window.setInterval(syncLocalSnapshots, 2000);
-    const daemonTimer = window.setInterval(fetchDaemonState, 4000);
+    const localTimer = window.setInterval(syncLocalSnapshots, 6000);
+    const daemonTimer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchDaemonState();
+      }
+    }, 8000);
     return () => {
       window.removeEventListener('csif-fusion-snapshot-updated', syncLocalSnapshots);
       window.removeEventListener('storage', syncLocalSnapshots);
@@ -693,7 +665,11 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   useEffect(() => {
     fetchGlobalFeed(false);
     fetchIndiaCoreCrt();
-    const id = window.setInterval(() => fetchGlobalFeed(false), 15000);
+    const id = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        fetchGlobalFeed(false);
+      }
+    }, 25000);
     return () => window.clearInterval(id);
   }, [fetchGlobalFeed, fetchIndiaCoreCrt]);
 
@@ -903,15 +879,11 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     }
   }, [globalScan]);
 
-  // Trigger background CSIF scan on Scanner5Mode (which owns csif_fusion_paper_v1 across all timeframes) & keep server daemon synced
+  // Sync server daemon state on mount
   useEffect(() => {
     const t = window.setTimeout(() => {
-      const existing = readJsonStorage<SnapshotPayload | null>('csif_fusion_global_snapshot_v1', null);
-      if (!existing || Date.now() - existing.updatedAt > 45000) {
-        window.dispatchEvent(new CustomEvent('smc-scanner5-navigate', { detail: { triggerScan: 'global' } }));
-      }
       fetchDaemonState();
-    }, 800);
+    }, 600);
     return () => window.clearTimeout(t);
   }, [fetchDaemonState]);
 
@@ -1005,122 +977,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       }
     }
 
-    // 3. Algos 5.0 CSIF (India + Global 11) — deduplicated by row.id across snapshots
-    const csifSeen = new Set<string>();
-    const csifCombined = [...(csifGlobalSnap?.rows || []), ...(csifIndiaSnap?.rows || [])];
-    for (const row of csifCombined) {
-      if (!row?.id || csifSeen.has(row.id)) continue;
-      csifSeen.add(row.id);
-      const isGlob = GLOBAL_11_SYMBOL_SET.has(row.symbol) || row.exchange === 'GLOBAL';
-      const gTick = isGlob ? globalTicks[row.symbol] : undefined;
-      const iQuote = !isGlob ? resolveIndiaLiveQuote(row.symbol) : undefined;
-      const livePrice =
-        gTick && gTick.price > 0
-          ? roundToTick(gTick.price, row.tickSize)
-          : iQuote && iQuote.price > 0
-          ? roundToTick(iQuote.price, row.tickSize)
-          : row.ltp;
-
-      const isReady = row.status === 'BUY' || row.status === 'SELL';
-      const isDeveloping = row.status === 'FVG FORMED – RETEST PENDING' || row.status === 'WAIT – FVG NOT FORMED';
-      out.push({
-        id: `CSIF:${row.id}`,
-        source: 'ALGOS_5',
-        sourceLabel: isGlob ? 'Algos 5.0 · Global' : 'Algos 5.0 · India',
-        symbol: row.shortCode,
-        displayName: row.name,
-        timeframeLabel: `${row.crtTimeframe} → ${row.entryTimeframe} CSIF`,
-        direction: row.direction,
-        statusLabel: row.status,
-        isReady,
-        isDeveloping,
-        score: row.setupScore,
-        price: livePrice,
-        priceFormatted: formatAssetPrice(livePrice, row.symbol, row.exchange, row.tickSize),
-        changePercent: gTick ? gTick.changePercent : iQuote ? iQuote.changePercent : null,
-        entryFormatted: formatAssetPrice(row.confirmedEntry ?? row.plannedEntry, row.symbol, row.exchange, row.tickSize),
-        slFormatted: formatAssetPrice(row.stopLoss, row.symbol, row.exchange, row.tickSize),
-        targetFormatted: formatAssetPrice(row.target1_2R, row.symbol, row.exchange, row.tickSize),
-        reason: `${row.entryModelMatched !== 'NONE' ? row.entryModelMatched : row.sweepType}${row.idmSwept ? ' · IDM✓' : row.idmLevel !== null ? ' · IDM' : ''}${row.advanceObZone ? ' · AdvOB' : ''} · ${row.locationZone} · MF ${row.moneyFlowAligned ? 'Aligned' : 'Watch'}`,
-        currency: isGlob ? 'USD_FX' : 'INR',
-        onOpen: () => onOpenAlgos5(isGlob ? 'global' : 'scanner', undefined, row.id),
-      });
-    }
-
-    // 4. Kathy Lien 20/200 SMA Pullback Strategy (Optimal Market x Timeframe daemon scan)
-    for (const kl of daemonBook.kathyLienSignals || []) {
-      if (kl.status === 'NO_CROSS') continue;
-      const isIndia = kl.exchange === 'INDEX';
-      const gTick = !isIndia ? globalTicks[kl.symbol] : undefined;
-      const indQ = isIndia ? resolveIndiaLiveQuote(kl.symbol) : undefined;
-      const rawLive = gTick && gTick.price > 0 ? gTick.price : indQ && indQ.price > 0 ? indQ.price : kl.ltp;
-      const livePrice = roundToTick(rawLive, kl.tickSize);
-      const isReady = kl.status === 'ENTRY_READY';
-      const isDeveloping = kl.status === 'WAITING_PULLBACK_BREAK';
-      out.push({
-        id: `KL:${kl.id}`,
-        source: 'KATHY_LIEN',
-        sourceLabel: `Kathy Lien ${kl.timeframe} SMA${kl.autoTradeEligible ? ' · AUTO' : ''}`,
-        symbol: kl.shortCode,
-        displayName: kl.name,
-        timeframeLabel: `${kl.timeframe} · 20/200 SMA Pullback`,
-        direction: kl.side === 'BUY' ? 'BULLISH' : 'BEARISH',
-        statusLabel: kl.status === 'ENTRY_READY' ? kl.side : kl.status === 'WAITING_PULLBACK_BREAK' ? 'PULLBACK WAIT' : 'TREND ALIGNED',
-        isReady,
-        isDeveloping,
-        score: kl.score,
-        price: livePrice,
-        priceFormatted: formatAssetPrice(livePrice, kl.symbol, kl.exchange, kl.tickSize),
-        changePercent: gTick ? gTick.changePercent : indQ ? indQ.changePercent : null,
-        entryFormatted: formatAssetPrice(kl.entryPrice, kl.symbol, kl.exchange, kl.tickSize),
-        slFormatted: formatAssetPrice(kl.stopLoss, kl.symbol, kl.exchange, kl.tickSize),
-        targetFormatted: formatAssetPrice(kl.target1_2R, kl.symbol, kl.exchange, kl.tickSize),
-        reason: kl.reason,
-        currency: isIndia ? 'INR' : 'USD_FX',
-        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
-      });
-    }
-
-    // 5. 9 & 50 EMA Advance Scalping Strategy (ALL Markets · Sideways Market Filtered)
-    for (const em of daemonBook.ema950Signals || []) {
-      if (em.status === 'NO_SETUP') continue;
-      const isIndia = em.exchange === 'INDEX';
-      const gTick = !isIndia ? globalTicks[em.symbol] : undefined;
-      const indQ = isIndia ? resolveIndiaLiveQuote(em.symbol) : undefined;
-      const rawLive = gTick && gTick.price > 0 ? gTick.price : indQ && indQ.price > 0 ? indQ.price : em.ltp;
-      const livePrice = roundToTick(rawLive, em.tickSize);
-      const isReady = em.status === 'ENTRY_READY';
-      const isDeveloping = em.status === 'WAITING_NEXT_CANDLE_BREAK';
-      out.push({
-        id: `EMA950:${em.id}`,
-        source: 'EMA_9_50',
-        sourceLabel: `9/50 EMA ${em.timeframe}${em.autoTradeEligible ? ' · AUTO' : ''}`,
-        symbol: em.shortCode,
-        displayName: em.optionStrikeHint ? `${em.name} (${em.optionStrikeHint})` : em.name,
-        timeframeLabel: `${em.timeframe} · ${em.setupLabel}`,
-        direction: em.status === 'SIDEWAYS_SKIP' ? 'NEUTRAL' : em.side === 'BUY' ? 'BULLISH' : 'BEARISH',
-        statusLabel:
-          em.status === 'ENTRY_READY'
-            ? em.side
-            : em.status === 'WAITING_NEXT_CANDLE_BREAK'
-            ? 'WAITING BREAK'
-            : 'SIDEWAYS SKIP',
-        isReady,
-        isDeveloping,
-        score: em.score,
-        price: livePrice,
-        priceFormatted: formatAssetPrice(livePrice, em.symbol, em.exchange, em.tickSize),
-        changePercent: gTick ? gTick.changePercent : indQ ? indQ.changePercent : null,
-        entryFormatted: formatAssetPrice(em.entryPrice, em.symbol, em.exchange, em.tickSize),
-        slFormatted: formatAssetPrice(em.stopLoss, em.symbol, em.exchange, em.tickSize),
-        targetFormatted: formatAssetPrice(em.target1_2R, em.symbol, em.exchange, em.tickSize),
-        reason: em.reason,
-        currency: isIndia ? 'INR' : 'USD_FX',
-        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
-      });
-    }
-
-    // 6. NR4 Volatility Coil Breakout (1:3.5R T1 / 1:4R T2 High-RR Strategy)
+    // 3. NR4 Volatility Coil Breakout (1:3.5R T1 / 1:4R T2 High-RR Strategy)
     for (const nr of daemonBook.nr4Signals || []) {
       if (nr.status === 'NO_SETUP') continue;
       const isIndia = nr.exchange === 'INDEX';
@@ -1150,7 +1007,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         targetFormatted: formatAssetPrice(nr.target1_3R, nr.symbol, nr.exchange, nr.tickSize),
         reason: nr.reason,
         currency: isIndia ? 'INR' : 'USD_FX',
-        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
+        onOpen: () => onOpenAlgos5('paper'),
       });
     }
 
@@ -1191,7 +1048,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         targetFormatted: formatAssetPrice(e921.target1_2R, e921.symbol, e921.exchange, e921.tickSize),
         reason: e921.reason,
         currency: isIndia ? 'INR' : 'USD_FX',
-        onOpen: () => (isIndia ? onOpenAlgos5('scanner', 'india') : onOpenAlgos5('global')),
+        onOpen: () => onOpenAlgos5('paper'),
       });
     }
 
@@ -1214,10 +1071,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
     resolveIndiaLiveQuote,
     globalScan,
     globalTicks,
-    csifGlobalSnap,
-    csifIndiaSnap,
-    daemonBook.kathyLienSignals,
-    daemonBook.ema950Signals,
     daemonBook.ema921Signals,
     daemonBook.nr4Signals,
     onOpenTerminal,
@@ -1247,8 +1100,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   }, [unifiedSignals, sourceFilter, dirFilter, readyOnly]);
 
   const squareOffUnifiedTrade = useCallback(
-    async (kind: 'IND' | 'GLB' | 'CSIF' | 'DMN_GLB' | 'DMN_IND', rawId: string, exitPrice: number, pnl: number) => {
-      const nowLabel = new Date().toLocaleTimeString('en-IN', { hour12: false });
+    async (kind: 'IND' | 'GLB' | 'DMN_GLB' | 'DMN_IND', rawId: string, exitPrice: number, pnl: number) => {
       if (kind === 'DMN_GLB' || kind === 'DMN_IND') {
         try {
           await fetch('/api/algos5/daemon/config', {
@@ -1275,15 +1127,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         );
         try { localStorage.setItem('apex_global_paper_trades_v1', JSON.stringify(next)); } catch {}
         setGlobalPaperTrades(next);
-      } else if (kind === 'CSIF') {
-        const next = readJsonStorage<FusionPaperTrade[]>('csif_fusion_paper_v1', []).map((c) =>
-          c.id === rawId && c.status === 'OPEN'
-            ? { ...c, status: 'SQUARED_OFF' as const, ltp: exitPrice, realizedPnl: pnl, closedAt: nowLabel }
-            : c
-        );
-        try { localStorage.setItem('csif_fusion_paper_v1', JSON.stringify(next)); } catch {}
-        setCsifPaperTrades(next);
-        window.dispatchEvent(new Event('csif-external-paper-trade-sync'));
       }
     },
     [fetchDaemonState]
@@ -1297,14 +1140,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       localStorage.setItem('algo_orders_v2', JSON.stringify(remainingOrders));
     } catch {}
     setIndiaOrders(remainingOrders);
-
-    const remainingCsif = readJsonStorage<FusionPaperTrade[]>('csif_fusion_paper_v1', []).filter(
-      (c) => GLOBAL_11_SYMBOL_SET.has(c.symbol) || c.status === 'OPEN'
-    );
-    try {
-      localStorage.setItem('csif_fusion_paper_v1', JSON.stringify(remainingCsif));
-    } catch {}
-    setCsifPaperTrades(remainingCsif);
     window.dispatchEvent(new Event('csif-external-paper-trade-sync'));
     window.dispatchEvent(new Event('csif-fusion-snapshot-updated'));
   }, []);
@@ -1386,57 +1221,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         trailingSlActive: g.trailingSlActive,
         onManage: onOpenGlobalIntel,
         onSquareOff: isOpen ? () => squareOffUnifiedTrade('GLB', g.id, live, pnl) : undefined,
-      });
-    }
-
-    for (const c of csifPaperTrades) {
-      const isOpen = c.status === 'OPEN';
-      const isGlob = GLOBAL_11_SYMBOL_SET.has(c.symbol);
-      const isOption = c.instrumentType === 'OPTION' || /\b(CE|PE)\b/i.test(c.optionSymbol || c.shortCode || '');
-      const live = isOpen
-        ? (isOption
-            ? c.ltp
-            : isGlob
-            ? globalTicks[c.symbol]?.price || c.ltp
-            : resolveIndiaLiveQuote(c.symbol)?.price || c.ltp)
-        : c.ltp;
-      const dir = c.side === 'BUY' ? 1 : -1;
-      const pnl = isOpen
-        ? Number(((live - c.entry) * c.quantity * dir).toFixed(2))
-        : Number((Number(c.realizedPnl) || 0).toFixed(2));
-      if (c.signalKey) seenSignalKeys.add(c.signalKey);
-      const tsMs = extractTradeTimestampMs(c.id);
-      const displaySym = isOption ? (c.optionSymbol || c.shortCode) : c.shortCode;
-      const lotText = isOption && c.lots ? `${c.lots}L (${c.quantity}q) · ` : '';
-      list.push({
-        id: `CSIF:${c.id}`,
-        engine: 'ALGOS_5',
-        engineLabel: isGlob ? 'Algos 5.0 Futures' : isOption ? 'Algos 5.0 Options' : 'Algos 5.0 India',
-        symbol: displaySym,
-        marketBucket: resolveMarketBucket(c.symbol, isGlob ? 'USD' : 'INR'),
-        side: c.side,
-        qty: c.quantity,
-        entry: c.entry,
-        live,
-        sl: c.stopLoss,
-        target: c.target1_2R,
-        pnl,
-        currency: isGlob ? 'USD' : 'INR',
-        formattedEntry: isOption ? formatInr(c.entry) : formatAssetPrice(c.entry, c.symbol, isGlob ? 'GLOBAL' : 'NSE'),
-        formattedLive: isOption ? formatInr(live) : formatAssetPrice(live, c.symbol, isGlob ? 'GLOBAL' : 'NSE'),
-        formattedPnl: isGlob
-          ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`
-          : `${pnl >= 0 ? '+' : ''}₹${pnl.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`,
-        status: c.status,
-        isOpen,
-        openedAt: c.openedAt || '--',
-        openedAtMs: tsMs,
-        istDateKey: getIstDateKeyFromMs(tsMs),
-        modelTag: `${lotText}${c.pairLabel} · ${c.entryModel}${c.autoExecuted ? ' · AUTO' : ''}`,
-        trailingStage: c.trailingStage,
-        trailingSlActive: c.trailingSlActive,
-        onManage: () => onOpenAlgos5('paper'),
-        onSquareOff: isOpen ? () => squareOffUnifiedTrade('CSIF', c.id, live, pnl) : undefined,
       });
     }
 
@@ -1539,7 +1323,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
   }, [
     indiaOrders,
     globalPaperTrades,
-    csifPaperTrades,
     daemonBook,
     resolveIndiaLiveQuote,
     globalTicks,
@@ -1622,7 +1405,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       }
     }
 
-    // 2. Watch unifiedAllTrades (covers Global Intel, India Algo Bots, Algos 5.0 & Kathy Lien trades)
+    // 2. Watch unifiedAllTrades (covers Global Intel, India Algo Bots, Algos 5.0, 9-21 EMA & NR4 trades)
     const isInitialLocal = !localHydratedForAlertRef.current;
     if (isInitialLocal) {
       localHydratedForAlertRef.current = true;
@@ -1651,7 +1434,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
       seenDirty = true;
 
       // Daemon trades already emit recentAlertEvents; avoid double-toasting when SRV event handles them,
-      // while ensuring client-only trades (GLB:, IND:, CSIF:) always fire mobile alert, Hindi voice & server relay.
+      // while ensuring client-only trades (GLB:, IND:) always fire mobile alert, Hindi voice & server relay.
       if (!isDaemonTrade) {
         const kind: 'OPEN' | 'EXIT' = t.isOpen ? 'OPEN' : 'EXIT';
         const allowType =
@@ -2303,7 +2086,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         direction: s.direction === 'BEARISH' ? 'BEARISH' : 'BULLISH',
         title: `${s.sourceLabel} · ${s.statusLabel}`,
         detail: `${s.priceFormatted} · Entry ${s.entryFormatted} · SL ${s.slFormatted} · T1 ${s.targetFormatted}`,
-        timeLabel: s.source === 'INDIA_TERMINAL' ? indiaCrtSyncedAt : s.source === 'ALGOS_5' ? (csifGlobalSnap?.scannedAt || csifIndiaSnap?.scannedAt || '--') : new Date().toLocaleTimeString('en-US', { hour12: false }),
+        timeLabel: s.source === 'INDIA_TERMINAL' ? indiaCrtSyncedAt : new Date().toLocaleTimeString('en-US', { hour12: false }),
         onOpen: s.onOpen,
       });
     }
@@ -2320,17 +2103,14 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         return true;
       })
       .slice(0, 20);
-  }, [globalAlerts, unifiedSignals, indiaCrtSyncedAt, csifGlobalSnap, csifIndiaSnap, onOpenGlobalIntel]);
+  }, [globalAlerts, unifiedSignals, indiaCrtSyncedAt, onOpenGlobalIntel]);
 
   const readyCounts = useMemo(() => {
     const ind = unifiedSignals.filter((s) => s.source === 'INDIA_TERMINAL' && s.isReady).length;
     const glb = unifiedSignals.filter((s) => s.source === 'GLOBAL_INTEL' && s.isReady).length;
-    const a5 = unifiedSignals.filter((s) => s.source === 'ALGOS_5' && s.isReady).length;
-    const kl = unifiedSignals.filter((s) => s.source === 'KATHY_LIEN' && s.isReady).length;
-    const ema = unifiedSignals.filter((s) => s.source === 'EMA_9_50' && s.isReady).length;
     const ema921 = unifiedSignals.filter((s) => s.source === 'EMA_9_21' && s.isReady).length;
     const nr4 = unifiedSignals.filter((s) => s.source === 'NR4_BREAKOUT' && s.isReady).length;
-    return { total: ind + glb + a5 + kl + ema + ema921 + nr4, ind, glb, a5, kl, ema, ema921, nr4 };
+    return { total: ind + glb + ema921 + nr4, ind, glb, ema921, nr4 };
   }, [unifiedSignals]);
 
   const indiaIndexTape = useMemo(
@@ -2412,7 +2192,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             <span aria-hidden="true">·</span>
             <span>Global 13 ({globalFeed?.activeGlobalSession || 'Syncing'})</span>
             <span aria-hidden="true">·</span>
-            <span>Algos 5.0 CSIF + Kathy Lien SMA + 9/50 EMA Scalp</span>
+            <span>Algos 5.0 · 9-21 EMA + NR4 Coil</span>
             <span aria-hidden="true">·</span>
             <span>Broker: {activeBrokerId} ({executionMode})</span>
           </div>
@@ -2521,11 +2301,11 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
           </button>
 
           <button
-            onClick={() => onOpenAlgos5('global', 'global')}
+            onClick={() => onOpenAlgos5('paper')}
             className="px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
           >
             <Zap size={13} />
-            <span>Scan 5.0 Global 10</span>
+            <span>Positions &amp; Alerts</span>
           </button>
         </div>
       </div>
@@ -2596,7 +2376,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             {readyCounts.total}
           </div>
           <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            Ind {readyCounts.ind} · Glb {readyCounts.glb} · 5.0 {readyCounts.a5} · KL {readyCounts.kl} · EMA {readyCounts.ema}
+            Ind {readyCounts.ind} · Glb {readyCounts.glb} · 9-21 {readyCounts.ema921} · NR4 {readyCounts.nr4}
           </div>
         </div>
 
@@ -3207,9 +2987,9 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
         </section>
       )}
 
-      {/* Mode B: 3-Screen Side-by-Side Split Desk */}
+      {/* Mode B: Side-by-Side Split Desk */}
       {layoutMode === 'SPLIT_3' ? (
-        <div className={`grid gap-4 ${focusedPane === 'NONE' ? 'grid-cols-1 xl:grid-cols-3' : 'grid-cols-1'}`}>
+        <div className={`grid gap-4 ${focusedPane === 'NONE' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'}`}>
           {/* Pane 1: Terminal India */}
           {(focusedPane === 'NONE' || focusedPane === 'INDIA') && (
             <section className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
@@ -3384,93 +3164,6 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
             </section>
           )}
 
-          {/* Pane 3: Algos 5.0 CSIF (India + Global 11) */}
-          {(focusedPane === 'NONE' || focusedPane === 'ALGOS5') && (
-            <section className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
-                    <Zap size={14} className="text-emerald-500 shrink-0" />
-                    <span className="truncate">3. Algos 5.0 CSIF Fusion</span>
-                  </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    India {(csifIndiaSnap?.rows || []).length} setups · Global {(csifGlobalSnap?.rows || []).length} setups
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    onClick={() => setFocusedPane(focusedPane === 'ALGOS5' ? 'NONE' : 'ALGOS5')}
-                    className="p-1.5 rounded border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-900 dark:hover:text-white"
-                    title={focusedPane === 'ALGOS5' ? 'Restore 3 columns' : 'Focus pane'}
-                  >
-                    {focusedPane === 'ALGOS5' ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                  </button>
-                  <button
-                    onClick={() => onOpenAlgos5('scanner')}
-                    className="px-2.5 py-1 rounded text-xs font-medium bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 flex items-center gap-1"
-                  >
-                    <span>Open Full</span>
-                    <ExternalLink size={11} />
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex-1 divide-y divide-slate-200 dark:divide-slate-800 overflow-y-auto max-h-[520px]">
-                {unifiedSignals.filter((s) => s.source === 'ALGOS_5').length === 0 ? (
-                  <div className="p-6 text-center space-y-3">
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Algos 5.0 scan warming up or waiting for trigger.
-                    </p>
-                    <button
-                      onClick={() => onOpenAlgos5('global', 'global')}
-                      className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-500"
-                    >
-                      Run 5.0 Global 10 Scan
-                    </button>
-                  </div>
-                ) : (
-                  unifiedSignals
-                    .filter((s) => s.source === 'ALGOS_5')
-                    .slice(0, 24)
-                    .map((row) => (
-                      <div
-                        key={row.id}
-                        onClick={row.onOpen}
-                        className="px-4 py-2.5 hover:bg-slate-50 dark:hover:bg-slate-900/60 cursor-pointer flex items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-bold text-slate-900 dark:text-white">{row.symbol}</span>
-                            <span className={`text-[11px] font-semibold ${row.statusLabel === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : row.statusLabel === 'SELL' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
-                              {row.statusLabel}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            {row.timeframeLabel} · Score {row.score} · {row.sourceLabel}
-                          </div>
-                        </div>
-                        <div className="text-right font-mono tabular-nums shrink-0">
-                          <div className="text-xs font-semibold text-slate-900 dark:text-white">{row.priceFormatted}</div>
-                          <div className="text-[10px] text-slate-500">SL {row.slFormatted}</div>
-                        </div>
-                      </div>
-                    ))
-                )}
-              </div>
-
-              <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
-                <button onClick={() => onOpenAlgos5('scanner', 'india')} className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium">
-                  5.0 India Scanner
-                </button>
-                <button onClick={() => onOpenAlgos5('global', 'global')} className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium">
-                  5.0 Global 10
-                </button>
-                <button onClick={() => onOpenAlgos5('paper')} className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium">
-                  5.0 Paper Book
-                </button>
-              </div>
-            </section>
-          )}
         </div>
       ) : (
         /* Mode A: Unified Radar (All 3 Terminals Combined into 1 Master Screen) */
@@ -3755,10 +3448,10 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                     Open Global Intel →
                   </button>
                   <button
-                    onClick={() => onOpenAlgos5('global')}
+                    onClick={() => onOpenAlgos5('paper')}
                     className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline whitespace-nowrap"
                   >
-                    Open 5.0 Global →
+                    24/7 Positions →
                   </button>
                 </div>
               </div>
@@ -3778,7 +3471,7 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                   return (
                     <div
                       key={inst.symbol}
-                      onClick={() => onOpenAlgos5('global')}
+                      onClick={() => onOpenAlgos5('paper')}
                       className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer transition-colors"
                     >
                       <div className="flex items-center justify-between gap-1">
@@ -3821,11 +3514,8 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                       ['ALL', 'All Strategies'],
                       ['EMA_9_21', '9 & 21 EMA (Video)'],
                       ['NR4_BREAKOUT', 'NR4 Coil (1:3.5R)'],
-                      ['EMA_9_50', '9 & 50 EMA Scalp'],
-                      ['KATHY_LIEN', 'Kathy Lien SMA (4H/1H/1D)'],
                       ['INDIA_TERMINAL', 'India Terminal'],
                       ['GLOBAL_INTEL', 'Global Intel'],
-                      ['ALGOS_5', 'Algos 5.0'],
                     ] as Array<[TerminalSourceFilter, string]>
                   ).map(([val, label]) => (
                     <button
@@ -4303,101 +3993,11 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
 
             <div className="p-5 overflow-y-auto space-y-4 text-xs">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Strategy 1: 9 & 50 EMA Advance Scalping */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2.5 md:col-span-2 bg-slate-50/70 dark:bg-slate-900/40">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      1. 9 &amp; 50 EMA Advance Scalping (ALL Markets)
-                    </span>
-                    <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
-                      India 15m (58% WR · +60R) / Crypto 5m (60% WR · +20R) / Metals 4H (55% WR)
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-[11px] text-slate-600 dark:text-slate-300">
-                    <div className="space-y-1">
-                      <div className="font-semibold text-slate-900 dark:text-white">3 Exact Entry Setups</div>
-                      <p><strong>Setup A (50 EMA Main):</strong> Pin Bar ya Marubozu candle 50 EMA ke paas/across close ho, next candle High/Low break kare.</p>
-                      <p><strong>Setup B (9 → 50 Magnet):</strong> 9 EMA aur 50 EMA ke beech gap ho, 9 EMA par Pin Bar/Marubozu break de aur 50 EMA tak min 1:2 RR mile.</p>
-                      <p><strong>Setup C (9×50 Crossover):</strong> Sirf <strong>1m</strong> par leading crossover auto-trade hota hai (62.5% WR). 5m/15m/1H cross lagging hone se watchlist me rehta hai.</p>
-                    </div>
-                    <div className="space-y-1">
-                      <div className="font-semibold text-slate-900 dark:text-white">Best Market × Timeframe</div>
-                      <p><strong>India Indices:</strong> 15m primary + 5m secondary. Option buying me sirf <strong>ITM / ATM strike</strong> lein, OTM avoid karein.</p>
-                      <p><strong>Crypto (24/7):</strong> 5m &amp; 15m (BTC, ETH, SOL) + 1m ETH/SOL cross.</p>
-                      <p><strong>Gold / Silver:</strong> Gold 1H &amp; 4H, Silver 15m &amp; 4H.</p>
-                      <p><strong>Forex &amp; US30/DXY:</strong> EURUSD/NZDUSD 1H, EURAUD 4H, US30 15m/1H/4H, DXY 1H/4H.</p>
-                    </div>
-                    <div className="space-y-1">
-                      <div className="font-semibold text-slate-900 dark:text-white">SL, Target &amp; Kab Avoid Karein</div>
-                      <p><strong>SL &amp; Target:</strong> SL = Signal candle High/Low. T1 = <strong>1:2 RR</strong>, T2 = Nearest Supply/Demand Zone (1R par auto Breakeven trail).</p>
-                      <p className="text-rose-600 dark:text-rose-400"><strong>Avoid (Strict):</strong> Sideways / Range-bound market me 50 EMA flat ho aur candles upar-neeche chop karein to trade NA lein (Engine auto SIDEWAYS SKIP karta hai). Forex 5m/15m aur EURNZD EMA par avoid karein.</p>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Strategy 2: Kathy Lien 20/200 SMA */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      2. Kathy Lien 20/200 SMA Pullback
-                    </span>
-                    <span className="font-mono text-[11px] text-sky-600 dark:text-sky-400">4H / 1H / 1D</span>
-                  </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                    <strong>Kab Use Karein:</strong> Strong trending swing moves ke liye — jab 20 SMA, 200 SMA se Golden/Death cross karke door slope kare aur price 20 SMA par healthy pullback dekar High/Low break kare.
-                  </p>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                    <strong>Best Pairs:</strong> EURNZD 4H (100% WR), EURAUD 4H, NZDUSD 4H/1H, DXY 4H, Gold 4H/1D, BTC/ETH 1H/1D, SOL 4H/1D, India Indices 1H/4H.
-                  </p>
-                  <p className="text-[11px] text-rose-600 dark:text-rose-400">
-                    <strong>Avoid:</strong> USDJPY, US30 aur 15m/30m intraday noise par auto-blocked hai.
-                  </p>
-                </div>
-
-                {/* Strategy 3: Algos 5.0 CSIF */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      3. Algos 5.0 CSIF (Institutional CRT + SMC)
-                    </span>
-                    <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">Score ≥ 85</span>
-                  </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                    <strong>Kab Use Karein:</strong> Jab higher timeframe liquidity sweep (M1/M2 Reclaim) ke baad entry TF par CISD + CHoCH/BOS + Displacement + FVG/IFVG/OB/BOB retest + Discount/Premium aur CMF Money Flow match kare.
-                  </p>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                    <strong>Pairs:</strong> Daily → 30m, 4H → 5m, 1H → 5m (Intraday/Swing) aur Monthly → Daily / Weekly → 4H (Macro Bias).
-                  </p>
-                  <p className="text-[11px] text-rose-600 dark:text-rose-400">
-                    <strong>Avoid:</strong> Score &lt; 85, bina displacement ke setups, ya against Money Flow entries.
-                  </p>
-                </div>
-
-                {/* Strategy 4: NR4 Volatility Coil Breakout (1:3.5R / 1:4R) */}
-                <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/15 p-4 space-y-2 md:col-span-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      4. NR4 Volatility Coil Breakout (High RR · 1:3.5R T1 / 1:4R T2)
-                    </span>
-                    <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
-                      India 1H (+48R · 40% WR) / Global 4H (+60R) &amp; 1H (+64R)
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px] text-slate-600 dark:text-slate-300">
-                    <p>
-                      <strong>Entry Logic:</strong> Jab EMA20 &amp; EMA50 (&amp; EMA200) trend aligned ho aur ek tight <strong>NR4 Narrow-Range Candle (&lt;85% ATR)</strong> bane, agla candle NR4 High/Low break kare to entry + tight SL (NR4 opposite extreme).
-                    </p>
-                    <p>
-                      <strong>Target &amp; Trailing:</strong> Direct <strong>1:3.5R T1 / 1:4R T2</strong> target chase karta hai. +2R par +1R lock aur +2.8R par +1.8R lock hota hai taaki early trail me 1:3+ breakout miss na ho.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Strategy 5: 9-21 EMA Video Indicator Strategy */}
+                {/* Strategy 1: 9-21 EMA Video Indicator Strategy */}
                 <div className="rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/40 dark:bg-indigo-950/15 p-4 space-y-2 md:col-span-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      5. 9 &amp; 21 EMA Video Indicator (Pullback Break + P3 Opp-Candle Re-Entry · 1:2 RR)
+                      1. 9 &amp; 21 EMA Pullback &amp; P3 Re-Entry (India Options + Global Futures · 1:2 RR)
                     </span>
                     <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 font-semibold">
                       Zero Blind Crossover · 10-Bar Spacing
@@ -4408,38 +4008,46 @@ export const UnifiedCommandCenter: React.FC<UnifiedCommandCenterProps> = ({
                       <strong>Primary &amp; P3 Logic:</strong> 9×21 Crossover par kabhi blind entry nahi — max 5 bars me EMA pullback aakar Pullback High/Low break+close par <strong>Primary Entry</strong>. Trend me opposite-color candle 9/21 EMA touch kare to agle 1–2 candles me uske break par <strong>P3 Re-Entry</strong>.
                     </p>
                     <p>
-                      <strong>Profitable Auto Pairs (Top-Down HTF Filter):</strong> India F&amp;O Options (NIFTY 5m/15m/1H, BANKNIFTY 5m, FINNIFTY 5m/15m, SENSEX 5m, MIDCAP 5m/1H) &amp; Global Futures (Gold 5m/15m/1H, Silver 5m/15m, EURAUD 5m/1H/4H, US30 1H, EURUSD 1H, BTC 1H, SOL 5m/1H, ETH 15m/1H). Loss-making DXY/EURNZD/NZDUSD/USDJPY blocked.
+                      <strong>Profitable Auto Pairs (Top-Down HTF Filter):</strong> India F&amp;O Options (NIFTY 5m/15m/1H, BANKNIFTY 5m, FINNIFTY 5m/15m, SENSEX 5m, MIDCAP 5m/1H) &amp; Global Futures (Gold 5m/15m/1H, Silver 5m/15m, EURAUD 5m/1H/4H, US30 1H, EURUSD 1H, BTC 1H, SOL 5m/1H, ETH 15m/1H).
                     </p>
                   </div>
                 </div>
 
-                {/* Strategy 6: Monthly->Daily CRT & Anti-Conflict Guard */}
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2 md:col-span-2">
+                {/* Strategy 2: NR4 Volatility Coil Breakout (1:3.5R / 1:4R) */}
+                <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/15 p-4 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      6. Macro CRT Bias + Multi-Strategy Conflict Guard (24/7 Active)
+                      2. NR4 Volatility Coil Breakout
                     </span>
-                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Zero Opposite Trades</span>
+                    <span className="font-mono text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                      1H &amp; 4H · 1:3.5R / 1:4R
+                    </span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px] text-slate-600 dark:text-slate-300">
-                    <p>
-                      <strong>Monthly → Daily CRT:</strong> Poore mahine ka smart-money trend filter deta hai. Jab Monthly high/low sweep + reclaim ho, sirf us direction ke high-RR swing trades prefer karein.
-                    </p>
-                    <p>
-                      <strong>Correlation &amp; Risk Shield:</strong> Ek symbol ya correlated group (BTC/ETH/SOL max 2 open, XAU/XAUT same group, EURUSD/DXY inverse) me kabhi duplicate ya opposite trade nahi khulta. Har SL ke baad 45m cooldown + 1R par auto Breakeven trailing chalega.
-                    </p>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    <strong>Entry &amp; Trailing:</strong> Jab EMA20/50/200 aligned ho aur tight NR4 Narrow-Range candle (&lt;85% ATR) ka High/Low break ho to tight SL par high-RR breakout entry. +2R par +1R aur +2.8R par +1.8R lock hota hai.
+                  </p>
+                </div>
+
+                {/* Strategy 3: Anti-Conflict & Risk Shield */}
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      3. Anti-Conflict &amp; Smart Trailing Shield
+                    </span>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">Zero Duplicate Load</span>
                   </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    <strong>Correlation &amp; Option Trailing:</strong> Correlated groups me duplicate/opposite trade blocked, 45m SL cooldown, aur Option Premiums me wide 3-stage trailing SL (+1.1R BE) taaki early spike SL hit na ho.
+                  </p>
                 </div>
               </div>
             </div>
 
             <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
               <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                Live Radar: {(daemonBook.ema921Signals || []).filter((e) => e.status === 'ENTRY_READY').length} 9-21 Ready ·{' '}
-                {(daemonBook.ema950Signals || []).filter((e) => e.status === 'ENTRY_READY').length} 9-50 Ready ·{' '}
-                {(daemonBook.ema950Signals || []).filter((e) => e.status === 'SIDEWAYS_SKIP').length +
-                  (daemonBook.ema921Signals || []).filter((e) => e.status === 'SIDEWAYS_NO_BREAK').length}{' '}
-                Sideways Blocked
+                Live Lean Radar: {(daemonBook.ema921Signals || []).filter((e) => e.status === 'ENTRY_READY').length} 9-21 Ready ·{' '}
+                {(daemonBook.nr4Signals || []).filter((n) => n.status === 'ENTRY_READY').length} NR4 Ready ·{' '}
+                {(daemonBook.ema921Signals || []).filter((e) => e.status === 'SIDEWAYS_NO_BREAK').length} Sideways Blocked
               </span>
               <button
                 type="button"

@@ -342,7 +342,7 @@ export const App: React.FC = () => {
           detail: { tab, triggerScan, setupId },
         })
       );
-    }, 30);
+    }, 120);
   };
 
   const renderModeSwitcher = () => (
@@ -391,7 +391,7 @@ export const App: React.FC = () => {
       </button>
       <button
         onClick={() => setWorkspaceMode('SCANNER_5')}
-        title="Algos 5.0 CSIF Fusion (Alt+4)"
+        title="Algos 5.0 · 9-21 EMA & NR4 Positions & Alerts (Alt+4)"
         className={`px-2.5 py-1.5 rounded-md transition-all flex items-center gap-1 whitespace-nowrap shrink-0 ${
           workspaceMode === 'SCANNER_5'
             ? 'bg-emerald-500 text-slate-950 shadow-sm'
@@ -532,8 +532,9 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Isolated Standalone Mode: When SCANNER_5 (Algos 5.0) is active, show ONLY Algos 5.0 */}
-      <div className={workspaceMode === 'SCANNER_5' ? 'min-h-screen w-full max-w-full overflow-x-hidden flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 transition-colors duration-300' : 'hidden'}>
+      {/* Isolated Standalone Mode: When SCANNER_5 (Algos 5.0) is active, mount ONLY Algos 5.0 */}
+      {workspaceMode === 'SCANNER_5' && (
+      <div className="min-h-screen w-full max-w-full overflow-x-hidden flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 transition-colors duration-300">
         <header className="sticky top-0 z-40 border-b border-black/10 dark:border-slate-800 bg-white/90 dark:bg-[#060b18]/95 backdrop-blur px-3 sm:px-4 lg:px-6 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-3 shrink-0">
             <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
@@ -542,7 +543,7 @@ export const App: React.FC = () => {
             <div>
               <div className="text-sm font-black tracking-tight flex items-center gap-2">
                 <span>ALGOS 5.0</span>
-                <span className="hidden sm:inline text-[10px] font-mono text-emerald-400 font-bold">CSIF CRT–SMC–ICT FUSION</span>
+                <span className="hidden sm:inline text-[10px] font-mono text-emerald-400 font-bold">9-21 EMA &amp; NR4 EXECUTION</span>
               </div>
               <div className="text-[10px] font-mono text-slate-400 flex items-center gap-1.5">
                 <span className={`w-1.5 h-1.5 rounded-full ${marketHours.isOpen ? 'bg-emerald-400 animate-ping' : 'bg-slate-400'}`} />
@@ -615,8 +616,10 @@ export const App: React.FC = () => {
           <Scanner5Mode darkMode={darkMode} />
         </main>
       </div>
+      )}
 
-      <div className={workspaceMode === 'SMC_TERMINAL' ? 'min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 cyber-grid selection:bg-cyan-500/30 selection:text-white transition-colors duration-300' : 'hidden'}>
+      {workspaceMode === 'SMC_TERMINAL' && (
+      <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#040711] text-slate-900 dark:text-slate-100 cyber-grid selection:bg-cyan-500/30 selection:text-white transition-colors duration-300">
       
       {/* ========================================================================= */}
       {/* TOP INSTITUTIONAL TELEMETRY COMMAND BAR (ALWAYS VISIBLE)                 */}
@@ -874,10 +877,7 @@ export const App: React.FC = () => {
         {/* Central Operations Arena */}
         <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8 custom-scrollbar">
           <div className="max-w-[1720px] mx-auto">
-            <div className={currentView === 'algos' ? 'block' : 'hidden'}>
-              <AlgosEngine />
-            </div>
-            {currentView !== 'algos' && CurrentComponent}
+            {currentView === 'algos' ? <AlgosEngine /> : CurrentComponent}
           </div>
         </main>
       </div>
@@ -907,6 +907,7 @@ export const App: React.FC = () => {
       </div>
 
     </div>
+      )}
     </>
   );
 };

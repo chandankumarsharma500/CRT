@@ -13,12 +13,6 @@ import { YahooQuote, yahooFinanceService } from '../services/yahooFinanceService
 import { ClaudeService, ClaudeAction } from '../services/claudeService';
 import { marketHoursService, MarketHoursStatus, isBeforeNseEntryCutoffIst } from '../services/marketHoursService';
 import { fetchScannerCandles, analyzeMonthlyDailyCRT } from '../services/scanner5Service';
-import {
-  analyzeSingleSymbolPair,
-  APPROVED_MTF_PAIRS,
-  ALL_41_INDIA_INDICES,
-  fetchFusionCandlesBatch,
-} from '../services/csifFusionEngine';
 import { SmartMoneyLogic } from '../services/smartMoneyLogic';
 import { Candle } from '../types';
 import { dhanService } from '../services/dhanService';
@@ -527,10 +521,9 @@ export const AlgosEngine: React.FC = () => {
     isEvaluatingRef.current = true;
     let triggeredCount = 0;
     try {
-      const [{ candlesBySymbol: dailyMap }, { candlesBySymbol: intradayMap }, bars30mMap] = await Promise.all([
+      const [{ candlesBySymbol: dailyMap }, { candlesBySymbol: intradayMap }] = await Promise.all([
         fetchScannerCandles(['^NSEI', '^NSEBANK'], '1d', '6mo'),
         fetchScannerCandles(['^NSEI', '^NSEBANK'], '5m', '5d'),
-        fetchFusionCandlesBatch(['^NSEI', '^NSEBANK'], '30m', '1mo'),
       ]);
 
       const nifty5m = (intradayMap['^NSEI'] ?? []).map((b): Candle => ({
@@ -639,45 +632,6 @@ export const AlgosEngine: React.FC = () => {
         let crtSl = crtNifty.sl;
         let crtTarget = crtNifty.target;
         let crtTag = crtNifty.entryZoneType || 'Monthly Sweep';
-
-        if (!crtSide) {
-          const niftyMeta = ALL_41_INDIA_INDICES.find(u => u.symbol === '^NSEI');
-          const d30Pair = APPROVED_MTF_PAIRS.find(p => p.id === 'DAILY_30M');
-          if (niftyMeta && d30Pair) {
-            const csifNifty = analyzeSingleSymbolPair(
-              niftyMeta,
-              d30Pair,
-              dailyMap['^NSEI'] ?? [],
-              bars30mMap['^NSEI'] ?? [],
-              {
-                universe: 'ALL_INDEX',
-                pairIds: ['DAILY_30M'],
-                directionFilter: 'BOTH',
-                entryModel: 'AUTO',
-                pivotLeft: 3,
-                pivotRight: 3,
-                entryValidCandles: 6,
-                dailyHistoryRange: '6mo',
-                showOnlyActiveOrConfirmed: false,
-              }
-            );
-            if (
-              (csifNifty.status === 'BUY' || csifNifty.status === 'SELL') &&
-              csifNifty.setupScore >= 80 &&
-              (csifNifty.chochConfirmed || csifNifty.bosConfirmed) &&
-              csifNifty.confirmedEntry &&
-              csifNifty.stopLoss &&
-              csifNifty.target1_2R
-            ) {
-              crtSide = csifNifty.status;
-              crtLtp = csifNifty.ltp;
-              crtEntry = csifNifty.confirmedEntry;
-              crtSl = csifNifty.stopLoss;
-              crtTarget = csifNifty.target1_2R;
-              crtTag = `Daily->30m ${csifNifty.entryModelMatched}`;
-            }
-          }
-        }
 
         const crtRisk = crtEntry && crtSl ? Math.abs(crtEntry - crtSl) : 0;
         const crtFresh =

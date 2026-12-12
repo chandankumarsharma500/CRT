@@ -690,6 +690,11 @@ export function isAutoTradeQualitySetup(setup: FusionScannerResult): boolean {
   if (setup.pairId === '1H_5M') {
     return false;
   }
+  // Friday Chop Guard (backtest WR ~47.6% vs 72-78% mid-week): demand >=90 confluence + aligned S/D zone
+  const confirmDay = setup.confirmCandleTime ? new Date(setup.confirmCandleTime).getUTCDay() : new Date().getUTCDay();
+  if (confirmDay === 5 && (setup.setupScore < 90 || !setup.sdAligned)) {
+    return false;
+  }
   // Option Chain OI Confluence gate: block India trades when live Option Chain OI actively opposes the trade direction
   if (
     setup.optionChainConfluence &&
@@ -1212,7 +1217,7 @@ function detectSupplyDemandAndOB(
     }
   }
 
-  for (let i = bars.length - 1 - pivotRight; i >= pivotLeft; i--) {
+  for (let i = bars.length - 1 - pivotRight; i >= Math.max(pivotLeft, bars.length - 80); i--) {
     const c = bars[i];
     let isPivotLow = true;
     let isPivotHigh = true;
@@ -1221,26 +1226,75 @@ function detectSupplyDemandAndOB(
       if (bars[k].low < c.low) isPivotLow = false;
       if (bars[k].high > c.high) isPivotHigh = false;
     }
+    const baseRange = Math.max(1e-6, c.high - c.low);
+
     if (isPivotLow && !demandZone) {
-      demandZone = {
-        type: 'DEMAND',
-        direction: 'BULLISH',
-        low: c.low,
-        high: Math.min(c.open, c.close),
-        midpoint: (c.low + Math.min(c.open, c.close)) / 2,
-        formedAt: c.time,
-      };
+      const zLow = c.low;
+      const zHigh = Math.min(c.open, c.close);
+      const mid = (zLow + zHigh) / 2;
+      // Require impulsive bullish departure away from the origin base within the next 3 bars
+      const postSlice = bars.slice(i + 1, Math.min(bars.length, i + 4));
+      const hasImpulse = postSlice.some(
+        (b) => b.close > b.open && (b.close - b.open >= baseRange * 0.85 || b.close > c.high)
+      );
+      // Freshness check: zone is unmitigated if no prior bar closed below zLow or tapped & left before current bar
+      let broken = false;
+      let priorMitigated = false;
+      for (let m = i + 2; m < bars.length - 1; m++) {
+        if (bars[m].close < zLow) {
+          broken = true;
+          break;
+        }
+        if (bars[m].low <= zHigh && m < bars.length - 3) {
+          priorMitigated = true;
+          break;
+        }
+      }
+      if (hasImpulse && !broken && !priorMitigated && latestClose >= zLow) {
+        demandZone = {
+          type: 'DEMAND',
+          direction: 'BULLISH',
+          low: zLow,
+          high: zHigh,
+          midpoint: mid,
+          formedAt: c.time,
+        };
+      }
     }
+
     if (isPivotHigh && !supplyZone) {
-      supplyZone = {
-        type: 'SUPPLY',
-        direction: 'BEARISH',
-        low: Math.max(c.open, c.close),
-        high: c.high,
-        midpoint: (Math.max(c.open, c.close) + c.high) / 2,
-        formedAt: c.time,
-      };
+      const zLow = Math.max(c.open, c.close);
+      const zHigh = c.high;
+      const mid = (zLow + zHigh) / 2;
+      // Require impulsive bearish departure away from the origin base within the next 3 bars
+      const postSlice = bars.slice(i + 1, Math.min(bars.length, i + 4));
+      const hasImpulse = postSlice.some(
+        (b) => b.close < b.open && (b.open - b.close >= baseRange * 0.85 || b.close < c.low)
+      );
+      let broken = false;
+      let priorMitigated = false;
+      for (let m = i + 2; m < bars.length - 1; m++) {
+        if (bars[m].close > zHigh) {
+          broken = true;
+          break;
+        }
+        if (bars[m].high >= zLow && m < bars.length - 3) {
+          priorMitigated = true;
+          break;
+        }
+      }
+      if (hasImpulse && !broken && !priorMitigated && latestClose <= zHigh) {
+        supplyZone = {
+          type: 'SUPPLY',
+          direction: 'BEARISH',
+          low: zLow,
+          high: zHigh,
+          midpoint: mid,
+          formedAt: c.time,
+        };
+      }
     }
+
     if (demandZone && supplyZone) break;
   }
 
@@ -1662,7 +1716,9 @@ function evaluateEntryTimeframe(
           }
           touchedZone = true;
         }
-        if (((!retestConfirmed && touchedZone) || pendingDeeperReclaim) && b.close > b.open && b.close >= midpoint) {
+        const candleRange = Math.max(1e-6, b.high - b.low);
+        const bullBodyRatio = (b.close - b.open) / candleRange;
+        if (((!retestConfirmed && touchedZone) || pendingDeeperReclaim) && b.close > b.open && bullBodyRatio >= 0.35 && b.close >= midpoint) {
           retestConfirmed = true;
           confirmPrice = b.close;
           confirmIdx = i;
@@ -1686,7 +1742,9 @@ function evaluateEntryTimeframe(
           }
           touchedZone = true;
         }
-        if (((!retestConfirmed && touchedZone) || pendingDeeperReclaim) && b.close < b.open && b.close <= midpoint) {
+        const candleRange = Math.max(1e-6, b.high - b.low);
+        const bearBodyRatio = (b.open - b.close) / candleRange;
+        if (((!retestConfirmed && touchedZone) || pendingDeeperReclaim) && b.close < b.open && bearBodyRatio >= 0.35 && b.close <= midpoint) {
           retestConfirmed = true;
           confirmPrice = b.close;
           confirmIdx = i;
